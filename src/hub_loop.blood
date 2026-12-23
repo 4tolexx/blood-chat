@@ -272,9 +272,9 @@ priv fn on_bytes(mut t: Table, mut poller: std.sys.Poller, slot: u64, bytes: [u8
 {
     if t.conns[slot].close_by > 0 { return }
     t.conns[slot].framer.feed(bytes)
-    while t.conns[slot].framer.next() is .Some(ev) {
-        match ev {
-            .Text(body) => t.events.push(.Text { conn: conn_id(t, slot), body: body.clone() })
+    while move t.conns[slot].framer.next() is .Some(ev) {
+        match move ev {
+            .Text(body) => t.events.push(.Text { conn: conn_id(t, slot), body })
             .Ping(payload) => queue(mut t, slot, http.WS_OPCODE_PONG, payload.view_of())
             .Pong => {}
             .PeerClosed(code) | .Broken(code) => begin_close(mut t, slot, code)

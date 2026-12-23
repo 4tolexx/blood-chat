@@ -58,7 +58,8 @@ pub fn Framer.next(mut f: Framer) -> Option<Event> {
                 f.rx.consume(consumed)
                 // Give the buffer back between messages, so idle connections stay small.
                 if f.rx.len() == 0 { f.rx = std.bytes.Bytes.new() }
-                if f.accept(move frame) is .Some(ev) { return .Some(ev.clone()) }
+                let event = f.accept(move frame)
+                if event.is_some() { return event }
             }
         }
     }
@@ -81,8 +82,8 @@ priv fn Framer.accept(mut f: Framer, move frame: http.WsFrame) -> Option<Event> 
     f.in_message = !frame.fin
     if f.in_message { return .None }
     let whole = std.mem.replace(mut f.partial, std.bytes.Bytes.new())
-    match (try whole.to_str()) {
-        .Ok(body) => .Some(.Text(body.clone()))
+    match move (try whole.to_str()) {
+        .Ok(body) => .Some(.Text(move body))
         .Err(_) => f.broken(CLOSE_BAD_UTF8)
     }
 }

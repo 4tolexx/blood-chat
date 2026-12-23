@@ -125,8 +125,8 @@ priv fn Hub.audience(h: Hub, sender_id: i64, recipient_id: i64, from_conn: blood
 
 /// The one place that goes from a user to their connections.
 priv fn Hub.add_live(h: Hub, mut to: Vec<blood_chat.hub.ConnId>, user_id: i64, skip: blood_chat.hub.ConnId) {
-    let .Some(conns) = h.users.lookup(user_id) else { return }
-    for c in conns {
+    let .Some(conns) = h.users.get_view(user_id) else { return }
+    for c in conns.view_of() {
         if c != skip && h.is_live(c) { to.push(c) }
     }
 }
