@@ -198,13 +198,13 @@ priv fn next_conn(mut r: Real, slot: u64) -> blood_chat.hub.ConnId {
 priv fn save(mut r: Real, d: blood_chat.store.Draft) -> blood_chat.store.Saved {
     for i in 0..r.keys.len() {
         if r.keys[i] == d.client_id {
-            return .Stored { id: i.to_i64() + 1, recipient_id: 2, sender: "ada", created_at: 0, fresh: false }
+            return .Stored { id: i.to_i64() + 1, recipient_id: 2, sender: "ada", created_at: 0, fresh: false, met: .None }
         }
     }
     r.keys.push(d.client_id.clone())
     let id = r.keys.len().to_i64()
     r.stored.push(blood_chat.store.Message { id, sender: "ada", recipient: "ben", body: d.body.clone(), created_at: 0 })
-    .Stored { id, recipient_id: 2, sender: "ada", created_at: 0, fresh: true }
+    .Stored { id, recipient_id: 2, sender: "ada", created_at: 0, fresh: true, met: .None }
 }
 
 /// One turn, the way `run_turn` does it.
@@ -216,14 +216,14 @@ priv fn turn(mut r: Real, events: Vec<blood_chat.hub.Event>, db_fails: bool) -> 
     } else {
         let saved: Vec<blood_chat.store.Saved> = []
         for d in work.drafts { saved.push(save(mut r, d)) }
-        r.hub.saved(work, .Some(saved), mut out)
+        r.hub.saved(work, .Some(blood_chat.store.Batch { sent: saved, read: [] }), mut out)
     }
     for s in work.syncs {
         let rows: Vec<blood_chat.store.Message> = []
         for m in r.stored {
             if m.id > s.after_id && rows.len().to_i64() < r.hub.rows_to_read() { rows.push(m.clone()) }
         }
-        r.hub.synced(s, if db_fails { .None } else { .Some(rows) }, mut out)
+        r.hub.synced(s, if db_fails { .None } else { .Some(blood_chat.store.Page { username: "ben", messages: rows, peers: [] }) }, mut out)
     }
     out
 }

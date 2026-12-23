@@ -3,6 +3,8 @@
 const REPLY_MS = 10_000;
 const MAX_WAIT_MS = 30_000;
 const RETRY_MS = 1_500;
+const TYPING_EVERY_MS = 3_000;
+const TYPING_SHOWN_MS = 5_000;
 
 export class Chat {
   /** `changed` runs after anything a person could see has changed, `ended` when the session is over. */
@@ -18,10 +20,19 @@ export class Chat {
     this.byId = new Map();
     /** Sent but not acked, by client_id. Kept in the tab's storage so that a reload loses nothing. */
     this.outbox = new Map();
+    /** Name -> the last id we have read from them, and they from us. */
+    this.read = new Map();
+    this.readByPeer = new Map();
+    /** Name -> the last id of theirs that the server knows we have read. */
+    this.reported = new Map();
+    /** Name -> online or not. Someone missing is someone we aren't told about. */
+    this.online = new Map();
+    /** Name -> the timer that ends "is writing". */
+    this.typing = new Map();
+    this.lastTyping = {};
     this.lastId = 0;
     this.failures = 0;
     this.stopped = false;
-    this.read = load(localStorage, this.readKey()) ?? null;
     for (const { clientId, to, body } of load(sessionStorage, this.outboxKey()) ?? []) this.queue(clientId, to, body);
     this.connect();
   }
@@ -33,12 +44,12 @@ export class Chat {
     this.queue(clientId, to, body);
     this.saveOutbox();
     this.post(this.outbox.get(clientId));
+    this.lastTyping = {};
     this.changed();
   }
 
   unread(peer) {
-    if (!this.read) return 0;
-    const seen = this.read.peers[peer] ?? this.read.before;
+    const seen = this.read.get(peer) ?? 0;
     let n = 0;
     for (const m of this.talks.get(peer) ?? []) if (!m.mine && m.id > seen) n++;
     return n;
@@ -46,8 +57,17 @@ export class Chat {
 
   markRead(peer) {
     if (!this.unread(peer)) return;
-    this.read.peers[peer] = this.talks.get(peer).findLast((m) => m.id).id;
-    this.saveRead();
+    this.read.set(peer, this.talks.get(peer).findLast((m) => m.id && !m.mine).id);
+    this.report(peer);
+  }
+
+  /** The person is writing to `peer`. Call it as often as you like. */
+  writing(peer) {
+    if (!this.live || !this.online.get(peer)) return;
+    if (this.lastTyping.peer === peer && Date.now() - this.lastTyping.at < TYPING_EVERY_MS) return;
+    this.lastTyping = { peer, at: Date.now() };
+    // Never answered, so silence after it means nothing.
+    this.socket.send(JSON.stringify({ type: "typing", to: peer }));
   }
 
   /** Reconnects now if the connection is down, and finds out whether it only looks alive. */
@@ -61,8 +81,6 @@ export class Chat {
   forget() {
     this.stop();
     sessionStorage.removeItem(this.outboxKey());
-    this.read = { before: this.lastId, peers: {} };
-    this.saveRead();
   }
 
   stop() {
@@ -109,6 +127,8 @@ export class Chat {
     this.connected = this.live = this.syncing = false;
     clearTimeout(this.overdue);
     this.overdue = null;
+    this.online.clear();
+    for (const peer of [...this.typing.keys()]) this.stopTyping(peer);
     if (!socket) return;
     socket.onopen = socket.onmessage = socket.onclose = null;
     socket.close();
@@ -143,6 +163,14 @@ export class Chat {
     this.transmit({ type: "sync", after_id: this.lastId });
   }
 
+  /** Tells the server how far we have read, unless it knows. */
+  report(peer) {
+    const up_to = this.read.get(peer);
+    if (this.live && up_to > (this.reported.get(peer) ?? 0)) this.transmit({ type: "read", from: peer, up_to });
+  }
+
+  reportAll() { for (const peer of this.read.keys()) this.report(peer); }
+
   post(m) {
     if (this.connected && this.outbox.has(m.clientId)) this.transmit({ type: "send", client_id: m.clientId, to: m.to, body: m.body });
   }
@@ -157,6 +185,9 @@ export class Chat {
       case "ack": this.stored(msg); break;
       case "message": this.arrived(msg); break;
       case "sync_done": this.synced(msg); break;
+      case "read": this.moved(msg); break;
+      case "presence": this.online.set(msg.user, msg.online); if (!msg.online) this.stopTyping(msg.user); break;
+      case "typing": this.startTyping(msg.from); break;
       case "error": this.refused(msg); break;
     }
     if (this.socket && (this.syncing || this.outbox.size)) this.expectReply();
@@ -168,6 +199,7 @@ export class Chat {
     this.lastId = Math.max(this.lastId, id);
     if (this.byId.has(id)) return;
     const mine = from === this.me;
+    if (!mine) this.stopTyping(from);
     this.place({ id, mine, to, body, at: created_at }, mine ? to : from);
   }
 
@@ -185,11 +217,26 @@ export class Chat {
     if (more) return this.sync();
     this.syncing = false;
     this.live = true;
-    if (!this.read) {
-      // The first time in this browser there is no telling what was read elsewhere.
-      this.read = { before: this.lastId, peers: {} };
-      this.saveRead();
-    }
+    // What was read just before the last connection broke may not have reached the server.
+    this.reportAll();
+  }
+
+  /** A read position moved, ours or theirs. News can be older than what we know. */
+  moved({ by, from, up_to }) {
+    const raise = (map, peer) => map.set(peer, Math.max(map.get(peer) ?? 0, up_to));
+    if (by !== this.me) return raise(this.readByPeer, by);
+    raise(this.read, from);
+    raise(this.reported, from);
+  }
+
+  startTyping(peer) {
+    clearTimeout(this.typing.get(peer));
+    this.typing.set(peer, setTimeout(() => { this.typing.delete(peer); this.changed(); }, TYPING_SHOWN_MS));
+  }
+
+  stopTyping(peer) {
+    clearTimeout(this.typing.get(peer));
+    this.typing.delete(peer);
   }
 
   refused({ code, client_id }) {
@@ -200,7 +247,7 @@ export class Chat {
     else if (m) {
       m.failed = code;
       this.settle(m);
-    } else if (again && this.syncing) setTimeout(() => socket === this.socket && this.sync(), RETRY_MS);
+    } else if (again) setTimeout(() => socket === this.socket && (this.syncing ? this.sync() : this.reportAll()), RETRY_MS);
   }
 
   // Bookkeeping.
@@ -230,9 +277,7 @@ export class Chat {
     talk.splice(i, 0, m);
   }
 
-  readKey() { return `read:${this.me}`; }
   outboxKey() { return `outbox:${this.me}`; }
-  saveRead() { save(localStorage, this.readKey(), this.read); }
   saveOutbox() {
     save(sessionStorage, this.outboxKey(), [...this.outbox.values()].map(({ clientId, to, body }) => ({ clientId, to, body })));
   }

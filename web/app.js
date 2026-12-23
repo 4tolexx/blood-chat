@@ -149,7 +149,10 @@ $("body").onkeydown = (e) => {
   $("composer").requestSubmit();
 };
 
-$("body").oninput = fitComposer;
+$("body").oninput = () => {
+  fitComposer();
+  if ($("body").value.trim()) chat.writing(open);
+};
 
 function tooLong() { return new TextEncoder().encode($("body").value.trim()).length - MAX_BODY; }
 
@@ -186,10 +189,12 @@ function drawTalks() {
     const last = chat.talks.get(peer).at(-1);
     const n = chat.unread(peer);
     unread += n;
+    const name = el("strong", {}, peer);
+    if (chat.online.get(peer)) name.append(el("span", { className: "online" }, el("span", { className: "sr" }, " (online)")));
     const link = el("a", { href: `#${peer}` },
-      el("strong", {}, peer),
+      name,
       el("time", {}, shortTime(last.at)),
-      el("span", { className: "last" }, (last.mine ? "You: " : "") + last.body));
+      el("span", { className: "last" }, chat.typing.has(peer) ? "Writing…" : (last.mine ? "You: " : "") + last.body));
     if (n) link.append(el("span", { className: "count", ariaLabel: `${n} unread` }, String(n)));
     if (peer === open) link.setAttribute("aria-current", "page");
     return el("li", {}, link);
@@ -201,6 +206,7 @@ function drawTalks() {
 
 function drawMessages() {
   if (!open) return;
+  $("peer-status").textContent = chat.typing.has(open) ? "Writing…" : chat.online.has(open) ? (chat.online.get(open) ? "Online" : "Offline") : "";
   const all = chat.talks.get(open) ?? [];
   const list = all.slice(-shown);
   const scroll = $("scroll");
@@ -210,6 +216,7 @@ function drawMessages() {
   $("empty").textContent = `Nothing here yet. Write the first message to ${open}.`;
 
   // Elements stay with their message, so an outline can fill in and a screen reader hears only news.
+  const read = all.findLast((m) => m.mine && m.id <= (chat.readByPeer.get(open) ?? 0));
   const wanted = new Set(list.map((m) => (m.el ??= bubble(m))));
   for (const old of [...$("messages").children]) if (!wanted.has(old)) old.remove();
   list.forEach((m, i) => {
@@ -219,7 +226,7 @@ function drawMessages() {
     m.el.className = [m.mine ? "out" : "in", !m.id && !m.failed && "waiting", m.failed && "failed", starts && "starts", ends && "ends"].filter(Boolean).join(" ");
     m.el.querySelector(".day").textContent = newDay ? longDay(m.at) : "";
     m.el.querySelector(".sr").textContent = starts ? (m.mine ? "You: " : `${open}: `) : "";
-    m.el.querySelector(".note").textContent = note(m, ends);
+    m.el.querySelector(".note").textContent = note(m, ends, m === read);
     if ($("messages").children[i] !== m.el) $("messages").insertBefore(m.el, $("messages").children[i] ?? null);
   });
   if (atEnd) scroll.scrollTop = scroll.scrollHeight;
@@ -232,10 +239,11 @@ function bubble(m) {
     el("div", { className: "note" }));
 }
 
-function note(m, ends) {
+function note(m, ends, read) {
   if (m.failed === "no_such_user") return `Not sent. Nobody here is called ${m.to}.`;
   if (m.failed) return "Not sent. The server refused this message.";
   if (!m.id) return ends ? "Sending…" : "";
+  if (read) return `${clock.format(m.at)} · Read`;
   return ends ? clock.format(m.at) : "";
 }
 

@@ -26,9 +26,14 @@ Connect to `GET /ws` with the session cookie. Every message is one JSON text fra
 |---|---|
 | Client to server | `send{client_id,to,body}` |
 | | `sync{after_id}` |
+| | `read{from,up_to}` |
+| | `typing{to}` |
 | Server to client | `ack{client_id,id,created_at}` |
 | | `message{id,from,to,body,created_at}` |
 | | `sync_done{last_id,more}` |
+| | `read{by,from,up_to}` |
+| | `presence{user,online}` |
+| | `typing{from}` |
 | | `error{code,client_id?}` |
 
 `id` is a positive integer that grows with each message on the server, so ids seen by one user have gaps. `created_at` is Unix time in milliseconds. `from` and `to` are usernames.
@@ -51,6 +56,24 @@ A repeated `sync` can send messages again. Use `id` to recognise them.
 - If no `ack` comes, for example because the connection dropped, send the same message again with the same `client_id`. If it was already stored you get the first `ack` again and nobody receives it twice.
 - The connection that sent a message gets the `ack` only. Your other connections get the `message`.
 
+### Live status
+
+Status passes only between two people who have **both written to each other**. Until then, neither is told whether the other is online, is typing or has read anything. So nobody can watch a stranger by sending them one message.
+
+**Read positions.** `read{from,up_to}` says that you have read everything `from` sent you, up to the message with the id `up_to`, which must be one of theirs to you. The server stores the position, and it never moves back.
+
+- The answer is `read{by,from,up_to}`: `by` has read what `from` wrote, up to `up_to`. The connection that asked always gets the position now stored.
+- When the position moved, your other connections get the same message, and so does `from`.
+- If no answer comes, or the answer is `try_again`, send it again.
+
+**Presence.** `presence{user,online}` says whether `user` is online: at least one of their connections has finished a `sync` and is still open. Connections that end without closing, such as a phone that loses its signal, can count as online until the network gives up on them.
+
+**Typing.** Send `typing{to}` when the person starts to write, and again every 3 seconds while they go on. It is never answered or stored. On `typing{from}`, show that `from` is writing for 5 seconds, or until a `message` from them arrives.
+
+**Catching up.** Just before a `sync_done` where `more` is false, the server sends the status as it stands: your own read positions, and for everyone you share status with, theirs and their `presence`. A position that is not mentioned is 0. After that, changes arrive as they happen. This covers up to 500 conversations, those with the newest read messages first.
+
+When your connection ends, you no longer know who is online.
+
 ### Errors
 
 An `error` never closes the connection. `client_id` is present when the error is about one `send`.
@@ -61,7 +84,8 @@ An `error` never closes the connection. `client_id` is present when the error is
 | `bad_client_id` | `client_id` is empty or too long |
 | `bad_body` | `body` is empty or too long |
 | `no_such_user` | Nobody has the username in `to` |
-| `try_again` | The server could not store or read just now. Send the same request again, with the same `client_id` |
+| `no_such_message` | `up_to` is not a message that `from` sent to you |
+| `try_again` | The server could not store or read just now. Send the same request again, a `send` with the same `client_id` |
 | `slow_down` | A second `sync` arrived before the first was answered |
 
 ### Closing

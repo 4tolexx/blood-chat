@@ -1,0 +1,338 @@
+/// The rules of live status, as a model that `verify` explores completely, and the real `Hub` run
+/// through every step of it.
+///
+/// Ada has written to Ben. Ben has two devices, may read her message and may reply once. Everyone
+/// connects, syncs and drops out at any moment, and reading the database can fail. Whoever has caught
+/// up must believe exactly what is true, but nothing about the other person before Ben's reply.
+namespace blood_chat.status_model
+
+priv const ADA: u64 = 0
+priv const PHONE: u64 = 1
+priv const LAPTOP: u64 = 2
+
+@derive(Eq, Hash, Copy, Show)
+priv enum Link {
+    Away
+    Catching
+    Live
+    /// It had caught up, and then a later sync failed.
+    Behind
+}
+
+/// One connection and what it was told. `read` is whether Ben has read Ada's message.
+@derive(Eq, Hash, Copy, Show)
+priv struct Device {
+    link: Link = .Away
+    peer_online: bool = false
+    read: bool = false
+}
+
+@derive(Eq, Hash, Show)
+priv struct World {
+    devices: Vec<Device>
+    replied: bool
+    read: bool
+}
+
+@derive(Eq, Hash, Copy, Show)
+priv enum Act {
+    Join { who: u64 }
+    Drop { who: u64 }
+    Sync { who: u64, db_fails: bool }
+    Read { who: u64 }
+    Reply { who: u64 }
+    /// One turn in which one of Ben's devices goes and the other catches up.
+    Swap { gone: u64, here: u64 }
+    /// One turn in which Ben replies and Ada catches up.
+    ReplyDuringSync { who: u64 }
+}
+
+@derive(Eq, Copy)
+priv enum Bug { None, OfflineAtFirstDrop, StrangersToldToo, OfflineLeftOut }
+
+@derive(Copy)
+priv struct Rules { bug: Bug }
+
+priv fn is_ada(who: u64) -> bool { who == ADA }
+
+priv fn here(d: Device) -> bool { d.link is .Live | .Behind }
+
+priv fn online(w: World, ada: bool) -> bool {
+    if ada { here(w.devices[ADA]) } else { here(w.devices[PHONE]) || here(w.devices[LAPTOP]) }
+}
+
+/// Tells one person's live devices about the other.
+priv fn tell_online(rules: Rules, mut w: World, ada: bool, peer_online: bool) {
+    if !w.replied && !(rules.bug is .StrangersToldToo) { return }
+    for i in 0..w.devices.len() {
+        if is_ada(i) == ada && w.devices[i].link is .Live { w.devices[i].peer_online = peer_online }
+    }
+}
+
+priv fn tell_read(mut w: World) {
+    for i in 0..w.devices.len() {
+        if w.devices[i].link is .Live && (!is_ada(i) || w.replied) { w.devices[i].read = true }
+    }
+}
+
+priv fn drop_out(rules: Rules, mut w: World, who: u64) {
+    let ada = is_ada(who)
+    let was = online(w, ada)
+    w.devices[who] = Device {}
+    if was && (!online(w, ada) || rules.bug is .OfflineAtFirstDrop) { tell_online(rules, mut w, !ada, false) }
+}
+
+priv fn catch_up(rules: Rules, mut w: World, who: u64) {
+    let ada = is_ada(who)
+    let was = online(w, ada)
+    let theirs = online(w, !ada)
+    if w.replied && (theirs || !(rules.bug is .OfflineLeftOut)) { w.devices[who].peer_online = theirs }
+    if w.read && (!ada || w.replied) { w.devices[who].read = true }
+    w.devices[who].link = .Live
+    if !was { tell_online(rules, mut w, !ada, true) }
+}
+
+priv fn reply(rules: Rules, mut w: World) {
+    w.replied = true
+    if online(w, false) { tell_online(rules, mut w, true, true) }
+    if online(w, true) { tell_online(rules, mut w, false, true) }
+    if w.read { tell_read(mut w) }
+}
+
+priv fn connected(w: World, who: u64) -> bool { !(w.devices[who].link is .Away) }
+
+priv fn step(rules: Rules, s: World, a: Act) -> Option<World> {
+    let w = s.clone()
+    match a {
+        .Join { who } => {
+            if connected(s, who) { return .None }
+            w.devices[who].link = .Catching
+        }
+        .Drop { who } => {
+            if !connected(s, who) { return .None }
+            drop_out(rules, mut w, who)
+        }
+        .Sync { who, db_fails } => {
+            if !connected(s, who) { return .None }
+            if !db_fails {
+                catch_up(rules, mut w, who)
+            } else if s.devices[who].link is .Live {
+                w.devices[who].link = .Behind
+            }
+        }
+        .Read { who } => {
+            if s.read || !connected(s, who) { return .None }
+            w.read = true
+            tell_read(mut w)
+            w.devices[who].read = true
+        }
+        .Reply { who } => {
+            if s.replied || !connected(s, who) { return .None }
+            reply(rules, mut w)
+        }
+        .Swap { gone, here } => {
+            if !connected(s, gone) || !connected(s, here) { return .None }
+            drop_out(rules, mut w, gone)
+            catch_up(rules, mut w, here)
+        }
+        .ReplyDuringSync { who } => {
+            if s.replied || !connected(s, who) || !connected(s, ADA) { return .None }
+            reply(rules, mut w)
+            catch_up(rules, mut w, ADA)
+        }
+    }
+    .Some(w)
+}
+
+priv fn all_acts() -> Vec<Act> {
+    let out: Vec<Act> = [.Swap { gone: PHONE, here: LAPTOP }, .Swap { gone: LAPTOP, here: PHONE }]
+    for who in 0..3 {
+        out.push(.Join { who })
+        out.push(.Drop { who })
+        out.push(.Sync { who, db_fails: false })
+        out.push(.Sync { who, db_fails: true })
+    }
+    for who in 1..3 {
+        out.push(.Read { who })
+        out.push(.Reply { who })
+        out.push(.ReplyDuringSync { who })
+    }
+    out
+}
+
+priv fn start() -> World { World { devices: [Device {}, Device {}, Device {}], replied: false, read: false } }
+
+impl verify.Model<World, Act> for Rules {
+    fn init(_m: Self, mut out: Vec<World>) { out.push(start()) }
+    fn actions(m: Self, s: World, mut out: Vec<Act>) {
+        for a in all_acts() { if step(m, s, a) is .Some(_) { out.push(a) } }
+    }
+    fn step(m: Self, s: World, a: Act) -> Option<World> { step(m, s, a) }
+    fn check(_m: Self, s: World, mut broken: Vec<verify.FailureId>) {
+        for i in 0..s.devices.len() {
+            let d = s.devices[i]
+            if !s.replied && (d.peer_online || (is_ada(i) && d.read)) { broken.push(broke("stranger", "was told")) }
+            if !(d.link is .Live) { continue }
+            if d.peer_online != (s.replied && online(s, !is_ada(i))) { broken.push(broke("presence", "believes what isn't so")) }
+            if d.read != (s.read && (s.replied || !is_ada(i))) { broken.push(broke("read", "believes what isn't so")) }
+        }
+    }
+}
+
+priv fn broke(op: str, what: str) -> verify.FailureId { verify.FailureId.invariant(op, .Custom(what.clone())) }
+
+impl verify.Named<Act> for Rules {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Join { .. } => "join"
+            .Drop { .. } => "drop"
+            .Sync { .. } => "sync"
+            .Read { .. } => "read"
+            .Reply { .. } => "reply"
+            .Swap { .. } => "swap"
+            .ReplyDuringSync { .. } => "reply during sync"
+        }
+    }
+}
+
+/// The real `Hub`, with two flags for a database and clients that believe what they are sent.
+priv struct Real {
+    hub: blood_chat.chat.Hub
+    conns: Vec<Option<blood_chat.hub.ConnId>>
+    told: Vec<Device>
+    serial: u64
+    replied: bool
+    read: bool
+}
+
+priv fn real() -> Real {
+    Real { hub: blood_chat.chat.Hub.new(10), conns: [.None, .None, .None], told: start().devices, serial: 0, replied: false, read: false }
+}
+
+/// One turn, the way `run_turn` does it.
+priv fn turn(mut r: Real, events: Vec<blood_chat.hub.Event>, db_fails: bool) {
+    let work = r.hub.take(events)
+    let out: Vec<blood_chat.hub.Send> = std.mem.replace(mut work.out, [])
+    let batch = blood_chat.store.Batch { sent: [], read: [] }
+    for _ in work.drafts {
+        r.replied = true
+        batch.sent.push(.Stored { id: 2, recipient_id: 1, sender: "ben", created_at: 0, fresh: true, met: .Some(if r.read { 1 } else { 0 }) })
+    }
+    for _ in work.readings {
+        r.read = true
+        batch.read.push(.Stored { sender_id: 1, reader: "ben", up_to: 1, fresh: true, mutual: r.replied })
+    }
+    r.hub.saved(work, .Some(batch), mut out)
+    for s in work.syncs {
+        let ada = s.user_id == 1
+        let peer = blood_chat.store.Peer {
+            id: if ada { 2 } else { 1 },
+            username: if ada { "ben" } else { "ada" },
+            mutual: r.replied,
+            read: if r.read && !ada { 1 } else { 0 },
+            read_by_peer: if r.read && ada { 1 } else { 0 },
+        }
+        let page = blood_chat.store.Page { username: if ada { "ada" } else { "ben" }, messages: [], peers: [peer] }
+        r.hub.synced(s, if db_fails { .None } else { .Some(page) }, mut out)
+    }
+    for s in out {
+        for i in 0..r.conns.len() {
+            if r.conns[i] is .Some(c) && s.to.contains(c) { hear(mut r.told[i], is_ada(i), s.text) }
+        }
+    }
+}
+
+priv fn hear(mut d: Device, ada: bool, text: str) {
+    let .Ok(reply) = (try std.json.decode<blood_chat.protocol.Reply>(text)) else { return }
+    match reply {
+        .Presence { user, online } => if user == (if ada { "ben" } else { "ada" }) { d.peer_online = online }
+        .Read { reader, sender, up_to } => if reader == "ben" && sender == "ada" && up_to == 1 { d.read = true }
+        _ => {}
+    }
+}
+
+priv fn says(conn: blood_chat.hub.ConnId, body: str) -> blood_chat.hub.Event { .Text { conn, body: body.clone() } }
+
+priv const SYNC: str = "{\"type\":\"sync\",\"after_id\":0}"
+priv const REPLY: str = "{\"type\":\"send\",\"client_id\":\"a\",\"to\":\"ada\",\"body\":\"hi\"}"
+priv const READ: str = "{\"type\":\"read\",\"from\":\"ada\",\"up_to\":1}"
+
+priv fn conn_of(r: Real, who: u64) -> blood_chat.hub.ConnId fails { verify.Refused } {
+    if r.conns[who] is .Some(c) { c } else { fail verify.Refused {} }
+}
+
+priv fn forget(mut r: Real, who: u64) {
+    r.conns[who] = .None
+    r.told[who] = Device {}
+}
+
+impl verify.Sut<World, Act> for Real {
+    fn reset(mut sut: Self) { sut = real() }
+
+    fn apply(mut sut: Self, a: Act) fails { verify.Refused } {
+        match a {
+            .Join { who } => {
+                if sut.conns[who] is .Some(_) { fail verify.Refused {} }
+                sut.serial += 1
+                let conn = blood_chat.hub.ConnId { slot: who, serial: sut.serial }
+                sut.conns[who] = .Some(conn)
+                turn(mut sut, [.Opened { conn, owner: if is_ada(who) { 1 } else { 2 } }], false)
+            }
+            .Drop { who } => {
+                let conn = conn_of(sut, who)?
+                forget(mut sut, who)
+                turn(mut sut, [.Closed { conn }], false)
+            }
+            .Sync { who, db_fails } => turn(mut sut, [says(conn_of(sut, who)?, SYNC)], db_fails)
+            .Read { who } => {
+                if sut.read { fail verify.Refused {} }
+                turn(mut sut, [says(conn_of(sut, who)?, READ)], false)
+            }
+            .Reply { who } => {
+                if sut.replied { fail verify.Refused {} }
+                turn(mut sut, [says(conn_of(sut, who)?, REPLY)], false)
+            }
+            .Swap { gone, here } => {
+                let old = conn_of(sut, gone)?
+                let sync = says(conn_of(sut, here)?, SYNC)
+                forget(mut sut, gone)
+                turn(mut sut, [sync, .Closed { conn: old }], false)
+            }
+            .ReplyDuringSync { who } => {
+                if sut.replied { fail verify.Refused {} }
+                turn(mut sut, [says(conn_of(sut, ADA)?, SYNC), says(conn_of(sut, who)?, REPLY)], false)
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> World {
+        let devices = sut.told.clone()
+        for i in 0..devices.len() {
+            if sut.conns[i] is .Some(c) {
+                devices[i].link = if sut.hub.is_live(c) { .Live } else if sut.hub.is_present(c) { .Behind } else { .Catching }
+            }
+        }
+        World { devices, replied: sut.replied, read: sut.read }
+    }
+}
+
+test "whoever has caught up believes what is true, strangers learn nothing, and the real hub agrees" {
+    let spec = verify.spec<Rules, World, Act>(Rules { bug: .None })
+    let space = spec.explore(.{ name: "status" })
+    // Proves the walk reached the interesting part, and wasn't cut short by a rule that never applies.
+    assert space.states_len() > 200
+    let hub = real()
+    spec.conform(space, mut hub, .{ name: "status" })
+}
+
+priv fn explore_with(bug: Bug) -> verify.Proof<Act> {
+    verify.spec<Rules, World, Act>(Rules { bug }).try_explore(.{ name: "status" }).verdict
+}
+
+test "the rules catch the bugs they are there for" {
+    verify.assert_all_break([
+        verify.breaks("offline at the first drop", explore_with(.OfflineAtFirstDrop), op: .Some("presence")),
+        verify.breaks("strangers told too", explore_with(.StrangersToldToo), op: .Some("stranger")),
+        verify.breaks("offline left out", explore_with(.OfflineLeftOut), op: .Some("presence")),
+    ])
+}

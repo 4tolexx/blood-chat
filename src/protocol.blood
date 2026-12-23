@@ -8,6 +8,7 @@ pub const BAD_MESSAGE: str = "bad_message"
 pub const BAD_CLIENT_ID: str = "bad_client_id"
 pub const BAD_BODY: str = "bad_body"
 pub const NO_SUCH_USER: str = "no_such_user"
+pub const NO_SUCH_MESSAGE: str = "no_such_message"
 pub const TRY_AGAIN: str = "try_again"
 pub const SLOW_DOWN: str = "slow_down"
 
@@ -18,6 +19,10 @@ pub enum Request {
     Send { client_id: str, to: str, body: str }
     /// Ask for everything after `after_id`, then for live messages.
     Sync { after_id: i64 }
+    /// The user is writing to `to`. Never answered.
+    Typing { to: str }
+    /// The user has read everything `sender` sent them, up to the message `up_to`.
+    Read { @std.Json(rename: "from") sender: str, up_to: i64 }
 }
 
 @derive(std.Json, Eq, Show)
@@ -28,6 +33,10 @@ pub enum Reply {
     Message { id: i64, @std.Json(rename: "from") sender: str, @std.Json(rename: "to") recipient: str, body: str, created_at: i64 }
     /// The page ended at `last_id`. With `more`, ask again from there.
     SyncDone { last_id: i64, more: bool }
+    Typing { @std.Json(rename: "from") sender: str }
+    /// `reader` has read everything `sender` sent them, up to the message `up_to`.
+    Read { @std.Json(rename: "by") reader: str, @std.Json(rename: "from") sender: str, up_to: i64 }
+    Presence { user: str, online: bool }
     /// `client_id` names the `send` that failed, and is left out for anything else.
     Error { code: str, @std.Json(omit_empty: true) client_id: str }
 }
@@ -43,6 +52,7 @@ pub fn parse(text: str) -> Result<Request, Reply> {
             if body.len() == 0 || body.len() > MAX_BODY { return .Err(refusal(BAD_BODY, client_id)) }
         }
         .Sync { after_id } => if after_id < 0 { return .Err(refusal(BAD_MESSAGE, "")) }
+        .Typing { .. } | .Read { .. } => {}
     }
     .Ok(move req)
 }

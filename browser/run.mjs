@@ -168,8 +168,22 @@ const checks = [
     await ben.click("#talks a");
     await ben.until("the message", "document.querySelector('#messages .in .body')?.textContent === 'Are you coming on Friday?'");
     await ben.until("the count to go", "!document.querySelector('.count') && document.title === 'Blood chat'");
+    await sleep(300);
+    assert.equal(await ada.text("#peer-status"), "", "a stranger was told something");
+    assert.doesNotMatch(await ada.text("#messages .out .note"), /Read/);
     await ben.say("Yes, about seven.");
     await ada.until("the answer", "document.querySelector('#messages .in .body')?.textContent === 'Yes, about seven.'");
+  }],
+  ["both have written, so each sees the other online, writing and reading", async () => {
+    for (const t of [ada, ben]) await t.until("online", "document.getElementById('peer-status').textContent === 'Online' && document.querySelectorAll('#talks .online').length === 1");
+    for (const t of [ada, ben]) await t.until("read", "document.querySelector('#messages .out .note').textContent.endsWith('Read')");
+    await ben.type("#body", "Shall I br");
+    await ada.until("the sign of writing", "document.getElementById('peer-status').textContent === 'Writing…' && document.querySelector('#talks .last').textContent === 'Writing…'");
+    await ada.shot("writing");
+    await ada.until("the sign to go after a pause", "document.getElementById('peer-status').textContent === 'Online'");
+    await ben.call("Input.insertText", { text: "ing" });
+    await ada.until("the sign again", "document.getElementById('peer-status').textContent === 'Writing…'");
+    await ben.eval("document.getElementById('body').value = ''; document.getElementById('body').oninput()");
   }],
   ["Shift+Enter starts a line, and only Enter sends", async () => {
     await ada.type("#body", "Bring:");
@@ -206,6 +220,7 @@ const checks = [
   ["a message written while the server is down arrives once, after it returns", async () => {
     await stopServer("SIGKILL");
     await ada.until("the notice", "document.getElementById('status').textContent.startsWith('Not connected')");
+    assert.equal(await ada.text("#peer-status"), "", "still claims to know who is online");
     await ada.say("I can bring cheese too.");
     await ada.until("an outline", "document.querySelectorAll('#messages .waiting').length === 1");
     await sleep(shots ? 500 : 0);
@@ -238,6 +253,8 @@ const checks = [
     ws.onmessage = () => acks++;
     for (let i = 1; i <= 450; i++) ws.send(JSON.stringify({ type: "send", client_id: `c${i}`, to: "ada", body: `Note ${i}` }));
     await until("450 acks", () => acks === 450);
+    const elsewhere = await Tab.open(adaProfile);
+    await elsewhere.until("the count there", "document.querySelector('.count')?.textContent === '450'");
     ws.close();
     await ada.until("the count", "document.querySelector('.count')?.textContent === '450'");
     await ada.call("Page.reload");
@@ -246,6 +263,8 @@ const checks = [
     await ada.until("the count again", "document.querySelector('.count')?.textContent === '450'");
     await ada.click("#talks a[href='#cara']");
     await ada.until("the newest", "[...document.querySelectorAll('#messages .body')].at(-1)?.textContent === 'Note 450'");
+    await elsewhere.until("the count to go there too", "!document.querySelector('.count')");
+    await call("Target.closeTarget", { targetId: elsewhere.targetId });
     assert.equal(await ada.count("#messages li"), 200);
     assert.ok(await ada.eval("(() => { const s = document.getElementById('scroll'); return s.scrollHeight - s.scrollTop - s.clientHeight < 5; })()"), "not scrolled to the end");
     for (let i = 0; i < 2; i++) { await ada.eval("document.getElementById('scroll').scrollTop = 0"); await ada.click("#earlier"); }
@@ -289,6 +308,12 @@ const checks = [
     await ada.ready();
     await ada.until("the conversations", "document.querySelectorAll('#talks li').length === 2");
     assert.equal(await ada.count(".count"), 0);
+  }],
+  ["someone whose last tab closes is shown offline", async () => {
+    await ada.click("#talks a[href='#ben']");
+    await ada.until("online", "document.getElementById('peer-status').textContent === 'Online'");
+    await call("Target.closeTarget", { targetId: ben.targetId });
+    await ada.until("offline", "document.getElementById('peer-status').textContent === 'Offline' && !document.querySelector('#talks .online')");
   }],
   ["nothing went wrong unseen", async () => {
     for (const t of tabs.values()) assert.deepEqual(t.problems, []);

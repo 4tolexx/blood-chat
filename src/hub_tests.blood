@@ -8,7 +8,7 @@ test "a user's last connection to close leaves nothing behind" {
     let _ = h.take([.Closed { conn: phone }])
     assert h.users.lookup(7) == .Some([laptop])
     let _ = h.take([.Closed { conn: laptop }, .Closed { conn: laptop }])
-    assert h.users.len() == 0 && h.seats.len() == 0
+    assert h.users.len() == 0 && h.seats.len() == 0 && h.online.len() == 0
 }
 
 test "a page stops early when its messages are large, and asks for more" {
@@ -18,7 +18,7 @@ test "a page stops early when its messages are large, and asks for more" {
     let rows: Vec<blood_chat.store.Message> = []
     for id in 1..=40 { rows.push(blood_chat.store.Message { id: id.to_i64(), sender: "ada", recipient: "ben", body: "x".repeat(4096), created_at: 0 }) }
     let out: Vec<blood_chat.hub.Send> = []
-    h.synced(Sync { conn, user_id: 7, after_id: 0 }, .Some(rows), mut out)
+    h.synced(Sync { conn, user_id: 7, after_id: 0 }, .Some(blood_chat.store.Page { username: "ben", messages: rows, peers: [] }), mut out)
     assert out.len() == 17
     assert out[16].text == "{\"type\":\"sync_done\",\"last_id\":16,\"more\":true}"
     assert !h.is_live(conn)

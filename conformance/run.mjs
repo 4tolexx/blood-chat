@@ -80,14 +80,15 @@ class Raw {
     assert.equal(this.buf.length, 0, `unexpected data: ${this.buf.toString()}`);
   }
   say(message) { this.send(frame(TEXT, JSON.stringify(message))); }
-  /** One page of history. */
+  /** One page of history. `status` is what came with the last one, besides messages. */
   async sync(after_id = 0) {
     this.say({ type: "sync", after_id });
-    const messages = [];
+    const messages = [], status = [];
     for (;;) {
       const m = await this.json();
-      if (m.type === "sync_done") return { messages, ...m };
-      assert.equal(m.type, "message"); messages.push(m);
+      if (m.type === "sync_done") { assert.ok(!m.more || !status.length); return { messages, status, ...m }; }
+      if (m.type === "message") { assert.ok(!status.length, "status comes after the messages"); messages.push(m); }
+      else { assert.match(m.type, /^(read|presence)$/); status.push(m); }
     }
   }
   /** Sends one message and returns its ack. */
@@ -129,7 +130,9 @@ async function refused(response, status, code) {
   return r;
 }
 async function signUp(username = newName()) {
-  const r = await post("/register", { username, password: PASSWORD });
+  let r;
+  // The checks need more accounts than the server lets anyone create at once.
+  while ((r = await post("/register", { username, password: PASSWORD })).status === 429) await new Promise((ok) => setTimeout(ok, 500));
   assert.equal(r.status, 201);
   return { username, cookie: cookieOf(r), response: r };
 }
@@ -160,12 +163,25 @@ async function open(extra = "", cookie = session) {
   assert.match(head, /^HTTP\/1\.1 101 /);
   return c;
 }
-/** A connection that has caught up, so live messages reach it. */
+/** A connection that has caught up, so live messages reach it. `status` is what it was told then. */
 async function openLive(cookie) {
   const c = await open("", cookie);
   let at = 0, page;
   do { page = await c.sync(at); at = page.last_id; } while (page.more);
+  c.status = page.status;
   return c;
+}
+/** Closes, and returns once the server has dealt with it. */
+async function leave(c) { c.send(frame(CLOSE, Buffer.from([3, 232]))); await c.closed(1000); }
+const presence = (user, online) => ({ type: "presence", user: user.username, online });
+const read = (by, from, up_to) => ({ type: "read", by: by.username, from: from.username, up_to });
+/** Two new people who have written to each other, and are both offline again. */
+async function friends() {
+  const ada = await signUp(), ben = await signUp();
+  const a = await open("", ada.cookie), b = await open("", ben.cookie);
+  const first = (await a.deliver(ben.username, "hi")).id, reply = (await b.deliver(ada.username, "hello")).id;
+  await leave(a); await leave(b);
+  return { ada, ben, first, reply };
 }
 
 const tests = {
@@ -302,6 +318,9 @@ const tests = {
     const back = await b1.deliver(ada.username, "hello ada", "c1");
     assert.ok(back.id > id);
     for (const c of [a1, a2, b2]) assert.equal((await c.json()).body, "hello ada");
+    // Now that both have written, each hears that the other is here.
+    for (const c of [a1, a2]) assert.deepEqual(await c.json(), presence(ben, true));
+    for (const c of [b1, b2]) assert.deepEqual(await c.json(), presence(ada, true));
     // Sending again changes nothing, whatever the text is now.
     assert.deepEqual(await a2.deliver(ben.username, "different", "c1"), { type: "ack", client_id: "c1", id, created_at });
     await Promise.all([a1, a2, b1, b2].map((c) => c.quiet()));
@@ -330,6 +349,71 @@ const tests = {
     assert.deepEqual(rest.messages.map((m) => m.body), ["while away"]); assert.equal(rest.more, false);
     a.sock.destroy(); again.sock.destroy();
   },
+  async "someone is online from their first device's sync until their last one closes"() {
+    const { ada, ben } = await friends();
+    const a = await openLive(ada.cookie);
+    assert.deepEqual(a.status, [presence(ben, false)]);
+    const phone = await open("", ben.cookie);
+    await a.quiet();
+    assert.deepEqual((await phone.sync()).status, [presence(ada, true)]);
+    assert.deepEqual(await a.json(), presence(ben, true));
+    const laptop = await openLive(ben.cookie);
+    await leave(phone);
+    const a2 = await openLive(ada.cookie);
+    assert.deepEqual(a2.status, [presence(ben, true)]);
+    await a.quiet();
+    laptop.sock.destroy(); // Without saying goodbye.
+    for (const c of [a, a2]) { assert.deepEqual(await c.json(), presence(ben, false)); c.sock.destroy(); }
+  },
+  async "read positions reach the writer and the reader's other devices, and are kept"() {
+    const { ada, ben, first, reply } = await friends();
+    const a = await openLive(ada.cookie), b1 = await openLive(ben.cookie), b2 = await openLive(ben.cookie);
+    assert.deepEqual(await a.json(), presence(ben, true));
+    const next = (await a.deliver(ben.username, "news")).id;
+    for (const c of [b1, b2]) await c.json();
+    b1.say({ type: "read", from: ada.username.toUpperCase(), up_to: next });
+    for (const c of [a, b1, b2]) assert.deepEqual(await c.json(), read(ben, ada, next));
+    // It never moves back, and only the one who asks hears that it didn't move.
+    b1.say({ type: "read", from: ada.username, up_to: first });
+    assert.deepEqual(await b1.json(), read(ben, ada, next));
+    for (const [from, up_to] of [[ada.username, reply], [ada.username, next + 1e9], [ben.username, next], [newName(), next]]) {
+      b1.say({ type: "read", from, up_to });
+      assert.deepEqual(await b1.json(), { type: "error", code: "no_such_message" });
+    }
+    await Promise.all([a, b2].map((c) => c.quiet()));
+    const a2 = await openLive(ada.cookie), b3 = await openLive(ben.cookie);
+    assert.deepEqual(a2.status, [read(ben, ada, next), presence(ben, true)]);
+    assert.deepEqual(b3.status, [read(ben, ada, next), presence(ada, true)]);
+    for (const c of [a, a2, b1, b2, b3]) c.sock.destroy();
+  },
+  async "typing reaches every device of the other person, and is never answered"() {
+    const { ada, ben } = await friends();
+    const a1 = await openLive(ada.cookie), a2 = await openLive(ada.cookie);
+    const b1 = await openLive(ben.cookie), b2 = await openLive(ben.cookie), late = await open("", ben.cookie);
+    for (const c of [a1, a2]) assert.deepEqual(await c.json(), presence(ben, true));
+    a1.say({ type: "typing", to: ben.username.toUpperCase() });
+    for (const c of [b1, b2]) assert.deepEqual(await c.json(), { type: "typing", from: ada.username });
+    for (const to of [newName(), ada.username, myself, ""]) a1.say({ type: "typing", to });
+    await Promise.all([a1, a2, b1, b2, late].map((c) => c.quiet()));
+    for (const c of [a1, a2, b1, b2, late]) c.sock.destroy();
+  },
+  async "a stranger learns nothing until they get an answer"() {
+    const ada = await signUp(), ben = await signUp();
+    const a = await openLive(ada.cookie), b1 = await openLive(ben.cookie), b2 = await openLive(ben.cookie);
+    const { id } = await a.deliver(ben.username, "are you there?");
+    for (const c of [b1, b2]) assert.equal((await c.json()).id, id);
+    a.say({ type: "typing", to: ben.username }); b1.say({ type: "typing", to: ada.username });
+    b1.say({ type: "read", from: ada.username, up_to: id });
+    for (const c of [b1, b2]) assert.deepEqual(await c.json(), read(ben, ada, id));
+    await leave(b2);
+    assert.deepEqual((await openLive(ada.cookie)).status, []);
+    await Promise.all([a, b1].map((c) => c.quiet()));
+    await b1.deliver(ada.username, "I am now");
+    assert.equal((await a.json()).body, "I am now");
+    assert.deepEqual([await a.json(), await a.json()], [presence(ben, true), read(ben, ada, id)]);
+    assert.deepEqual(await b1.json(), presence(ada, true));
+    a.sock.destroy(); b1.sock.destroy();
+  },
   async "mistakes are answered, and the connection goes on"() {
     const c = await open();
     const send = { type: "send", client_id: "e1", to: myself, body: "x" };
@@ -337,6 +421,8 @@ const tests = {
       ["not json", "bad_message"], [{ type: "nope" }, "bad_message"], [{ type: "sync", after_id: -1 }, "bad_message"],
       [{ ...send, client_id: "" }, "bad_client_id"], [{ ...send, client_id: "x".repeat(65) }, "bad_client_id"],
       [{ ...send, body: "" }, "bad_body", "e1"], [{ ...send, body: "x".repeat(4097) }, "bad_body", "e1"],
+      [{ type: "typing" }, "bad_message"], [{ type: "read", from: myself }, "bad_message"],
+      [{ type: "read", from: myself, up_to: 1e15 }, "no_such_message"], [{ type: "read", from: "not a name", up_to: 1 }, "no_such_message"],
       [{ ...send, to: newName() }, "no_such_user", "e1"], [{ ...send, to: "not a name" }, "no_such_user", "e1"],
     ];
     for (const [message, code, client_id] of cases) {

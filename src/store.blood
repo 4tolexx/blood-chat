@@ -32,6 +32,20 @@ priv const MESSAGES: str = """
     CREATE INDEX messages_by_recipient ON messages(recipient_id, id);
     """
 
+/// What one person did in their conversation with another: a row exists once they wrote or read.
+priv const TALKS: str = """
+    CREATE TABLE talks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        peer_id INTEGER NOT NULL REFERENCES users(id),
+        wrote INTEGER NOT NULL,
+        last_read_id INTEGER NOT NULL
+    );
+    INSERT INTO talks(user_id, peer_id, wrote, last_read_id)
+        SELECT DISTINCT sender_id, recipient_id, 1, 0 FROM messages WHERE sender_id <> recipient_id;
+    CREATE UNIQUE INDEX talks_by_pair ON talks(user_id, peer_id);
+    """
+
 @derive(sql.Row, Eq, Show)
 pub struct User {
     pub id: i64
@@ -50,6 +64,7 @@ pub fn migrate() needs { sql.Db } fails { sql.Error } {
     let _ = sql.migrate([
         sql.Migration { version: 1, name: "accounts", up: ACCOUNTS },
         sql.Migration { version: 2, name: "messages", up: MESSAGES },
+        sql.Migration { version: 3, name: "talks", up: TALKS },
     ])?
 }
 
@@ -103,8 +118,9 @@ pub struct Draft {
 @derive(Eq, Show)
 pub enum Saved {
     /// `fresh` is false when this sender already stored a message under the same `client_id`. The
-    /// rest then describes that first message.
-    Stored { id: i64, recipient_id: i64, sender: str, created_at: i64, fresh: bool }
+    /// rest then describes that first message. `met` is set by the message that completes a pair who
+    /// have both written, and holds the last id its sender had read from the other.
+    Stored { id: i64, recipient_id: i64, sender: str, created_at: i64, fresh: bool, met: Option<i64> }
     NoSuchUser
 }
 
@@ -130,17 +146,42 @@ priv struct Original {
     created_at: i64
 }
 
-/// Stores every draft in one transaction, so a busy turn waits for the disk once. Either all of
-/// them are stored when this returns, or it fails and none are.
-pub fn save_messages(drafts: Vec<Draft>, now_ms: i64) -> Vec<Saved> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+/// A user's report that they have read everything from one person, up to the message `up_to`.
+@derive(Eq, Show)
+pub struct Reading {
+    pub user_id: i64
+    /// The username of who wrote the messages, already in lowercase.
+    pub sender: str
+    pub up_to: i64
+}
+
+@derive(Eq, Show)
+pub enum Read {
+    /// `up_to` is the position now stored, which never moves back. `fresh` says whether it moved, and
+    /// `mutual` whether both have written, so that the sender may know.
+    Stored { sender_id: i64, reader: str, up_to: i64, fresh: bool, mutual: bool }
+    /// The message isn't one that person sent to this user.
+    NoSuchMessage
+}
+
+/// What one turn stored. Each list lines up with the one it answers.
+pub struct Batch {
+    pub sent: Vec<Saved>
+    pub read: Vec<Read>
+}
+
+/// Stores a whole turn in one transaction, so a busy one waits for the disk once. Either all of it is
+/// stored when this returns, or it fails and none is.
+pub fn save(drafts: Vec<Draft>, readings: Vec<Reading>, now_ms: i64) -> Batch needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
     // An ack promises the message is stored, so the commit has to reach the disk itself. Set each
     // time, because Blood silently replaces a damaged connection with one that has the default.
     sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
     sql.tx_write({ mut t =>
         provide { sql.InTx(t.id()) } {
-            let out: Vec<Saved> = Vec.with_capacity(drafts.len())
-            for d in drafts { out.push(save_message(d, now_ms)?) }
-            out
+            let batch = Batch { sent: Vec.with_capacity(drafts.len()), read: Vec.with_capacity(readings.len()) }
+            for d in drafts { batch.sent.push(save_message(d, now_ms)?) }
+            for r in readings { batch.read.push(save_reading(r)?) }
+            batch
         }
     })?
 }
@@ -154,9 +195,70 @@ priv fn save_message(d: Draft, now_ms: i64) -> Saved needs { sql.Db } fails { sq
     let client_id = d.client_id
     let body = d.body
     let added = sql"INSERT INTO messages(sender_id, recipient_id, client_id, body, created_at) VALUES($sender_id, $recipient_id, $client_id, $body, $now_ms) ON CONFLICT(sender_id, client_id) DO NOTHING RETURNING id".scalar_opt<i64>()?
-    if added is .Some(id) { return .Stored { id, recipient_id, sender: r.sender, created_at: now_ms, fresh: true } }
+    if added is .Some(id) {
+        let met = note_writing(sender_id, recipient_id)?
+        return .Stored { id, recipient_id, sender: r.sender, created_at: now_ms, fresh: true, met }
+    }
     let first = sql"SELECT id, recipient_id, created_at FROM messages WHERE sender_id = $sender_id AND client_id = $client_id".query_one<Original>()?
-    .Stored { id: first.id, recipient_id: first.recipient_id, sender: r.sender, created_at: first.created_at, fresh: false }
+    .Stored { id: first.id, recipient_id: first.recipient_id, sender: r.sender, created_at: first.created_at, fresh: false, met: .None }
+}
+
+@derive(sql.Row, Copy)
+priv struct Talk {
+    id: i64
+    wrote: bool
+    last_read_id: i64
+}
+
+priv fn talk(user_id: i64, peer_id: i64) -> Option<Talk> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, wrote, last_read_id FROM talks INDEXED BY talks_by_pair WHERE user_id = $user_id AND peer_id = $peer_id".query_opt<Talk>()?
+}
+
+priv fn has_written(user_id: i64, peer_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if talk(user_id, peer_id)? is .Some(t) { t.wrote } else { false }
+}
+
+/// Remembers that one user has written to another. Answers what `Saved.met` holds.
+priv fn note_writing(user_id: i64, peer_id: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    if user_id == peer_id { return .None }
+    let last_read_id: i64 = 0
+    if talk(user_id, peer_id)? is .Some(t) {
+        if t.wrote { return .None }
+        last_read_id = t.last_read_id
+        let id = t.id
+        let _ = sql"UPDATE talks SET wrote = 1 WHERE id = $id".exec()?
+    } else {
+        let _ = sql"INSERT INTO talks(user_id, peer_id, wrote, last_read_id) VALUES($user_id, $peer_id, 1, 0)".exec()?
+    }
+    if has_written(peer_id, user_id)? { .Some(last_read_id) } else { .None }
+}
+
+priv fn save_reading(r: Reading) -> Read needs { sql.Db } fails { sql.Error } {
+    let user_id = r.user_id
+    let up_to = r.up_to
+    // Only a real message counts, or a made-up id could mark messages as read before they are written.
+    let found = sql"SELECT sender_id, recipient_id FROM messages WHERE id = $up_to".query_opt<Parties>()?
+    let .Some(m) = found else { return .NoSuchMessage }
+    let sender_id = m.sender_id
+    if m.recipient_id != user_id || sender_id == user_id || username(sender_id)? != r.sender { return .NoSuchMessage }
+    let reader = username(user_id)?
+    let .Some(t) = talk(user_id, sender_id)? else {
+        let _ = sql"INSERT INTO talks(user_id, peer_id, wrote, last_read_id) VALUES($user_id, $sender_id, 0, $up_to)".exec()?
+        return .Stored { sender_id, reader, up_to, fresh: true, mutual: false }
+    }
+    let fresh = up_to > t.last_read_id
+    if fresh {
+        let id = t.id
+        let _ = sql"UPDATE talks SET last_read_id = $up_to WHERE id = $id".exec()?
+    }
+    // Whoever sent the message has written, so only this side is in question.
+    .Stored { sender_id, reader, up_to: if fresh { up_to } else { t.last_read_id }, fresh, mutual: t.wrote }
+}
+
+@derive(sql.Row, Copy)
+priv struct Parties {
+    sender_id: i64
+    recipient_id: i64
 }
 
 @derive(sql.Row, Copy)
@@ -169,6 +271,57 @@ priv struct Party {
 priv struct Content {
     body: str
     created_at: i64
+}
+
+/// One page of a user's history.
+pub struct Page {
+    pub username: str
+    /// Oldest first.
+    pub messages: Vec<Message>
+    /// The user's conversations as they stand, read only together with the last messages.
+    pub peers: Vec<Peer>
+}
+
+/// How things stand between a user and someone they have written to or read.
+@derive(Eq, Show)
+pub struct Peer {
+    pub id: i64
+    pub username: str
+    /// Both have written to each other.
+    pub mutual: bool
+    /// The last id the user has read from this person, and this person from the user. 0 is none.
+    pub read: i64
+    pub read_by_peer: i64
+}
+
+/// Up to `limit` messages after `after_id` that `user_id` sent or received. When there are fewer, that
+/// was the end, and up to `max_peers` conversations come with them.
+pub fn page_after(user_id: i64, after_id: i64, limit: i64, max_peers: i64) -> Page needs { sql.Db } fails { sql.Error } {
+    let messages = messages_after(user_id, after_id, limit)?
+    let peers: Vec<Peer> = if messages.len() < limit.to_u64() { peers_of(user_id, max_peers)? } else { [] }
+    Page { username: username(user_id)?, messages, peers }
+}
+
+@derive(sql.Row, Copy)
+priv struct OwnTalk {
+    peer_id: i64
+    wrote: bool
+    last_read_id: i64
+}
+
+/// The conversations with the newest reading first, so that a limit leaves out the quietest ones.
+priv fn peers_of(user_id: i64, limit: i64) -> Vec<Peer> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT peer_id, wrote, last_read_id FROM talks INDEXED BY talks_by_pair WHERE user_id = $user_id".query_as<OwnTalk>()?
+    rows.sort_by { a, b => b.last_read_id.cmp(a.last_read_id) }
+    rows.truncate(limit.to_u64())
+    let out: Vec<Peer> = Vec.with_capacity(rows.len())
+    for t in rows {
+        let theirs = talk(t.peer_id, user_id)?
+        let wrote_back = if theirs is .Some(p) { p.wrote } else { false }
+        let read_by_peer = if theirs is .Some(p) { p.last_read_id } else { 0 }
+        out.push(Peer { id: t.peer_id, username: username(t.peer_id)?, mutual: t.wrote && wrote_back, read: t.last_read_id, read_by_peer })
+    }
+    out
 }
 
 /// Up to `limit` messages after `after_id` that `user_id` sent or received, oldest first.
