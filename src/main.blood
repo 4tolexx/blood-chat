@@ -8,6 +8,10 @@ priv const DRAIN_MS: u64 = 2000
 priv const HUB_CHECK_MS: u64 = 1000
 priv const DEFAULT_DATABASE: str = "chat.db"
 
+/// How far the log grows, in 4 KiB pages, before it is folded into the database. The default of 1000
+/// interrupts a busy server too often, and much more makes each interruption long.
+priv const CHECKPOINT_PAGES: u64 = 4000
+
 pub struct BadPort { given: str }
 
 /// The port in `text`; 0 asks the system for a free one.
@@ -23,9 +27,9 @@ pub fn main() -> u8 {
         let database = std.sys.Env.var("DATABASE") ?? DEFAULT_DATABASE
         try {
             let port = parse_port(std.sys.Env.var("PORT"))?
-            provide { sql.sqlite.Open(database, .{}) } {
+            provide { sql.sqlite.Open(database, database_options()) } {
                 blood_chat.store.migrate()?
-                serve(port, std.sys.Env.var("ORIGIN"))?
+                serve(port, std.sys.Env.var("ORIGIN"), database)?
             }
             0
         } catch {
@@ -36,6 +40,10 @@ pub fn main() -> u8 {
     }
 }
 
+/// `trusted` means the indexes in our own file are taken to be right, as standard SQLite does. Without
+/// it every save first re-reads whole indexes, and so gets slower with each message ever stored.
+priv fn database_options() -> sql.sqlite.OpenOptions { .{ trusted: true } }
+
 priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
     std.sys.Stdio.eprintln("error: $why")
     1
@@ -43,8 +51,8 @@ priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
 
 /// `origin` is the address people use, such as `https://chat.example.com`. Without it only
 /// loopback addresses are accepted.
-priv fn serve(port: u16, origin: Option<str>)
-    needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+priv fn serve(port: u16, origin: Option<str>, database: str)
+    needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
     let listener = http.listen_on(http.LOOPBACK, port)?
@@ -61,8 +69,8 @@ priv fn serve(port: u16, origin: Option<str>)
     let handover = std.sync.Channel.new<std.sys.Poller>(1)
     defer std.sync.Channel.release(move handover)
     let _ = handover.try_send(move poller)
-    let inbox = std.sync.Channel.new<blood_chat.hub.NewConn>(INBOX_SIZE)
-    defer inbox.close_drain { move c => blood_chat.hub.NewConn.close(move c) }
+    let inbox = std.sync.Channel.new<blood_chat.hub.Mail>(INBOX_SIZE)
+    defer inbox.close_drain { move m => blood_chat.hub.Mail.discard(move m) }
 
     let site = blood_chat.web.Site.new(origin, std.sys.Net.local_port(listener)?)
     let gate = std.sync.Shared.new_mutex(blood_chat.web.Gate.new() catch {
@@ -74,7 +82,7 @@ priv fn serve(port: u16, origin: Option<str>)
             err => fail std.sys.io(.Invalid, "routes: ${std.text.show(err)}")
         }
         scope {
-            let hub = fork { run_hub(handover, inbox)? }
+            let hub = fork { run_hub(handover, inbox, database)? }
             let served = try { serve_http(listener, signals, router, inbox)? }
             // Tell the hub to finish, whether HTTP ended by request or by failure.
             inbox.close()
@@ -86,10 +94,22 @@ priv fn serve(port: u16, origin: Option<str>)
     }
 }
 
-priv fn run_hub(handover: std.sync.Channel<std.sys.Poller>, inbox: std.sync.Channel<blood_chat.hub.NewConn>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+/// The hub thread. It has its own database connection, because one can't be shared between threads.
+priv fn run_hub(handover: std.sync.Channel<std.sys.Poller>, inbox: std.sync.Channel<blood_chat.hub.Mail>, database: str)
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError }
 {
-    if move handover.try_recv() is .Ok(poller) { blood_chat.hub.run(move poller, inbox)? }
+    // However this ends, the HTTP side has to hear of it.
+    defer inbox.close()
+    let .Ok(poller) = move handover.try_recv() else { return }
+    try {
+        provide { sql.sqlite.Open(database, database_options()), blood_chat.chat.Live } {
+            sql.sqlite.Sqlite.pragma_exec("wal_autocheckpoint = $CHECKPOINT_PAGES")?
+            blood_chat.hub.run(move poller, inbox)?
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail std.sys.io(kind, path)
+        err => fail std.sys.io(.Invalid, "the hub's database: ${std.text.show(err)}")
+    }
 }
 
 /// Serves HTTP until a signal arrives or the hub stops (which closes `inbox`).
@@ -97,7 +117,7 @@ priv fn serve_http(
     listener: std.os.Fd,
     signals: std.sys.SignalWatcher,
     router: http.Router,
-    inbox: std.sync.Channel<blood_chat.hub.NewConn>,
+    inbox: std.sync.Channel<blood_chat.hub.Mail>,
 )
     needs { http.StreamApp, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio }
     fails { std.sys.IoError }

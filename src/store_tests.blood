@@ -1,0 +1,65 @@
+namespace blood_chat.store
+
+/// Three users, ids 1 to 3.
+priv fn three_users() needs { sql.Db } fails { sql.Error } {
+    migrate()?
+    for name in ["ada", "ben", "cy"] { let _ = add_user(name, [1], [2], 0)? }
+}
+
+priv fn draft(sender_id: i64, client_id: str, to: str, body: str) -> Draft {
+    Draft { sender_id, client_id: client_id.clone(), to: to.clone(), body: body.clone() }
+}
+
+priv fn ids(messages: Vec<Message>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for m in messages { out.push(m.id) }
+    out
+}
+
+test "a resend answers the first message, and an unknown recipient stores nothing" {
+    provide { sql.sqlite.Memory } {
+        three_users()?
+        let first = save_messages([draft(1, "a", "ben", "hi"), draft(1, "b", "nobody", "hi"), draft(1, "a", "cy", "changed")], 10)?
+        assert first[0] == .Stored { id: 1, recipient_id: 2, sender: "ada", created_at: 10, fresh: true }
+        assert first[1] == .NoSuchUser
+        assert first[2] == .Stored { id: 1, recipient_id: 2, sender: "ada", created_at: 10, fresh: false }
+        // Another sender may use the same client id.
+        assert save_messages([draft(2, "a", "ada", "yo")], 20)?[0] is .Stored { fresh: true, .. }
+        assert messages_after(1, 0, 10)?.len() == 2
+    }
+}
+
+test "a batch that fails part way stores nothing at all" {
+    provide { sql.sqlite.Memory } {
+        three_users()?
+        sql.exec_script("CREATE TRIGGER no_boom BEFORE INSERT ON messages WHEN NEW.body = 'boom' BEGIN SELECT RAISE(ABORT, 'boom'); END")?
+        assert (try save_messages([draft(1, "a", "ben", "hi"), draft(1, "b", "ben", "boom")], 10)) is .Err(_)
+        assert messages_after(1, 0, 10)?.len() == 0
+        // The connection is still usable, and the resend is stored.
+        assert save_messages([draft(1, "a", "ben", "hi")], 11)?[0] is .Stored { fresh: true, .. }
+    }
+}
+
+test "history holds what a user sent and received, in order, once, and nobody else's" {
+    provide { sql.sqlite.Memory } {
+        three_users()?
+        let _ = save_messages([
+            draft(1, "a", "ben", "1"), draft(2, "a", "ada", "2"), draft(2, "b", "cy", "3"),
+            draft(1, "b", "ada", "4"), draft(3, "a", "ada", "5"), draft(1, "c", "cy", "6"),
+        ], 10)?
+        assert ids(messages_after(1, 0, 10)?) == [1, 2, 4, 5, 6]
+        assert ids(messages_after(1, 2, 2)?) == [4, 5]
+        assert ids(messages_after(3, 0, 10)?) == [3, 5, 6]
+        assert messages_after(2, 0, 1)?[0] == Message { id: 1, sender: "ada", recipient: "ben", body: "1", created_at: 10 }
+    }
+}
+
+test "messages are saved at full durability, even on a connection that lost the setting" {
+    provide { sql.sqlite.Memory } {
+        three_users()?
+        sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
+        assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 1
+        let _ = save_messages([draft(1, "a", "ben", "hi")], 10)?
+        assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
+    }
+}

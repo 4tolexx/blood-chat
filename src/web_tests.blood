@@ -31,14 +31,24 @@ test "the cookie is Secure only when the site is served over https" {
 test "an admitted connection is claimed once, and never by a later one in the same slot" {
     let gate = Gate.new()?
     let id = http.ConnId { slot: 7, gen: 1 }
-    gate.admit(id, 42)
-    assert gate.claim(id) == .Some(42)
+    gate.admit(id, 42, 9)
+    let first = gate.claim(id) ?? return assert false
+    assert first.user_id == 42 && first.group == 9
     assert gate.claim(id) is .None
 
     // Admitted, then dropped before its socket was handed over.
-    gate.admit(id, 42)
+    gate.admit(id, 42, 9)
     assert gate.claim(http.ConnId { slot: 7, gen: 2 }) is .None
     assert gate.claim(id) is .None
+}
+
+test "logging out withdraws a connection that is still being handed over" {
+    let gate = Gate.new()?
+    gate.admit(http.ConnId { slot: 1, gen: 1 }, 42, 9)
+    gate.admit(http.ConnId { slot: 2, gen: 1 }, 42, 8)
+    gate.withdraw(9)
+    assert gate.claim(http.ConnId { slot: 1, gen: 1 }) is .None
+    assert gate.claim(http.ConnId { slot: 2, gen: 1 }) is .Some(_)
 }
 
 test "five logins a minute per name, and other names are unaffected" {

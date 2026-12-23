@@ -73,6 +73,33 @@ class Raw {
     });
   }
   async text() { const f = await this.frame(); assert.equal(f.op, TEXT); assert.ok(f.fin); return f.body.toString(); }
+  async json() { return JSON.parse(await this.text()); }
+  /** Checks that nothing arrives for a while. */
+  async quiet(ms = 150) {
+    await new Promise((r) => setTimeout(r, ms));
+    assert.equal(this.buf.length, 0, `unexpected data: ${this.buf.toString()}`);
+  }
+  say(message) { this.send(frame(TEXT, JSON.stringify(message))); }
+  /** One page of history. */
+  async sync(after_id = 0) {
+    this.say({ type: "sync", after_id });
+    const messages = [];
+    for (;;) {
+      const m = await this.json();
+      if (m.type === "sync_done") return { messages, ...m };
+      assert.equal(m.type, "message"); messages.push(m);
+    }
+  }
+  /** Sends one message and returns its ack. */
+  async deliver(to, body, client_id = newId()) {
+    this.say({ type: "send", client_id, to, body });
+    return this.acked(client_id);
+  }
+  async acked(client_id) {
+    const m = await this.json();
+    assert.equal(m.type, "ack", JSON.stringify(m)); assert.equal(m.client_id, client_id);
+    return m;
+  }
   async closed(code) {
     const f = await this.frame();
     assert.equal(f.op, CLOSE);
@@ -107,17 +134,37 @@ async function signUp(username = newName()) {
   return { username, cookie: cookieOf(r), response: r };
 }
 
-let session; // Cookie of the account the WebSocket checks use.
+const newId = () => randomBytes(8).toString("hex");
+let session, myself; // Cookie and name of the account the framing checks use.
+/** A `send` to ourselves, as text, and a check that exactly this body was stored. */
+function note(body) {
+  const client_id = newId();
+  return {
+    text: JSON.stringify({ type: "send", client_id, to: myself, body }),
+    async arrived(c) {
+      const { id } = await c.acked(client_id);
+      const { messages } = await c.sync(id - 1);
+      assert.equal(messages[0].id, id); assert.equal(messages[0].body, body);
+    },
+  };
+}
 const KEY = "dGhlIHNhbXBsZSBub25jZQ==";
 const request = (headers = {}, path = url.pathname) => {
   const h = { Host: url.host, Upgrade: "websocket", Connection: "Upgrade", "Sec-WebSocket-Key": KEY, "Sec-WebSocket-Version": "13", Cookie: session, ...headers };
   return `GET ${path} HTTP/1.1\r\n` + Object.entries(h).filter(([, v]) => v !== null).map(([k, v]) => `${k}: ${v}\r\n`).join("") + "\r\n";
 };
-async function open(extra = "") {
+async function open(extra = "", cookie = session) {
   const c = new Raw();
-  c.send(request(), extra);
+  c.send(request({ Cookie: cookie }), extra);
   const head = await c.head();
   assert.match(head, /^HTTP\/1\.1 101 /);
+  return c;
+}
+/** A connection that has caught up, so live messages reach it. */
+async function openLive(cookie) {
+  const c = await open("", cookie);
+  let at = 0, page;
+  do { page = await c.sync(at); at = page.last_id; } while (page.more);
   return c;
 }
 
@@ -202,13 +249,15 @@ const tests = {
       c.sock.destroy();
     }
   },
-  async "echo with a real WebSocket client, then a clean close"() {
+  async "a real WebSocket client, then a clean close"() {
     const ws = new WebSocket(url, { headers: { Cookie: session } });
     await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = no; });
-    for (const text of ["hello", "", "héllo 👋", "x".repeat(MAX)]) {
-      const got = new Promise((r) => { ws.onmessage = (e) => r(e.data); });
-      ws.send(text);
-      assert.equal(await got, text);
+    for (const body of ["hello", "héllo 👋", "x".repeat(4096)]) {
+      const got = new Promise((r) => { ws.onmessage = (e) => r(JSON.parse(e.data)); });
+      ws.send(JSON.stringify({ type: "send", client_id: "ws" + body.length, to: myself, body }));
+      const ack = await got;
+      assert.equal(ack.type, "ack"); assert.equal(ack.client_id, "ws" + body.length);
+      assert.ok(Math.abs(Date.now() - ack.created_at) < 5000);
     }
     const closed = new Promise((r) => { ws.onclose = r; });
     ws.close(1000);
@@ -216,32 +265,98 @@ const tests = {
     assert.equal(e.code, 1000); assert.ok(e.wasClean);
   },
   async "a frame sent in the same packet as the upgrade is answered"() {
-    const c = await open(frame(TEXT, "early"));
-    assert.equal(await c.text(), "early");
+    const n = note("early");
+    const c = await open(frame(TEXT, n.text));
+    await n.arrived(c);
     c.sock.destroy();
   },
   async "half a frame with the upgrade, the rest later"() {
-    const f = frame(TEXT, "split");
+    const n = note("split"), f = frame(TEXT, n.text);
     const c = await open(f.subarray(0, 4));
     await new Promise((r) => setTimeout(r, 50));
     c.send(f.subarray(4));
-    assert.equal(await c.text(), "split");
+    await n.arrived(c);
     c.sock.destroy();
   },
   async "one byte at a time"() {
-    const c = await open();
-    for (const b of frame(TEXT, "slow é")) { c.send([b]); await new Promise((r) => setTimeout(r, 1)); }
-    assert.equal(await c.text(), "slow é");
+    const c = await open(), n = note("slow é");
+    for (const b of frame(TEXT, n.text)) { c.send([b]); await new Promise((r) => setTimeout(r, 1)); }
+    await n.arrived(c);
     c.sock.destroy();
   },
   async "fragments join, with a ping answered between them"() {
-    const c = await open();
-    const e = Buffer.from("é");
-    c.send(frame(TEXT, e.subarray(0, 1), { fin: false }), frame(PING, "hb"), frame(CONT, e.subarray(1)));
+    const c = await open(), n = note("é");
+    const e = Buffer.from(n.text), cut = e.indexOf(Buffer.from("é")) + 1; // Inside the character.
+    c.send(frame(TEXT, e.subarray(0, cut), { fin: false }), frame(PING, "hb"), frame(CONT, e.subarray(cut)));
     const pong = await c.frame();
     assert.equal(pong.op, PONG); assert.equal(pong.body.toString(), "hb");
-    assert.equal(await c.text(), "é");
+    await n.arrived(c);
     c.sock.destroy();
+  },
+  async "two people chat, and every device hears about it"() {
+    const ada = await signUp(), ben = await signUp();
+    const [a1, a2, b1, b2] = await Promise.all([ada, ada, ben, ben].map((u) => openLive(u.cookie)));
+    const { id, created_at } = await a1.deliver(ben.username.toUpperCase(), "hi \"ben\"\n👋", "c1");
+    const want = { type: "message", id, from: ada.username, to: ben.username, body: "hi \"ben\"\n👋", created_at };
+    for (const c of [a2, b1, b2]) assert.deepEqual(await c.json(), want);
+    const back = await b1.deliver(ada.username, "hello ada", "c1");
+    assert.ok(back.id > id);
+    for (const c of [a1, a2, b2]) assert.equal((await c.json()).body, "hello ada");
+    // Sending again changes nothing, whatever the text is now.
+    assert.deepEqual(await a2.deliver(ben.username, "different", "c1"), { type: "ack", client_id: "c1", id, created_at });
+    await Promise.all([a1, a2, b1, b2].map((c) => c.quiet()));
+    for (const c of [a1, a2, b1, b2]) c.sock.destroy();
+  },
+  async "someone who was away catches up in order, page by page"() {
+    const ada = await signUp(), ben = await signUp();
+    const a = await openLive(ada.cookie), sent = [];
+    for (let i = 0; i < 230; i++) a.say({ type: "send", client_id: `m${i}`, to: ben.username, body: `n${i}` });
+    for (let i = 0; i < 230; i++) sent.push((await a.acked(`m${i}`)).id);
+    const b = await open("", ben.cookie);
+    const first = await b.sync(0);
+    assert.ok(first.more); assert.equal(first.messages.length, 100);
+    // A new message must wait its turn, or Ben would remember an id past what he is missing.
+    sent.push((await a.deliver(ben.username, "n230")).id);
+    await b.quiet();
+    const got = [...first.messages];
+    for (let page = first; page.more;) { page = await b.sync(page.last_id); got.push(...page.messages); }
+    assert.deepEqual(got.map((m) => m.id), sent);
+    assert.deepEqual(got.map((m) => m.body), sent.map((_, i) => `n${i}`));
+    sent.push((await a.deliver(ben.username, "live now")).id);
+    assert.equal((await b.json()).id, sent.at(-1));
+    b.sock.destroy();
+    await a.deliver(ben.username, "while away");
+    const again = await open("", ben.cookie), rest = await again.sync(sent.at(-1));
+    assert.deepEqual(rest.messages.map((m) => m.body), ["while away"]); assert.equal(rest.more, false);
+    a.sock.destroy(); again.sock.destroy();
+  },
+  async "mistakes are answered, and the connection goes on"() {
+    const c = await open();
+    const send = { type: "send", client_id: "e1", to: myself, body: "x" };
+    const cases = [
+      ["not json", "bad_message"], [{ type: "nope" }, "bad_message"], [{ type: "sync", after_id: -1 }, "bad_message"],
+      [{ ...send, client_id: "" }, "bad_client_id"], [{ ...send, client_id: "x".repeat(65) }, "bad_client_id"],
+      [{ ...send, body: "" }, "bad_body", "e1"], [{ ...send, body: "x".repeat(4097) }, "bad_body", "e1"],
+      [{ ...send, to: newName() }, "no_such_user", "e1"], [{ ...send, to: "not a name" }, "no_such_user", "e1"],
+    ];
+    for (const [message, code, client_id] of cases) {
+      c.send(frame(TEXT, typeof message === "string" ? message : JSON.stringify(message)));
+      assert.deepEqual(await c.json(), { type: "error", code, ...(client_id && { client_id }) });
+    }
+    const two = frame(TEXT, JSON.stringify({ type: "sync", after_id: 1e15 }));
+    c.send(two, two);
+    const answers = [await c.json(), await c.json()].map((m) => m.code ?? m.type).sort();
+    assert.deepEqual(answers, ["slow_down", "sync_done"]);
+    c.sock.destroy();
+  },
+  async "logging out closes that session's connections, and no others"() {
+    const { username, cookie } = await signUp();
+    const other = cookieOf(await post("/login", { username, password: PASSWORD }));
+    const mine = await Promise.all([openLive(cookie), openLive(cookie)]), kept = await openLive(other);
+    assert.equal((await post("/logout", "", { Cookie: cookie })).status, 204);
+    await Promise.all(mine.map((c) => { c.send(frame(CLOSE, Buffer.from([15, 161]))); return c.closed(4001); }));
+    await kept.deliver(username, "still here");
+    kept.sock.destroy();
   },
   async "protocol errors get the right close code"() {
     const cases = {
@@ -274,28 +389,35 @@ const tests = {
     await c.until(() => (c.reset || c.sock.destroyed ? true : undefined));
   },
   async "a client that never reads is dropped, others carry on"() {
-    const slow = await open(), ok = await open();
+    const ada = await signUp(), ben = await signUp();
+    const slow = await openLive(ben.cookie), ok = await openLive(ben.cookie), a = await openLive(ada.cookie);
     slow.sock.pause();
-    let gone = false; slow.sock.on("error", () => { gone = true; }); slow.sock.on("close", () => { gone = true; });
-    const big = frame(TEXT, "x".repeat(MAX));
-    for (let i = 0; i < 4000 && !gone; i++) {
-      if (!slow.sock.write(big)) await new Promise((r) => setTimeout(r, 1));
+    let sent = 0;
+    // 10 MB in all: far more than the kernel's own buffers plus the server's limit.
+    for (let round = 0; round < 100; round++) {
+      const from = sent;
+      for (; sent < from + 25; sent++) a.say({ type: "send", client_id: `s${sent}`, to: ben.username, body: "x".repeat(4096) });
+      for (let i = from; i < sent; i++) { await a.acked(`s${i}`); assert.equal((await ok.json()).type, "message"); }
     }
-    assert.ok(gone, "server kept buffering for a client that never reads");
-    ok.send(frame(TEXT, "still here")); assert.equal(await ok.text(), "still here");
-    ok.sock.destroy();
+    slow.sock.resume();
+    let received = 0;
+    await assert.rejects(async () => { for (;;) { await slow.json(); received++; } }, /closed before a frame/);
+    assert.ok(received < sent, "server kept buffering for a client that never reads");
+    a.sock.destroy(); ok.sock.destroy();
   },
-  async "200 connections at once, each gets its own messages"() {
+  async "200 connections at once, each gets its own answers"() {
+    const text = (id) => JSON.stringify({ type: "send", client_id: id, to: myself, body: id });
+    const run = newId();
     await Promise.all(Array.from({ length: 200 }, async (_, i) => {
-      const c = await open(frame(TEXT, `early ${i}`));
-      assert.equal(await c.text(), `early ${i}`);
-      for (let j = 0; j < 20; j++) { c.send(frame(TEXT, `${i}:${j}`)); assert.equal(await c.text(), `${i}:${j}`); }
+      const c = await open(frame(TEXT, text(`${run}:${i}`)));
+      await c.acked(`${run}:${i}`);
+      for (let j = 0; j < 20; j++) { c.send(frame(TEXT, text(`${run}:${i}:${j}`))); await c.acked(`${run}:${i}:${j}`); }
       if (i % 2) c.sock.destroy(); else { c.send(frame(CLOSE)); await c.closed(1000); }
     }));
   },
 };
 
-session = (await signUp()).cookie;
+({ cookie: session, username: myself } = await signUp());
 let failed = 0;
 for (const [name, run] of Object.entries(tests)) {
   const t = performance.now();

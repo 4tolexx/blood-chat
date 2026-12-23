@@ -1,0 +1,34 @@
+namespace blood_chat.protocol
+
+priv fn code_of(text: str) -> str {
+    match parse(text) {
+        .Err(.Error { code, .. }) => code.clone()
+        _ => "accepted"
+    }
+}
+
+test "requests are read, and unknown keys are ignored" {
+    assert parse("{\"type\":\"send\",\"client_id\":\"a1\",\"to\":\"ben\",\"body\":\"hi\"}") == .Ok(.Send { client_id: "a1", to: "ben", body: "hi" })
+    assert parse("{\"after_id\":7,\"type\":\"sync\",\"later\":true}") == .Ok(.Sync { after_id: 7 })
+}
+
+test "anything else is refused with a code" {
+    for bad in ["", "hi", "[]", "{}", "{\"type\":\"nope\"}", "{\"type\":\"sync\"}", "{\"type\":\"sync\",\"after_id\":-1}",
+        "{\"type\":\"sync\",\"after_id\":\"1\"}", "{\"type\":\"send\",\"client_id\":\"a\",\"to\":\"ben\"}"] {
+        assert code_of(bad) == BAD_MESSAGE
+    }
+    assert code_of("{\"type\":\"send\",\"client_id\":\"\",\"to\":\"ben\",\"body\":\"hi\"}") == BAD_CLIENT_ID
+    assert code_of("{\"type\":\"send\",\"client_id\":\"${"x".repeat(65)}\",\"to\":\"ben\",\"body\":\"hi\"}") == BAD_CLIENT_ID
+    assert code_of("{\"type\":\"send\",\"client_id\":\"a\",\"to\":\"ben\",\"body\":\"\"}") == BAD_BODY
+    assert code_of("{\"type\":\"send\",\"client_id\":\"a\",\"to\":\"ben\",\"body\":\"${"x".repeat(4097)}\"}") == BAD_BODY
+    assert code_of("{\"type\":\"send\",\"client_id\":\"a\",\"to\":\"ben\",\"body\":\"${"x".repeat(4096)}\"}") == "accepted"
+}
+
+test "replies have the documented shape" {
+    assert Reply.Ack { client_id: "a1", id: 7, created_at: 99 }.encode() == "{\"type\":\"ack\",\"client_id\":\"a1\",\"id\":7,\"created_at\":99}"
+    assert Reply.Message { id: 7, sender: "ada", recipient: "ben", body: "a \"b\"\n", created_at: 99 }.encode()
+        == "{\"type\":\"message\",\"id\":7,\"from\":\"ada\",\"to\":\"ben\",\"body\":\"a \\\"b\\\"\\n\",\"created_at\":99}"
+    assert Reply.SyncDone { last_id: 7, more: true }.encode() == "{\"type\":\"sync_done\",\"last_id\":7,\"more\":true}"
+    assert refusal(TRY_AGAIN, "a1").encode() == "{\"type\":\"error\",\"code\":\"try_again\",\"client_id\":\"a1\"}"
+    assert refusal(BAD_MESSAGE, "").encode() == "{\"type\":\"error\",\"code\":\"bad_message\"}"
+}

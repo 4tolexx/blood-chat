@@ -1,0 +1,50 @@
+/// The messages of `PROTOCOL.md`: JSON text frames, each with a `type`.
+namespace blood_chat.protocol
+
+pub const MAX_BODY: u64 = 4096
+pub const MAX_CLIENT_ID: u64 = 64
+
+pub const BAD_MESSAGE: str = "bad_message"
+pub const BAD_CLIENT_ID: str = "bad_client_id"
+pub const BAD_BODY: str = "bad_body"
+pub const NO_SUCH_USER: str = "no_such_user"
+pub const TRY_AGAIN: str = "try_again"
+pub const SLOW_DOWN: str = "slow_down"
+
+@derive(std.Json, Eq, Show)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum Request {
+    /// Store `body` for the user named `to`. `client_id` is the sender's own name for this message.
+    Send { client_id: str, to: str, body: str }
+    /// Ask for everything after `after_id`, then for live messages.
+    Sync { after_id: i64 }
+}
+
+@derive(std.Json, Eq, Show)
+@std.Json(tag: "type", rename_all: "snake_case")
+pub enum Reply {
+    /// The message is stored under `id`.
+    Ack { client_id: str, id: i64, created_at: i64 }
+    Message { id: i64, @std.Json(rename: "from") sender: str, @std.Json(rename: "to") recipient: str, body: str, created_at: i64 }
+    /// The page ended at `last_id`. With `more`, ask again from there.
+    SyncDone { last_id: i64, more: bool }
+    /// `client_id` names the `send` that failed, and is left out for anything else.
+    Error { code: str, @std.Json(omit_empty: true) client_id: str }
+}
+
+pub fn Reply.encode(r: Reply) -> str { std.json.encode<Reply>(r) }
+
+/// A request that is safe to act on, or the error to answer with.
+pub fn parse(text: str) -> Result<Request, Reply> {
+    let .Ok(req) = (try std.json.decode<Request>(text)) else { return .Err(refusal(BAD_MESSAGE, "")) }
+    match req {
+        .Send { client_id, body, .. } => {
+            if client_id.len() == 0 || client_id.len() > MAX_CLIENT_ID { return .Err(refusal(BAD_CLIENT_ID, "")) }
+            if body.len() == 0 || body.len() > MAX_BODY { return .Err(refusal(BAD_BODY, client_id)) }
+        }
+        .Sync { after_id } => if after_id < 0 { return .Err(refusal(BAD_MESSAGE, "")) }
+    }
+    .Ok(req.clone())
+}
+
+pub fn refusal(code: str, client_id: str) -> Reply { .Error { code: code.clone(), client_id: client_id.clone() } }

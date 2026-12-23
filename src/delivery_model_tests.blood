@@ -1,0 +1,334 @@
+/// The delivery rules, as a model that `verify` explores completely, and the real `Hub` run through
+/// every step of it.
+///
+/// Ada sends up to three messages, and may resend any of them. Ben connects, syncs one message per
+/// page, and drops out at any moment. The database can fail, and an ack or a delivery can be lost
+/// on the way.
+namespace blood_chat.delivery_model
+
+priv const KEYS: u8 = 3
+
+@derive(Eq, Hash, Copy, Show)
+priv enum Ben { Away, Catching, Live }
+
+@derive(Eq, Hash, Show)
+priv struct World {
+    /// Which of Ada's messages is stored under id 1, 2, 3.
+    log: Vec<u8>
+    /// Bits: the messages Ada knows are stored.
+    acked: u8
+    ben: Ben
+    /// Bits: the ids Ben has received, over all his connections.
+    got: u8
+    /// The last id Ben remembers, and syncs from.
+    cursor: u8
+}
+
+@derive(Eq, Hash, Copy, Show)
+priv enum Mishap { None, DbFails, AckLost, BenDrops }
+
+@derive(Eq, Hash, Copy, Show)
+priv enum Act {
+    Send { key: u8, mishap: Mishap }
+    /// The same message twice in one turn.
+    SendTwice { key: u8 }
+    /// Ada's message and Ben's sync in one turn.
+    SendDuringSync { key: u8 }
+    Join
+    Sync { mishap: Mishap }
+    Drop
+}
+
+@derive(Eq, Copy)
+priv enum Bug { None, AckBeforeStored, NoDeduplication, LiveBeforeSynced }
+
+@derive(Copy)
+priv struct Rules { bug: Bug }
+
+priv fn bit(n: u8) -> u8 { 1 << n }
+
+priv fn has(log: Vec<u8>, key: u8) -> bool { log.contains(key) }
+
+priv fn receive(mut w: World, id: u8) {
+    w.got = w.got | bit(id - 1)
+    if id > w.cursor { w.cursor = id }
+}
+
+priv fn send(rules: Rules, s: World, key: u8, mishap: Mishap) -> Option<World> {
+    let w = s.clone()
+    if mishap is .BenDrops && w.ben is .Away { return .None }
+    if mishap is .DbFails {
+        if rules.bug is .AckBeforeStored { w.acked = w.acked | bit(key) }
+        return .Some(w)
+    }
+    let fresh = !has(w.log, key) || rules.bug is .NoDeduplication
+    if fresh {
+        if w.log.len() >= KEYS.to_u64() { return .None }
+        w.log.push(key)
+    }
+    if !(mishap is .AckLost) { w.acked = w.acked | bit(key) }
+    if mishap is .BenDrops {
+        w.ben = .Away
+    } else if fresh && (w.ben is .Live || (rules.bug is .LiveBeforeSynced && w.ben is .Catching)) {
+        receive(mut w, w.log.len().to_u8())
+    }
+    .Some(w)
+}
+
+/// One page of one message.
+priv fn page(mut w: World, after: u8) {
+    if after.to_u64() < w.log.len() { receive(mut w, after + 1) }
+    w.ben = if after.to_u64() + 1 < w.log.len() { .Catching } else { .Live }
+}
+
+priv fn step(rules: Rules, s: World, a: Act) -> Option<World> {
+    match a {
+        .Send { key, mishap } => send(rules, s, key, mishap)
+        .SendTwice { key } => {
+            let .Some(once) = send(rules, s, key, .None) else { return .None }
+            send(rules, once, key, .None)
+        }
+        .SendDuringSync { key } => {
+            if s.ben is .Away { return .None }
+            let .Some(w) = send(rules, s, key, .None) else { return .None }
+            page(mut w, s.cursor)
+            .Some(w)
+        }
+        .Join => {
+            if !(s.ben is .Away) { return .None }
+            let w = s.clone()
+            w.ben = .Catching
+            .Some(w)
+        }
+        .Sync { mishap } => {
+            if s.ben is .Away { return .None }
+            let w = s.clone()
+            match mishap {
+                .None => page(mut w, s.cursor)
+                .DbFails => w.ben = .Catching
+                .BenDrops => w.ben = .Away
+                .AckLost => return .None
+            }
+            .Some(w)
+        }
+        .Drop => {
+            if s.ben is .Away { return .None }
+            let w = s.clone()
+            w.ben = .Away
+            .Some(w)
+        }
+    }
+}
+
+priv fn all_acts() -> Vec<Act> {
+    let out: Vec<Act> = [.Join, .Drop, .Sync { mishap: .None }, .Sync { mishap: .DbFails }, .Sync { mishap: .BenDrops }]
+    for key in 0..KEYS {
+        out.push(.Send { key, mishap: .None })
+        out.push(.Send { key, mishap: .DbFails })
+        out.push(.Send { key, mishap: .AckLost })
+        out.push(.Send { key, mishap: .BenDrops })
+        out.push(.SendTwice { key })
+        out.push(.SendDuringSync { key })
+    }
+    out
+}
+
+priv fn start() -> World { World { log: [], acked: 0, ben: .Away, got: 0, cursor: 0 } }
+
+impl verify.Model<World, Act> for Rules {
+    fn init(_m: Self, mut out: Vec<World>) { out.push(start()) }
+    fn actions(m: Self, s: World, mut out: Vec<Act>) {
+        for a in all_acts() { if step(m, s, a) is .Some(_) { out.push(a) } }
+    }
+    fn step(m: Self, s: World, a: Act) -> Option<World> { step(m, s, a) }
+    fn check(_m: Self, s: World, mut broken: Vec<verify.FailureId>) {
+        let stored: u8 = 0
+        for key in s.log {
+            if (stored & bit(key)) != 0 { broken.push(broke("resend", "stored twice")) }
+            stored = stored | bit(key)
+        }
+        if (s.acked & stored) != s.acked { broken.push(broke("ack", "not stored")) }
+        if s.got != bit(s.cursor) - 1 { broken.push(broke("ben", "missed a message")) }
+        if s.ben is .Live && s.cursor.to_u64() != s.log.len() { broken.push(broke("ben", "live but behind")) }
+    }
+}
+
+priv fn broke(op: str, what: str) -> verify.FailureId { verify.FailureId.invariant(op, .Custom(what.clone())) }
+
+impl verify.Named<Act> for Rules {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Send { .. } => "send"
+            .SendTwice { .. } => "send twice"
+            .SendDuringSync { .. } => "send during sync"
+            .Join => "join"
+            .Sync { .. } => "sync"
+            .Drop => "drop"
+        }
+    }
+}
+
+/// The real `Hub` with a list for a database, and two clients that follow `PROTOCOL.md`.
+priv struct Real {
+    hub: blood_chat.chat.Hub
+    stored: Vec<blood_chat.store.Message>
+    keys: Vec<str>
+    ada: blood_chat.hub.ConnId
+    ben: Option<blood_chat.hub.ConnId>
+    serial: u64
+    acked: u8
+    got: u8
+    cursor: u8
+    /// A live message came again. The model has no such state, so any step that does this disagrees.
+    repeated: bool
+}
+
+priv fn real() -> Real {
+    let ada = blood_chat.hub.ConnId { slot: 0, serial: 0 }
+    let r = Real { hub: blood_chat.chat.Hub.new(1), stored: [], keys: [], ada, ben: .None, serial: 1, acked: 0, got: 0, cursor: 0, repeated: false }
+    let _ = r.hub.take([.Opened { conn: ada, owner: 1 }])
+    r
+}
+
+priv fn next_conn(mut r: Real, slot: u64) -> blood_chat.hub.ConnId {
+    r.serial += 1
+    blood_chat.hub.ConnId { slot, serial: r.serial }
+}
+
+priv fn save(mut r: Real, d: blood_chat.store.Draft) -> blood_chat.store.Saved {
+    for i in 0..r.keys.len() {
+        if r.keys[i] == d.client_id {
+            return .Stored { id: i.to_i64() + 1, recipient_id: 2, sender: "ada", created_at: 0, fresh: false }
+        }
+    }
+    r.keys.push(d.client_id.clone())
+    let id = r.keys.len().to_i64()
+    r.stored.push(blood_chat.store.Message { id, sender: "ada", recipient: "ben", body: d.body.clone(), created_at: 0 })
+    .Stored { id, recipient_id: 2, sender: "ada", created_at: 0, fresh: true }
+}
+
+/// One turn, the way `run_turn` does it.
+priv fn turn(mut r: Real, events: Vec<blood_chat.hub.Event>, db_fails: bool) -> Vec<blood_chat.hub.Send> {
+    let work = r.hub.take(events)
+    let out: Vec<blood_chat.hub.Send> = []
+    if db_fails {
+        r.hub.saved(work, .None, mut out)
+    } else {
+        let saved: Vec<blood_chat.store.Saved> = []
+        for d in work.drafts { saved.push(save(mut r, d)) }
+        r.hub.saved(work, .Some(saved), mut out)
+    }
+    for s in work.syncs {
+        let rows: Vec<blood_chat.store.Message> = []
+        for m in r.stored {
+            if m.id > s.after_id && rows.len().to_i64() < r.hub.rows_to_read() { rows.push(m.clone()) }
+        }
+        r.hub.synced(s, if db_fails { .None } else { .Some(rows) }, mut out)
+    }
+    out
+}
+
+/// Both clients read what reached them. Only an answer to `sync` may hold a message Ben already has.
+priv fn deliver(mut r: Real, sends: Vec<blood_chat.hub.Send>, ada_reads: bool, ben_reads: bool, synced: bool) {
+    for s in sends {
+        let .Ok(reply) = (try std.json.decode<blood_chat.protocol.Reply>(s.text)) else { continue }
+        if ada_reads && s.to.contains(r.ada) && reply is .Ack { client_id, .. } {
+            r.acked = r.acked | bit((std.num.parse_u64(client_id) ?? 7).to_u8())
+        }
+        let to_ben = if r.ben is .Some(ben) { s.to.contains(ben) } else { false }
+        if ben_reads && to_ben && reply is .Message { id, .. } {
+            if !synced && id.to_u8() <= r.cursor { r.repeated = true }
+            r.got = r.got | bit(id.to_u8() - 1)
+            if id.to_u8() > r.cursor { r.cursor = id.to_u8() }
+        }
+    }
+}
+
+priv fn ada_sends(r: Real, key: u8) -> blood_chat.hub.Event {
+    .Text { conn: r.ada, body: "{\"type\":\"send\",\"client_id\":\"$key\",\"to\":\"ben\",\"body\":\"m$key\"}" }
+}
+
+priv fn ben_syncs(r: Real, ben: blood_chat.hub.ConnId) -> blood_chat.hub.Event {
+    .Text { conn: ben, body: "{\"type\":\"sync\",\"after_id\":${r.cursor}}" }
+}
+
+priv fn ben_leaves(mut r: Real) {
+    if r.ben is .Some(ben) { let _ = turn(mut r, [.Closed { conn: ben }], false) }
+    r.ben = .None
+}
+
+impl verify.Sut<World, Act> for Real {
+    fn reset(mut sut: Self) { sut = real() }
+
+    fn apply(mut sut: Self, a: Act) fails { verify.Refused } {
+        match a {
+            .Send { key, mishap } => {
+                if mishap is .BenDrops && sut.ben is .None { fail verify.Refused {} }
+                let sends = turn(mut sut, [ada_sends(sut, key)], mishap is .DbFails)
+                deliver(mut sut, sends, !(mishap is .AckLost), !(mishap is .BenDrops), false)
+                if mishap is .BenDrops { ben_leaves(mut sut) }
+                if mishap is .AckLost {
+                    let old = sut.ada
+                    sut.ada = next_conn(mut sut, 0)
+                    let _ = turn(mut sut, [.Closed { conn: old }, .Opened { conn: sut.ada, owner: 1 }], false)
+                }
+            }
+            .SendTwice { key } => {
+                let sends = turn(mut sut, [ada_sends(sut, key), ada_sends(sut, key)], false)
+                deliver(mut sut, sends, true, true, false)
+            }
+            .SendDuringSync { key } => {
+                let .Some(ben) = sut.ben else { fail verify.Refused {} }
+                let sends = turn(mut sut, [ben_syncs(sut, ben), ada_sends(sut, key)], false)
+                deliver(mut sut, sends, true, true, true)
+            }
+            .Join => {
+                if sut.ben is .Some(_) { fail verify.Refused {} }
+                let ben = next_conn(mut sut, 1)
+                sut.ben = .Some(ben)
+                let _ = turn(mut sut, [.Opened { conn: ben, owner: 2 }], false)
+            }
+            .Sync { mishap } => {
+                let .Some(ben) = sut.ben else { fail verify.Refused {} }
+                let sends = turn(mut sut, [ben_syncs(sut, ben)], mishap is .DbFails)
+                deliver(mut sut, sends, true, !(mishap is .BenDrops), true)
+                if mishap is .BenDrops { ben_leaves(mut sut) }
+            }
+            .Drop => {
+                if sut.ben is .None { fail verify.Refused {} }
+                ben_leaves(mut sut)
+            }
+        }
+    }
+
+    fn observe(sut: Self) -> World {
+        let log: Vec<u8> = []
+        for key in sut.keys { log.push((std.num.parse_u64(key) ?? 7).to_u8()) }
+        let ben: Ben = match sut.ben {
+            .None => .Away
+            .Some(conn) => if sut.hub.is_live(conn) { .Live } else { .Catching }
+        }
+        World { log, acked: sut.acked, ben, got: if sut.repeated { 255 } else { sut.got }, cursor: sut.cursor }
+    }
+}
+
+test "nothing acked is lost, no resend is stored twice, Ben misses nothing, and the real hub agrees" {
+    let spec = verify.spec<Rules, World, Act>(Rules { bug: .None })
+    let space = spec.explore(.{ name: "delivery" })
+    // Proves the walk reached the interesting part, and wasn't cut short by a rule that never applies.
+    assert space.states_len() > 200
+    let hub = real()
+    spec.conform(space, mut hub, .{ name: "delivery" })
+}
+
+priv fn explore_with(bug: Bug) -> verify.Proof<Act> {
+    verify.spec<Rules, World, Act>(Rules { bug }).try_explore(.{ name: "delivery" }).verdict
+}
+
+test "the rules catch the bugs they are there for" {
+    verify.assert_all_break([
+        verify.breaks("ack before stored", explore_with(.AckBeforeStored), op: .Some("ack")),
+        verify.breaks("no deduplication", explore_with(.NoDeduplication), op: .Some("resend")),
+        verify.breaks("live before synced", explore_with(.LiveBeforeSynced), op: .Some("ben")),
+    ])
+}

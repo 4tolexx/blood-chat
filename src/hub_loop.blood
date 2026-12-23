@@ -1,5 +1,6 @@
 /// The hub thread: the only owner of live WebSocket connections. The HTTP thread hands sockets in
 /// through a channel and rings the waker; everything else happens here, so nothing needs a lock.
+/// It knows nothing about the application, which it reaches only through `App`.
 namespace blood_chat.hub
 
 /// Unsent bytes allowed per connection. A client that reads too slowly to stay under it is dropped.
@@ -10,25 +11,75 @@ priv const LINGER_NS: u64 = 2_000_000_000
 /// How often lingering connections are checked, only while there are any.
 priv const LINGER_CHECK_NS: u64 = 250_000_000
 priv const READ_SIZE: u64 = 16_384
+/// Events handed to the application at once, so one busy turn can't grow without limit.
+priv const MAX_BATCH: u64 = 1024
+
+/// One connection, never reused for another.
+@derive(Eq, Hash, Copy, Show)
+pub struct ConnId {
+    pub slot: u64
+    pub serial: u64
+}
+
+@derive(Eq, Show)
+pub enum Event {
+    Opened { conn: ConnId, owner: i64 }
+    Text { conn: ConnId, body: str }
+    /// Nothing sent to this connection from now on can arrive.
+    Closed { conn: ConnId }
+}
+
+/// One text message for each of these connections. Those already gone are skipped.
+@derive(Eq, Show)
+pub struct Send {
+    pub to: Vec<ConnId>
+    pub text: str
+}
+
+/// The application behind the connections.
+pub service App {
+    /// Handles everything that happened since the last call, in order, and answers what to send.
+    /// Taking many events at once lets the application save them together.
+    fn turn(events: Vec<Event>) -> Vec<Send>
+}
 
 /// An upgraded socket on its way to the hub, with any bytes that arrived behind the HTTP request.
-/// `owner` is the application's own number for whoever connected; the hub only carries it.
+/// `owner` is the application's own number for whoever connected, and `group` its number for
+/// connections that `Mail.close` ends together. The hub only carries them.
 /// Linear: whoever holds one must adopt or close it, so a socket cannot leak between threads.
 pub linear struct NewConn {
     priv fd: std.os.Fd
     priv buffered: std.bytes.Bytes
     priv owner: i64
+    priv group: u64
 }
 
-pub fn NewConn.new(move fd: std.os.Fd, move buffered: std.bytes.Bytes, owner: i64) -> NewConn {
-    NewConn { fd, buffered, owner }
+pub fn NewConn.new(move fd: std.os.Fd, move buffered: std.bytes.Bytes, owner: i64, group: u64) -> NewConn {
+    NewConn { fd, buffered, owner, group }
 }
-
-pub fn NewConn.owner(c: NewConn) -> i64 { c.owner }
 
 pub fn NewConn.close(move c: NewConn) needs { std.sys.Net } {
-    let NewConn { fd, buffered: _, owner: _ } = move c
+    let NewConn { fd, buffered: _, owner: _, group: _ } = move c
     std.sys.Net.close_quiet(move fd)
+}
+
+/// What the HTTP thread sends to the hub.
+pub linear enum Mail {
+    Adopt(NewConn)
+    /// Close every connection of this group with this code.
+    Close { group: u64, code: u16 }
+}
+
+pub fn Mail.adopt(move c: NewConn) -> Mail { .Adopt(move c) }
+
+pub fn Mail.close(group: u64, code: u16) -> Mail { .Close { group, code } }
+
+/// Disposes of mail nobody will read.
+pub fn Mail.discard(move m: Mail) needs { std.sys.Net } {
+    match move m {
+        .Adopt(c) => NewConn.close(move c)
+        .Close { .. } => {}
+    }
 }
 
 priv struct Conn {
@@ -39,6 +90,8 @@ priv struct Conn {
     priv close_by: u64 = 0
     /// Our half is shut: only the peer's end of the stream is still awaited.
     priv shut: bool = false
+    priv serial: u64 = 0
+    priv group: u64 = 0
 }
 
 /// Slots of sockets and their state, side by side. A slot number is also the poll token.
@@ -47,18 +100,21 @@ priv linear struct Table {
     priv conns: Vec<Conn>
     priv free: Vec<u64>
     priv closing: u64
+    priv serials: u64
+    /// What the application hasn't been told yet.
+    priv events: Vec<Event>
 }
 
-priv fn new_conn() -> Conn {
-    Conn { framer: blood_chat.ws.Framer.new(), tx: std.bytes.Bytes.new() }
+priv fn new_conn(serial: u64, group: u64) -> Conn {
+    Conn { framer: blood_chat.ws.Framer.new(), tx: std.bytes.Bytes.new(), serial, group }
 }
 
 priv fn table_new() -> Table {
-    Table { fds: Vec.new_linear<Option<std.os.Fd>>(), conns: [], free: [], closing: 0 }
+    Table { fds: Vec.new_linear<Option<std.os.Fd>>(), conns: [], free: [], closing: 0, serials: 0, events: [] }
 }
 
 priv fn table_close(move t: Table) needs { std.sys.Net } {
-    let Table { fds, conns: _, free: _, closing: _ } = move t
+    let Table { fds, conns: _, free: _, closing: _, serials: _, events: _ } = move t
     Vec.drain_with<Option<std.os.Fd>>(move fds) { move slot =>
         if move slot is .Some(fd) { std.sys.Net.close_quiet(move fd) }
     }
@@ -66,8 +122,8 @@ priv fn table_close(move t: Table) needs { std.sys.Net } {
 
 /// Serves connections from `inbox` until it is closed, then says goodbye to every client. Closes
 /// `inbox` itself if it fails, which is how the HTTP side finds out. `poller` must already carry a waker under `std.sys.WAKE_TOKEN`.
-pub fn run(move poller: std.sys.Poller, inbox: std.sync.Channel<NewConn>)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+pub fn run(move poller: std.sys.Poller, inbox: std.sync.Channel<Mail>)
+    needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
 {
     defer inbox.close()
     defer { std.sys.Poll.close(mut poller) ?? () }
@@ -81,11 +137,15 @@ pub fn run(move poller: std.sys.Poller, inbox: std.sync.Channel<NewConn>)
         for i in 0..events.len() {
             let ev = events[i]
             if ev.token != std.sys.WAKE_TOKEN { on_ready(mut t, mut poller, ev) }
+            if t.events.len() >= MAX_BATCH { take_turn(mut t, mut poller) }
         }
         // Adopt after the events: a slot freed above can then never receive an old event.
         loop {
             match move inbox.try_recv() {
-                .Ok(c) => adopt(mut t, mut poller, move c)
+                .Ok(mail) => match move mail {
+                    .Adopt(c) => adopt(mut t, mut poller, move c)
+                    .Close { group, code } => close_group(mut t, mut poller, group, code)
+                }
                 .Err(why) => {
                     if why is .Closed { open = false }
                     break
@@ -93,18 +153,59 @@ pub fn run(move poller: std.sys.Poller, inbox: std.sync.Channel<NewConn>)
             }
         }
         if t.closing > 0 { drop_overdue(mut t, mut poller) }
+        take_turn(mut t, mut poller)
     }
     for slot in 0..t.conns.len() {
         if is_open(t, slot) { say_goodbye(mut t, mut poller, slot, blood_chat.ws.CLOSE_GOING_AWAY) }
     }
 }
 
+/// Tells the application what happened and sends its answers. Sending can end connections, which
+/// the application has to hear about too, so this goes on until nothing new happens.
+priv fn take_turn(mut t: Table, mut poller: std.sys.Poller) needs { App, std.sys.Net, std.sys.Poll } {
+    while t.events.len() > 0 {
+        let events = std.mem.replace(mut t.events, [])
+        let sends = App.turn(events)
+        let touched: Vec<ConnId> = []
+        for s in sends {
+            for c in s.to {
+                if !can_send(t, c) { continue }
+                if t.conns[c.slot].tx.len() == 0 { touched.push(c) }
+                queue(mut t, c.slot, http.WS_OPCODE_TEXT, s.text)
+                // Without this, one long turn could pile up far more than the limit.
+                if t.conns[c.slot].tx.len() > MAX_OUTGOING { push_out(mut t, mut poller, c.slot) }
+            }
+        }
+        for c in touched { if can_send(t, c) { push_out(mut t, mut poller, c.slot) } }
+    }
+}
+
+priv fn can_send(t: Table, c: ConnId) -> bool {
+    is_open(t, c.slot) && t.conns[c.slot].serial == c.serial && t.conns[c.slot].close_by == 0
+}
+
+/// Sends what it can, and drops a connection that is still too far behind.
+priv fn push_out(mut t: Table, mut poller: std.sys.Poller, slot: u64) needs { std.sys.Net, std.sys.Poll } {
+    flush(mut t, mut poller, slot)
+    if is_open(t, slot) && t.conns[slot].tx.len() > MAX_OUTGOING { drop_conn(mut t, mut poller, slot) }
+}
+
+priv fn close_group(mut t: Table, mut poller: std.sys.Poller, group: u64, code: u16)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    for slot in 0..t.conns.len() {
+        if is_open(t, slot) && t.conns[slot].group == group { say_goodbye(mut t, mut poller, slot, code) }
+    }
+}
+
+priv fn conn_id(t: Table, slot: u64) -> ConnId { ConnId { slot, serial: t.conns[slot].serial } }
+
 priv fn is_open(t: Table, slot: u64) -> bool { t.fds[slot] is .Some(_) }
 
 priv fn adopt(mut t: Table, mut poller: std.sys.Poller, move c: NewConn)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
-    let NewConn { fd, buffered, owner: _ } = move c
+    let NewConn { fd, buffered, owner, group } = move c
     let slot = t.free.pop() ?? t.conns.len()
     let watched = try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))
     if watched is .Err(_) {
@@ -116,11 +217,13 @@ priv fn adopt(mut t: Table, mut poller: std.sys.Poller, move c: NewConn)
         // The slot is empty, so there is nothing to close in what this replaces.
         let old = std.mem.replace<Option<std.os.Fd>>(mut t.fds[slot], .Some(move fd))
         if move old is .Some(stale) { std.sys.Net.close_quiet(move stale) }
-        t.conns[slot] = new_conn()
+        t.conns[slot] = new_conn(t.serials, group)
     } else {
         t.fds.push_linear(.Some(move fd))
-        t.conns.push(new_conn())
+        t.conns.push(new_conn(t.serials, group))
     }
+    t.serials += 1
+    t.events.push(.Opened { conn: conn_id(t, slot), owner })
     // Frames sent right behind the upgrade request are here, and no readiness event will mention them.
     if buffered.len() > 0 { on_bytes(mut t, mut poller, slot, buffered.view_of()) }
 }
@@ -162,7 +265,7 @@ priv fn send(t: Table, slot: u64) -> Io needs { std.sys.Net } {
     if t.fds[slot] is .Some(fd) { io_of(try std.sys.Net.send_from(fd, t.conns[slot].tx, 0)) } else { .Failed }
 }
 
-/// Feeds received bytes to the connection and queues the answers. A closing connection only
+/// Feeds received bytes to the connection and notes its messages for the application. A closing connection only
 /// drains what the peer still sends, so its last bytes don't turn our close into a reset.
 priv fn on_bytes(mut t: Table, mut poller: std.sys.Poller, slot: u64, bytes: [u8])
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
@@ -171,14 +274,13 @@ priv fn on_bytes(mut t: Table, mut poller: std.sys.Poller, slot: u64, bytes: [u8
     t.conns[slot].framer.feed(bytes)
     while t.conns[slot].framer.next() is .Some(ev) {
         match ev {
-            .Text(body) => queue(mut t, slot, http.WS_OPCODE_TEXT, body)
+            .Text(body) => t.events.push(.Text { conn: conn_id(t, slot), body: body.clone() })
             .Ping(payload) => queue(mut t, slot, http.WS_OPCODE_PONG, payload.view_of())
             .Pong => {}
             .PeerClosed(code) | .Broken(code) => begin_close(mut t, slot, code)
         }
     }
-    flush(mut t, mut poller, slot)
-    if is_open(t, slot) && t.conns[slot].tx.len() > MAX_OUTGOING { drop_conn(mut t, mut poller, slot) }
+    push_out(mut t, mut poller, slot)
 }
 
 priv fn queue(mut t: Table, slot: u64, opcode: u8, payload: [u8]) {
@@ -188,6 +290,7 @@ priv fn queue(mut t: Table, slot: u64, opcode: u8, payload: [u8]) {
 priv fn begin_close(mut t: Table, slot: u64, code: u16) needs { std.sys.Clock } {
     if t.conns[slot].close_by > 0 { return }
     queue(mut t, slot, http.WS_OPCODE_CLOSE, [(code >> 8).to_u8(), (code & 0xff).to_u8()])
+    t.events.push(.Closed { conn: conn_id(t, slot) })
     t.conns[slot].close_by = std.sys.Clock.now() + LINGER_NS
     t.closing += 1
 }
@@ -239,8 +342,8 @@ priv fn drop_conn(mut t: Table, mut poller: std.sys.Poller, slot: u64) needs { s
     if move old is .Some(fd) {
         std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
         std.sys.Net.close_quiet(move fd)
-        if t.conns[slot].close_by > 0 { t.closing -= 1 }
-        t.conns[slot] = new_conn()
+        if t.conns[slot].close_by > 0 { t.closing -= 1 } else { t.events.push(.Closed { conn: conn_id(t, slot) }) }
+        t.conns[slot] = new_conn(0, 0)
         t.free.push(slot)
     }
 }

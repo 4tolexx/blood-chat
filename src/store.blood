@@ -18,6 +18,20 @@ priv const ACCOUNTS: str = """
     CREATE INDEX sessions_by_expiry ON sessions(expires_at);
     """
 
+priv const MESSAGES: str = """
+    CREATE TABLE messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        sender_id INTEGER NOT NULL REFERENCES users(id),
+        recipient_id INTEGER NOT NULL REFERENCES users(id),
+        client_id TEXT NOT NULL,
+        body TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        UNIQUE(sender_id, client_id)
+    );
+    CREATE INDEX messages_by_sender ON messages(sender_id, id);
+    CREATE INDEX messages_by_recipient ON messages(recipient_id, id);
+    """
+
 @derive(sql.Row, Eq, Show)
 pub struct User {
     pub id: i64
@@ -33,7 +47,10 @@ pub struct Credentials {
 
 /// Brings the database up to date. Run once, before serving.
 pub fn migrate() needs { sql.Db } fails { sql.Error } {
-    let _ = sql.migrate([sql.Migration { version: 1, name: "accounts", up: ACCOUNTS }])?
+    let _ = sql.migrate([
+        sql.Migration { version: 1, name: "accounts", up: ACCOUNTS },
+        sql.Migration { version: 2, name: "messages", up: MESSAGES },
+    ])?
 }
 
 /// Adds a user and answers their id. Fails `UniqueViolation` when the name is taken.
@@ -55,9 +72,138 @@ pub fn session_user(token_hash: Vec<u8>, now_ms: i64) -> Option<User> needs { sq
 }
 
 pub fn remove_session(token_hash: Vec<u8>) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"DELETE FROM sessions WHERE token_hash = $token_hash".exec()?
+    let found = sql"SELECT rowid FROM sessions WHERE token_hash = $token_hash".scalar_opt<i64>()?
+    if found is .Some(row) { remove_session_row(row)? }
 }
 
+/// Removes some of the expired sessions. Each login calls this, so they go faster than they come.
 pub fn remove_expired_sessions(now_ms: i64) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"DELETE FROM sessions WHERE expires_at <= $now_ms".exec()?
+    let rows = sql"SELECT rowid AS id FROM sessions INDEXED BY sessions_by_expiry WHERE expires_at <= $now_ms ORDER BY expires_at LIMIT 100".query_as<SessionRow>()?
+    for r in rows { remove_session_row(r.id)? }
+}
+
+@derive(sql.Row, Copy)
+priv struct SessionRow { id: i64 }
+
+/// Blood's SQLite scans the whole table for a DELETE by any other column, even an indexed one.
+priv fn remove_session_row(row: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM sessions WHERE rowid = $row".exec()?
+}
+
+/// A message to store. `client_id` is unique among one sender's messages.
+@derive(Eq, Show)
+pub struct Draft {
+    pub sender_id: i64
+    pub client_id: str
+    /// The recipient's username, already in lowercase.
+    pub to: str
+    pub body: str
+}
+
+@derive(Eq, Show)
+pub enum Saved {
+    /// `fresh` is false when this sender already stored a message under the same `client_id`. The
+    /// rest then describes that first message.
+    Stored { id: i64, recipient_id: i64, sender: str, created_at: i64, fresh: bool }
+    NoSuchUser
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct Message {
+    pub id: i64
+    pub sender: str
+    pub recipient: str
+    pub body: str
+    pub created_at: i64
+}
+
+@derive(sql.Row)
+priv struct Route {
+    sender: str
+    recipient_id: i64
+}
+
+@derive(sql.Row, Copy)
+priv struct Original {
+    id: i64
+    recipient_id: i64
+    created_at: i64
+}
+
+/// Stores every draft in one transaction, so a busy turn waits for the disk once. Either all of
+/// them are stored when this returns, or it fails and none are.
+pub fn save_messages(drafts: Vec<Draft>, now_ms: i64) -> Vec<Saved> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    // An ack promises the message is stored, so the commit has to reach the disk itself. Set each
+    // time, because Blood silently replaces a damaged connection with one that has the default.
+    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+    sql.tx_write(|mut t: sql.Tx| -> Vec<Saved> {
+        provide { sql.InTx(t.id()) } {
+            let out: Vec<Saved> = Vec.with_capacity(drafts.len())
+            for d in drafts { out.push(save_message(d, now_ms)?) }
+            out
+        }
+    })?
+}
+
+priv fn save_message(d: Draft, now_ms: i64) -> Saved needs { sql.Db } fails { sql.Error } {
+    let sender_id = d.sender_id
+    let to = d.to
+    let route = sql"SELECT s.username AS sender, r.id AS recipient_id FROM users s JOIN users r ON r.username = $to WHERE s.id = $sender_id".query_opt<Route>()?
+    let .Some(r) = route else { return .NoSuchUser }
+    let recipient_id = r.recipient_id
+    let client_id = d.client_id
+    let body = d.body
+    let added = sql"INSERT INTO messages(sender_id, recipient_id, client_id, body, created_at) VALUES($sender_id, $recipient_id, $client_id, $body, $now_ms) ON CONFLICT(sender_id, client_id) DO NOTHING RETURNING id".scalar_opt<i64>()?
+    if added is .Some(id) { return .Stored { id, recipient_id, sender: r.sender.clone(), created_at: now_ms, fresh: true } }
+    let first = sql"SELECT id, recipient_id, created_at FROM messages WHERE sender_id = $sender_id AND client_id = $client_id".query_one<Original>()?
+    .Stored { id: first.id, recipient_id: first.recipient_id, sender: r.sender.clone(), created_at: first.created_at, fresh: false }
+}
+
+@derive(sql.Row, Copy)
+priv struct Party {
+    id: i64
+    peer_id: i64
+}
+
+@derive(sql.Row)
+priv struct Content {
+    body: str
+    created_at: i64
+}
+
+/// Up to `limit` messages after `after_id` that `user_id` sent or received, oldest first.
+pub fn messages_after(user_id: i64, after_id: i64, limit: i64) -> Vec<Message> needs { sql.Db } fails { sql.Error } {
+    // Each query names its index. Blood's SQLite otherwise scans the whole table for an ORDER BY with
+    // a LIMIT, which takes seconds once there are millions of messages. See NOTES.md.
+    let received = sql"SELECT id, sender_id AS peer_id FROM messages INDEXED BY messages_by_recipient WHERE recipient_id = $user_id AND id > $after_id ORDER BY id LIMIT $limit".query_as<Party>()?
+    let sent = sql"SELECT id, recipient_id AS peer_id FROM messages INDEXED BY messages_by_sender WHERE sender_id = $user_id AND id > $after_id ORDER BY id LIMIT $limit".query_as<Party>()?
+    let names: Map<i64, str> = Map.new()
+    names.insert(user_id, username(user_id)?)
+    let out: Vec<Message> = []
+    let i: u64 = 0
+    let j: u64 = 0
+    while out.len() < limit.to_u64() && (i < received.len() || j < sent.len()) {
+        let incoming = j >= sent.len() || (i < received.len() && received[i].id <= sent[j].id)
+        let m = if incoming { received[i] } else { sent[j] }
+        // A note to oneself is in both lists.
+        if j < sent.len() && sent[j].id == m.id { j += 1 }
+        if incoming { i += 1 }
+        let id = m.id
+        let peer = names.lookup(m.peer_id) ?? username(m.peer_id)?
+        names.insert(m.peer_id, peer.clone())
+        let me = names.lookup(user_id) ?? ""
+        let text = sql"SELECT body, created_at FROM messages WHERE id = $id".query_one<Content>()?
+        out.push(Message {
+            id,
+            sender: if incoming { peer.clone() } else { me.clone() },
+            recipient: if incoming { me.clone() } else { peer.clone() },
+            body: text.body.clone(),
+            created_at: text.created_at,
+        })
+    }
+    out
+}
+
+priv fn username(id: i64) -> str needs { sql.Db } fails { sql.Error } {
+    sql"SELECT username FROM users WHERE id = $id".scalar<str>()?
 }

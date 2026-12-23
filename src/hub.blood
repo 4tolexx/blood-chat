@@ -1,0 +1,214 @@
+/// Who is connected and who gets what. `Hub` is pure: it turns one turn's events into work for the
+/// database, and the database's answers into messages to send. `Live` runs it against `sql.Db`.
+///
+/// Two rules keep every client's history free of gaps:
+/// - nothing is acked or delivered until the whole turn is stored;
+/// - a connection gets live messages only once its `sync` has reached the end, so messages always
+///   arrive in id order and a client can safely remember the last id it saw.
+namespace blood_chat.chat
+
+/// Messages in one page of history.
+priv const PAGE_ROWS: i64 = 100
+/// A page ends early once this many bytes are ready, so one fits in a connection's send buffer.
+priv const PAGE_BYTES: u64 = 65_536
+
+@derive(Copy)
+priv struct Seat {
+    user_id: i64
+    /// Its history has been sent to the end, so new messages may follow.
+    live: bool = false
+}
+
+pub struct Hub {
+    priv seats: Map<blood_chat.hub.ConnId, Seat>
+    priv users: Map<i64, Vec<blood_chat.hub.ConnId>>
+    priv page_rows: i64
+}
+
+/// What a turn needs from the database. `asked` lines up with `drafts`.
+pub struct Work {
+    pub drafts: Vec<blood_chat.store.Draft>
+    pub asked: Vec<blood_chat.hub.ConnId>
+    pub syncs: Vec<Sync>
+    pub out: Vec<blood_chat.hub.Send>
+}
+
+@derive(Copy)
+pub struct Sync {
+    pub conn: blood_chat.hub.ConnId
+    pub user_id: i64
+    pub after_id: i64
+}
+
+pub fn Hub.new(page_rows: i64) -> Hub { Hub { seats: Map.new(), users: Map.new(), page_rows } }
+
+/// How many messages to read for one page: one more than it holds, to see whether that was all.
+pub fn Hub.rows_to_read(h: Hub) -> i64 { h.page_rows + 1 }
+
+/// Whether live messages reach this connection.
+pub fn Hub.is_live(h: Hub, conn: blood_chat.hub.ConnId) -> bool {
+    if h.seats.lookup(conn) is .Some(seat) { seat.live } else { false }
+}
+
+/// Step one: read the turn's events and collect the work.
+pub fn Hub.take(mut h: Hub, events: Vec<blood_chat.hub.Event>) -> Work {
+    let work = Work { drafts: [], asked: [], syncs: [], out: [] }
+    for ev in events {
+        match ev {
+            .Opened { conn, owner } => h.join(conn, owner)
+            .Closed { conn } => h.leave(conn)
+            .Text { conn, body } => if h.seats.lookup(conn) is .Some(seat) {
+                request(mut work, conn, seat.user_id, body)
+            }
+        }
+    }
+    work
+}
+
+priv fn request(mut work: Work, conn: blood_chat.hub.ConnId, user_id: i64, text: str) {
+    match blood_chat.protocol.parse(text) {
+        .Err(refusal) => work.out.push(only(conn, refusal))
+        .Ok(.Send { client_id, to, body }) => {
+            work.asked.push(conn)
+            work.drafts.push(blood_chat.store.Draft {
+                sender_id: user_id,
+                client_id: client_id.clone(),
+                to: blood_chat.auth.clean_username(to) ?? "",
+                body: body.clone(),
+            })
+        }
+        .Ok(.Sync { after_id }) => {
+            // One page per turn, or a burst of requests could queue megabytes of history.
+            for s in work.syncs {
+                if s.conn == conn {
+                    work.out.push(only(conn, blood_chat.protocol.refusal(blood_chat.protocol.SLOW_DOWN, "")))
+                    return
+                }
+            }
+            work.syncs.push(Sync { conn, user_id, after_id })
+        }
+    }
+}
+
+/// Step two: answer the turn's sends. `saved` is `.None` when nothing could be stored.
+pub fn Hub.saved(h: Hub, work: Work, saved: Option<Vec<blood_chat.store.Saved>>, mut out: Vec<blood_chat.hub.Send>) {
+    for i in 0..work.drafts.len() {
+        let d = work.drafts[i]
+        let conn = work.asked[i]
+        let .Some(results) = saved else {
+            out.push(only(conn, blood_chat.protocol.refusal(blood_chat.protocol.TRY_AGAIN, d.client_id)))
+            continue
+        }
+        match results[i] {
+            .NoSuchUser => out.push(only(conn, blood_chat.protocol.refusal(blood_chat.protocol.NO_SUCH_USER, d.client_id)))
+            .Stored { id, recipient_id, sender, created_at, fresh } => {
+                out.push(only(conn, .Ack { client_id: d.client_id.clone(), id, created_at }))
+                if fresh {
+                    let to = h.audience(d.sender_id, recipient_id, conn)
+                    if to.len() > 0 {
+                        let m = blood_chat.protocol.Reply.Message { id, sender: sender.clone(), recipient: d.to.clone(), body: d.body.clone(), created_at }
+                        out.push(blood_chat.hub.Send { to, text: m.encode() })
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Every live connection of both people, except the one that sent the message: it gets the ack.
+priv fn Hub.audience(h: Hub, sender_id: i64, recipient_id: i64, from_conn: blood_chat.hub.ConnId) -> Vec<blood_chat.hub.ConnId> {
+    let to: Vec<blood_chat.hub.ConnId> = []
+    h.add_live(mut to, sender_id, from_conn)
+    if recipient_id != sender_id { h.add_live(mut to, recipient_id, from_conn) }
+    to
+}
+
+/// The one place that goes from a user to their connections.
+priv fn Hub.add_live(h: Hub, mut to: Vec<blood_chat.hub.ConnId>, user_id: i64, skip: blood_chat.hub.ConnId) {
+    let .Some(conns) = h.users.lookup(user_id) else { return }
+    for c in conns {
+        if c != skip && h.is_live(c) { to.push(c) }
+    }
+}
+
+/// Step three: answer one sync. It comes after the sends, so `page` already holds this turn's
+/// messages. It holds up to `rows_to_read` messages; `.None` means the read failed.
+pub fn Hub.synced(mut h: Hub, sync: Sync, page: Option<Vec<blood_chat.store.Message>>, mut out: Vec<blood_chat.hub.Send>) {
+    let .Some(rows) = page else {
+        h.set_live(sync.conn, false)
+        out.push(only(sync.conn, blood_chat.protocol.refusal(blood_chat.protocol.TRY_AGAIN, "")))
+        return
+    }
+    let last_id = sync.after_id
+    let sent: u64 = 0
+    let bytes: u64 = 0
+    while sent < rows.len() && sent < h.page_rows.to_u64() && bytes < PAGE_BYTES {
+        let m = rows[sent]
+        let text = blood_chat.protocol.Reply.Message { id: m.id, sender: m.sender.clone(), recipient: m.recipient.clone(), body: m.body.clone(), created_at: m.created_at }.encode()
+        bytes += text.len()
+        out.push(blood_chat.hub.Send { to: [sync.conn], text })
+        last_id = m.id
+        sent += 1
+    }
+    let more = sent < rows.len()
+    h.set_live(sync.conn, !more)
+    out.push(only(sync.conn, .SyncDone { last_id, more }))
+}
+
+priv fn Hub.set_live(mut h: Hub, conn: blood_chat.hub.ConnId, live: bool) {
+    let .Some(seat) = h.seats.lookup(conn) else { return }
+    let user_id = seat.user_id
+    h.seats.insert(conn, Seat { user_id, live })
+}
+
+priv fn Hub.join(mut h: Hub, conn: blood_chat.hub.ConnId, user_id: i64) {
+    h.seats.insert(conn, Seat { user_id })
+    h.users.push_entry(user_id, conn)
+}
+
+priv fn Hub.leave(mut h: Hub, conn: blood_chat.hub.ConnId) {
+    let .Some(seat) = h.seats.remove(conn) else { return }
+    let conns = h.users.remove(seat.user_id) ?? []
+    let rest: Vec<blood_chat.hub.ConnId> = []
+    for c in conns { if c != conn { rest.push(c) } }
+    if rest.len() > 0 { h.users.insert(seat.user_id, move rest) }
+}
+
+priv fn only(conn: blood_chat.hub.ConnId, reply: blood_chat.protocol.Reply) -> blood_chat.hub.Send {
+    blood_chat.hub.Send { to: [conn], text: reply.encode() }
+}
+
+/// The chat application, as the connection loop sees it.
+pub layer Live: blood_chat.hub.App needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Stdio } {
+    let state: std.sync.Shared<std.sync.Mutex<Hub>> = std.sync.Shared.new_mutex<Hub>(Hub.new(PAGE_ROWS))
+
+    fn turn(events: Vec<blood_chat.hub.Event>) -> Vec<blood_chat.hub.Send> {
+        std.sync.Shared.with_mutex(state) { mut h => run_turn(mut h, events) }
+    }
+}
+
+priv fn run_turn(mut h: Hub, events: Vec<blood_chat.hub.Event>) -> Vec<blood_chat.hub.Send>
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Stdio }
+{
+    let work = h.take(events)
+    let out: Vec<blood_chat.hub.Send> = std.mem.replace(mut work.out, [])
+    if work.drafts.len() > 0 {
+        let saved = or_log("saving messages", try blood_chat.store.save_messages(work.drafts, std.time.wall_ns() / 1_000_000))
+        h.saved(work, saved, mut out)
+    }
+    for s in work.syncs {
+        let page = or_log("reading messages", try blood_chat.store.messages_after(s.user_id, s.after_id, h.rows_to_read()))
+        h.synced(s, page, mut out)
+    }
+    out
+}
+
+priv fn or_log<T>(what: str, move r: Result<T, sql.Error>) -> Option<T> needs { std.sys.Stdio } {
+    match move r {
+        .Ok(v) => .Some(move v)
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: $what: ${std.text.show(e)}")
+            .None
+        }
+    }
+}

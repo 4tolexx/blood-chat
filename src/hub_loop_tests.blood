@@ -1,9 +1,18 @@
 namespace blood_chat.hub
 
+/// The smallest application: everyone hears themselves.
+priv layer Echo: App {
+    fn turn(events: Vec<Event>) -> Vec<Send> {
+        let out: Vec<Send> = []
+        for ev in events { if ev is .Text { conn, body } { out.push(Send { to: [conn], text: body.clone() }) } }
+        out
+    }
+}
+
 test "a hub that fails closes its inbox, so the HTTP side can stop" {
-    provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.Clock.Live } {
-        let inbox = std.sync.Channel.new<NewConn>(1)
-        defer inbox.close_drain { move c => NewConn.close(move c) }
+    provide { Echo, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let inbox = std.sync.Channel.new<Mail>(1)
+        defer inbox.close_drain { move m => Mail.discard(move m) }
         let poller = std.sys.Poll.open()?
         std.sys.Poll.close(mut poller)?
         assert (try run(move poller, inbox)) is .Err(_)
@@ -12,7 +21,7 @@ test "a hub that fails closes its inbox, so the HTTP side can stop" {
 }
 
 test "a hub told to stop closes the sockets still waiting in its inbox" {
-    provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+    provide { Echo, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Clock.Live } {
         let listener = http.listen_on(http.LOOPBACK, 0)?
         defer std.sys.Net.close_quiet(move listener)
         let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), std.sys.Net.local_port(listener)?)
@@ -20,13 +29,13 @@ test "a hub told to stop closes the sockets still waiting in its inbox" {
         defer std.sys.Net.close_quiet(move peer)
         let served = std.sys.Net.accept(listener)?
 
-        let inbox = std.sync.Channel.new<NewConn>(1)
-        defer inbox.close_drain { move c => NewConn.close(move c) }
-        match move inbox.try_send(NewConn.new(move served, std.bytes.Bytes.new(), 1)) {
+        let inbox = std.sync.Channel.new<Mail>(1)
+        defer inbox.close_drain { move m => Mail.discard(move m) }
+        match move inbox.try_send(.Adopt(NewConn.new(move served, std.bytes.Bytes.new(), 1, 1))) {
             .Ok(_) => {}
             .Err(refused) => match move refused {
-                .Full(c) => NewConn.close(move c)
-                .Closed(c) => NewConn.close(move c)
+                .Full(m) => Mail.discard(move m)
+                .Closed(m) => Mail.discard(move m)
             }
         }
         inbox.close()

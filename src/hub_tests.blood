@@ -1,0 +1,25 @@
+namespace blood_chat.chat
+
+test "a user's last connection to close leaves nothing behind" {
+    let h = Hub.new(PAGE_ROWS)
+    let phone = blood_chat.hub.ConnId { slot: 0, serial: 1 }
+    let laptop = blood_chat.hub.ConnId { slot: 1, serial: 2 }
+    let _ = h.take([.Opened { conn: phone, owner: 7 }, .Opened { conn: laptop, owner: 7 }])
+    let _ = h.take([.Closed { conn: phone }])
+    assert h.users.lookup(7) == .Some([laptop])
+    let _ = h.take([.Closed { conn: laptop }, .Closed { conn: laptop }])
+    assert h.users.len() == 0 && h.seats.len() == 0
+}
+
+test "a page stops early when its messages are large, and asks for more" {
+    let h = Hub.new(PAGE_ROWS)
+    let conn = blood_chat.hub.ConnId { slot: 0, serial: 1 }
+    let _ = h.take([.Opened { conn, owner: 7 }])
+    let rows: Vec<blood_chat.store.Message> = []
+    for id in 1..=40 { rows.push(blood_chat.store.Message { id: id.to_i64(), sender: "ada", recipient: "ben", body: "x".repeat(4096), created_at: 0 }) }
+    let out: Vec<blood_chat.hub.Send> = []
+    h.synced(Sync { conn, user_id: 7, after_id: 0 }, .Some(rows), mut out)
+    assert out.len() == 17
+    assert out[16].text == "{\"type\":\"sync_done\",\"last_id\":16,\"more\":true}"
+    assert !h.is_live(conn)
+}

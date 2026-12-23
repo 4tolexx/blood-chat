@@ -82,6 +82,14 @@ pub fn who(token: str) -> Option<blood_chat.store.User> needs { sql.Db, std.sys.
     blood_chat.store.session_user(token_hash(token), now_ms())?
 }
 
+/// A number for the session behind `token`, to find the connections it opened.
+pub fn session_group(token: str) -> u64 {
+    let h = token_hash(token)
+    let group: u64 = 0
+    for i in 0..8 { group = (group << 8) | h[i].to_u64() }
+    group
+}
+
 pub fn logout(token: str) needs { sql.Db } fails { sql.Error } {
     blood_chat.store.remove_session(token_hash(token))?
 }

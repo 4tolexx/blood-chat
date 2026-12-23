@@ -10,6 +10,8 @@ priv const ROUTE_ME: u32 = 5
 
 priv const COOKIE: str = "session"
 priv const MAX_BODY: u64 = 4096
+/// WebSocket close code: the session behind this connection was logged out.
+priv const CLOSE_LOGGED_OUT: u16 = 4001
 priv const MAX_TRACKED_NAMES: u64 = 10_000
 
 /// Where the app is served, which decides whose requests are trusted.
@@ -42,7 +44,15 @@ pub struct Gate {
     priv logins: ratelimit.KeyedLimiter<str>
     /// Who each upgrading connection belongs to, until its socket is handed over. A connection
     /// slot is reused only with a new generation, so an abandoned entry is replaced, never matched.
-    priv upgrading: Map<u32, (http.ConnId, i64)>
+    priv upgrading: Map<u32, Admission>
+}
+
+@derive(Copy, Eq, Show)
+pub struct Admission {
+    pub user_id: i64
+    /// Which session it was, so logging out can find the connection.
+    pub group: u64
+    priv id: http.ConnId
 }
 
 pub fn Gate.new() -> Gate fails { ratelimit.Error } {
@@ -55,17 +65,24 @@ pub fn Gate.new() -> Gate fails { ratelimit.Error } {
     }
 }
 
-pub fn Gate.admit(mut g: Gate, id: http.ConnId, user: i64) { g.upgrading.insert(id.slot, (id, user)) }
+pub fn Gate.admit(mut g: Gate, id: http.ConnId, user_id: i64, group: u64) {
+    g.upgrading.insert(id.slot, Admission { user_id, group, id })
+}
 
 /// The user admitted on exactly this connection. Answers once.
-pub fn Gate.claim(mut g: Gate, id: http.ConnId) -> Option<i64> {
-    let .Some((admitted, user)) = g.upgrading.remove(id.slot) else { return .None }
-    if admitted == id { .Some(user) } else { .None }
+pub fn Gate.claim(mut g: Gate, id: http.ConnId) -> Option<Admission> {
+    let .Some(a) = g.upgrading.remove(id.slot) else { return .None }
+    if a.id == id { .Some(a) } else { .None }
+}
+
+/// Withdraws the admissions of a session that ended before its sockets were handed over.
+pub fn Gate.withdraw(mut g: Gate, group: u64) {
+    g.upgrading.retain({ _slot, a => a.group != group })
 }
 
 /// `inbox` leads to the hub thread and `bell` wakes it.
 pub layer Web(
-    inbox: std.sync.Channel<blood_chat.hub.NewConn>,
+    inbox: std.sync.Channel<blood_chat.hub.Mail>,
     bell: std.sys.Waker,
     site: Site,
     gate: std.sync.Shared<std.sync.Mutex<Gate>>,
@@ -83,7 +100,7 @@ pub layer Web(
     fn check_head(req: http.Request) -> http.HeadVerdict { http.HeadVerdict.for_head(req.head) }
 
     fn handle(id: http.ConnId, mut req: http.Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
-        let answer = try { respond(site, gate, req)? } catch {
+        let answer = try { respond(site, gate, inbox, bell, req)? } catch {
             std.os.Errno { code } => server_fault("random source: errno $code")
             err => server_fault("database: ${std.text.show(err)}")
         }
@@ -92,13 +109,13 @@ pub layer Web(
                 http.write_response(mut tx, res.clone(), date, close, .Full)
                 .Respond
             }
-            .Upgrade(user) => {
+            .Upgrade { user_id, group } => {
                 let key = req.header("Sec-WebSocket-Key") ?? ""
                 if !http.write_websocket_upgrade(mut tx, key, "", date) {
                     http.write_response(mut tx, refuse(400, "bad_key", "bad Sec-WebSocket-Key"), date, close, .Full)
                     return .Respond
                 }
-                std.sync.Shared.with_mutex(gate) { mut g => g.admit(id, user) }
+                std.sync.Shared.with_mutex(gate) { mut g => g.admit(id, user_id, group) }
                 .UpgradeDetach
             }
         }
@@ -111,17 +128,12 @@ pub layer Web(
         let id = detached.id()
         let admitted = std.sync.Shared.with_mutex(gate) { mut g => g.claim(id) }
         let (fd, buffered) = detached.into_fd()
-        let .Some(user) = admitted else {
+        let .Some(who) = admitted else {
             std.sys.Net.close_quiet(move fd)
             return
         }
-        match move inbox.try_send(blood_chat.hub.NewConn.new(move fd, move buffered, user)) {
-            .Ok(_) => bell.wake()
-            .Err(refused) => match move refused {
-                .Full(c) => blood_chat.hub.NewConn.close(move c)
-                .Closed(c) => blood_chat.hub.NewConn.close(move c)
-            }
-        }
+        let conn = blood_chat.hub.NewConn.new(move fd, move buffered, who.user_id, who.group)
+        let _ = post(inbox, bell, blood_chat.hub.Mail.adopt(move conn))
     }
 }
 
@@ -140,7 +152,7 @@ priv struct UserView {
 priv enum Answer {
     Reply(http.Response)
     /// Turn the connection into a WebSocket belonging to this user.
-    Upgrade(i64)
+    Upgrade { user_id: i64, group: u64 }
 }
 
 /// Logs what went wrong, and tells the client only that something did.
@@ -149,8 +161,31 @@ priv fn server_fault(what: str) -> Answer needs { std.sys.Stdio } {
     .Reply(refuse(500, "server_error", "something went wrong"))
 }
 
-priv fn respond(site: Site, gate: std.sync.Shared<std.sync.Mutex<Gate>>, req: http.Request) -> Answer
-    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno }
+/// Hands mail to the hub. Answers false, having disposed of it, when the hub can't take it.
+priv fn post(inbox: std.sync.Channel<blood_chat.hub.Mail>, bell: std.sys.Waker, move mail: blood_chat.hub.Mail) -> bool needs { std.sys.Net } {
+    match move inbox.try_send(move mail) {
+        .Ok(_) => {
+            bell.wake()
+            true
+        }
+        .Err(refused) => {
+            match move refused {
+                .Full(m) => blood_chat.hub.Mail.discard(move m)
+                .Closed(m) => blood_chat.hub.Mail.discard(move m)
+            }
+            false
+        }
+    }
+}
+
+priv fn respond(
+    site: Site,
+    gate: std.sync.Shared<std.sync.Mutex<Gate>>,
+    inbox: std.sync.Channel<blood_chat.hub.Mail>,
+    bell: std.sys.Waker,
+    req: http.Request,
+) -> Answer
+    needs { sql.Db, std.sys.Net, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno }
 {
     if http.unmatched_response(req) is .Some(res) { return .Reply(res.clone()) }
     let route = req.route_id()
@@ -162,14 +197,23 @@ priv fn respond(site: Site, gate: std.sync.Shared<std.sync.Mutex<Gate>>, req: ht
     if route == ROUTE_REGISTER || route == ROUTE_LOGIN { return .Reply(open_account(site, gate, req, route)?) }
 
     let token = http.Cookie.get(req.header("Cookie") ?? "", COOKIE) ?? ""
+    let known = blood_chat.auth.who(token)?
     if route == ROUTE_LOGOUT {
-        blood_chat.auth.logout(token)?
+        if known is .Some(_) {
+            let group = blood_chat.auth.session_group(token)
+            std.sync.Shared.with_mutex(gate) { mut g => g.withdraw(group) }
+            // Before the session goes, so a hub too busy to hear about it leaves the user able to retry.
+            if !post(inbox, bell, blood_chat.hub.Mail.close(group, CLOSE_LOGGED_OUT)) {
+                return .Reply(refuse(503, "busy", "try again in a moment"))
+            }
+            blood_chat.auth.logout(token)?
+        }
         return .Reply(set_cookie(http.Response.no_content(), site, "", 0))
     }
-    let .Some(user) = blood_chat.auth.who(token)? else {
+    let .Some(user) = known else {
         return .Reply(refuse(401, "not_logged_in", "log in first"))
     }
-    if route == ROUTE_WS { return .Upgrade(user.id) }
+    if route == ROUTE_WS { return .Upgrade { user_id: user.id, group: blood_chat.auth.session_group(token) } }
     .Reply(private(http.Response.json(200, UserView { id: user.id, username: user.username.clone() })))
 }
 
