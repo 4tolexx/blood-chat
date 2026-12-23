@@ -1,4 +1,4 @@
-/// The HTTP side: accounts, and the WebSocket upgrade that hands its socket to the hub.
+/// The HTTP side: the page, accounts, and the WebSocket upgrade that hands its socket to the hub.
 namespace blood_chat.web
 
 priv const ROUTE_HEALTH: u32 = 0
@@ -7,6 +7,8 @@ priv const ROUTE_REGISTER: u32 = 2
 priv const ROUTE_LOGIN: u32 = 3
 priv const ROUTE_LOGOUT: u32 = 4
 priv const ROUTE_ME: u32 = 5
+/// The page's files have the numbers from here on, in the order of `pages`.
+priv const ROUTE_PAGES: u32 = 100
 
 priv const COOKIE: str = "session"
 priv const MAX_BODY: u64 = 4096
@@ -86,6 +88,7 @@ pub layer Web(
     bell: std.sys.Waker,
     site: Site,
     gate: Shared<Mutex<Gate>>,
+    pages: Vec<blood_chat.page.File>,
 ): http.StreamApp needs { sql.Db, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let body = http.RoutePolicy { max_body: .Some(MAX_BODY) }
@@ -95,12 +98,13 @@ pub layer Web(
         b.add(.Post, "/login", ROUTE_LOGIN, body)?
         b.add(.Post, "/logout", ROUTE_LOGOUT, body)?
         b.add(.Get, "/me", ROUTE_ME)?
+        for i in 0..pages.len() { b.add(.Get, pages[i].path, ROUTE_PAGES + i.to_u32())? }
     }
 
     fn check_head(req: http.Request) -> http.HeadVerdict { http.HeadVerdict.for_head(req.head) }
 
     fn handle(id: http.ConnId, mut req: http.Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
-        let answer = try { respond(site, gate, inbox, bell, req)? } catch {
+        let answer = try { respond(site, gate, pages, inbox, bell, req)? } catch {
             std.os.Errno { code } => server_fault("random source: errno $code")
             err => server_fault("database: ${std.text.show(err)}")
         }
@@ -181,6 +185,7 @@ priv fn post(inbox: std.sync.Channel<blood_chat.hub.Mail>, bell: std.sys.Waker, 
 priv fn respond(
     site: Site,
     gate: Shared<Mutex<Gate>>,
+    pages: Vec<blood_chat.page.File>,
     inbox: std.sync.Channel<blood_chat.hub.Mail>,
     bell: std.sys.Waker,
     req: http.Request,
@@ -189,6 +194,7 @@ priv fn respond(
 {
     if move http.unmatched_response(req) is .Some(res) { return .Reply(move res) }
     let route = req.route_id()
+    if route >= ROUTE_PAGES { return .Reply(pages[(route - ROUTE_PAGES).to_u64()].response()) }
     if route == ROUTE_HEALTH { return .Reply(http.Response.ok("ok\n")) }
     if route == ROUTE_WS {
         if move upgrade_refusal(req) is .Some(res) { return .Reply(move res) }

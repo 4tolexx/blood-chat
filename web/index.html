@@ -1,0 +1,71 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<meta name="color-scheme" content="light dark">
+<title>Blood chat</title>
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/style.css">
+<script type="module" src="/app.js"></script>
+</head>
+<body>
+
+<main id="door" hidden>
+  <div id="vessels" aria-hidden="true"><svg viewBox="0 0 800 900" preserveAspectRatio="xMaxYMid slice"><defs><linearGradient id="turn" gradientUnits="userSpaceOnUse" x1="0" y1="340" x2="0" y2="560"><stop class="artery" offset="0"/><stop class="vein" offset="1"/></linearGradient></defs><g fill="none" stroke="url(#turn)" stroke-width="10"><path d="M-20 250H60C190 250 190 90 320 90H547C842 90 842 810 547 810H320C190 810 190 650 60 650H-20"/><path d="M-20 259H60C190 259 190 138 320 138H521C776 138 776 762 521 762H320C190 762 190 641 60 641H-20"/><path d="M-20 268H60C190 268 190 186 320 186H494C711 186 711 714 494 714H320C190 714 190 632 60 632H-20"/><path d="M-20 277H60C190 277 190 234 320 234H468C645 234 645 666 468 666H320C190 666 190 623 60 623H-20"/><path d="M-20 286H60C190 286 190 282 320 282H442C580 282 580 618 442 618H320C190 618 190 614 60 614H-20"/><path d="M-20 295H60C190 295 190 330 320 330H416C514 330 514 570 416 570H320C190 570 190 605 60 605H-20"/><path d="M-20 304H60C190 304 190 378 320 378H389C448 378 448 522 389 522H320C190 522 190 596 60 596H-20"/></g></svg></div>
+  <div id="entry">
+    <h1>Blood chat</h1>
+    <p id="motto">Red goes out. Blue comes back.</p>
+    <form id="account" method="post" action="/login">
+      <label for="username">Username</label>
+      <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required>
+      <label for="password">Password</label>
+      <input id="password" name="password" type="password" autocomplete="current-password" required aria-describedby="hint">
+      <p id="hint" hidden>Use 3 to 32 letters, digits or underscores for the name, and at least 8 characters for the password.</p>
+      <p id="account-error" class="error" role="alert"></p>
+      <button id="enter">Log in</button>
+    </form>
+    <p id="other-way"><span id="question">New here?</span> <button id="switch" type="button" class="plain">Create an account</button></p>
+  </div>
+</main>
+
+<div id="app" hidden>
+  <p id="status" role="status"></p>
+  <nav id="people" aria-label="Conversations">
+    <header>
+      <h1 id="me"></h1>
+      <button id="logout" type="button" class="plain">Log out</button>
+    </header>
+    <form id="find">
+      <label for="find-name">Write to</label>
+      <input id="find-name" placeholder="Their username" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32">
+      <button>Open</button>
+      <p id="find-error" class="error" role="alert"></p>
+    </form>
+    <ul id="talks"></ul>
+    <p id="no-talks" hidden>No conversations yet. Enter someone’s username above to write to them.</p>
+  </nav>
+
+  <main id="talk">
+    <p id="none-open">Pick a conversation, or write to someone new.</p>
+    <header id="peer-bar">
+      <a id="back" href="#">Back</a>
+      <h2 id="peer"></h2>
+    </header>
+    <div id="scroll" tabindex="-1">
+      <button id="earlier" type="button" class="plain" hidden>Show earlier messages</button>
+      <p id="empty" hidden></p>
+      <ol id="messages" role="log" aria-label="Messages"></ol>
+    </div>
+    <form id="composer">
+      <label for="body" class="sr">Message</label>
+      <textarea id="body" rows="1" placeholder="Message" enterkeyhint="send"></textarea>
+      <button id="send">Send</button>
+      <p id="too-long" class="error" role="alert"></p>
+    </form>
+  </main>
+</div>
+
+<noscript>Blood chat needs JavaScript to send and receive messages.</noscript>
+</body>
+</html>

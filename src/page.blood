@@ -1,0 +1,38 @@
+/// The web page: the files of `web/`, read once when the server starts.
+namespace blood_chat.page
+
+pub struct File {
+    pub path: str
+    priv kind: str
+    priv text: str
+}
+
+/// Only our own files may load or run, nothing may put the page in a frame, and text that slipped
+/// through as HTML still couldn't run as a script.
+priv const POLICY: str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+
+/// Reads every file of the page from `dir`.
+pub fn load(dir: str) -> Vec<File> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let read = [
+        ("/", "index.html", "text/html; charset=utf-8"),
+        ("/style.css", "style.css", "text/css; charset=utf-8"),
+        ("/app.js", "app.js", "text/javascript; charset=utf-8"),
+        ("/chat.js", "chat.js", "text/javascript; charset=utf-8"),
+        ("/icon.svg", "icon.svg", "image/svg+xml"),
+    ]
+    let out: Vec<File> = []
+    for (path, name, kind) in move read {
+        out.push(File { path, kind, text: std.sys.Fs.read_text(std.path.join(dir, name))? })
+    }
+    out
+}
+
+pub fn File.response(f: File) -> http.Response {
+    http.Response.text(200, f.text.clone())
+        .with_content_type(f.kind)
+        .with_header("Content-Security-Policy", POLICY)
+        .with_header("X-Content-Type-Options", "nosniff")
+        .with_header("Referrer-Policy", "no-referrer")
+        // Browsers ask again each time, so nobody keeps an old page after an update.
+        .with_header("Cache-Control", "no-cache")
+}
