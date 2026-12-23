@@ -105,3 +105,7 @@ It runs four kinds:
 `bench/load.mjs` measures a running server.
 
 To add a kind of message: add it to `PROTOCOL.md`, then to the enums in `src/protocol.blood`. The compiler then points at the places in `src/hub.blood` that have to handle it. To change the database, add a migration to `src/store.blood` and never edit an old one. Before relying on a new SQL statement, time it on a large table: Blood's SQLite plans some of them badly, and `NOTES.md` says which.
+
+## License
+
+[MIT](LICENSE).
