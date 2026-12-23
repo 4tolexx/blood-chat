@@ -14,6 +14,27 @@ priv const READ_SIZE: u64 = 16_384
 /// Events handed to the application at once, so one busy turn can't grow without limit.
 priv const MAX_BATCH: u64 = 1024
 
+priv const SECOND: u64 = 1_000_000_000
+/// How often connections are checked while any of them is held back.
+priv const HELD_CHECK_NS: u64 = 100_000_000
+
+/// What one client may take. The defaults suit people; a program may want others.
+@derive(Copy)
+pub struct Limits {
+    /// Connections in all, and for one owner. More are turned away with 1013.
+    pub connections: u64 = 10_000
+    pub per_owner: u64 = 20
+    /// A connection may send `burst` frames at once and `per_second` in the long run. Past that it is
+    /// read no further until it is back within them, so a flood waits in the sender's own buffers.
+    pub per_second: u64 = 20
+    pub burst: u64 = 500
+    /// A connection silent for this long is pinged, and one still silent at `drop_after_ns` is dead.
+    pub ping_after_ns: u64 = 30_000_000_000
+    pub drop_after_ns: u64 = 60_000_000_000
+    /// How often every connection is looked over for this.
+    pub check_every_ns: u64 = SECOND
+}
+
 /// One connection, never reused for another.
 @derive(Eq, Hash, Copy, Show)
 pub struct ConnId {
@@ -45,21 +66,30 @@ pub service App {
 
 /// An upgraded socket on its way to the hub, with any bytes that arrived behind the HTTP request.
 /// `owner` is the application's own number for whoever connected, and `group` its number for
-/// connections that `Mail.close` ends together. The hub only carries them.
+/// connections that `Mail.close` ends together. The hub only carries them. `ends` is when the
+/// connection has to stop, for example because a login runs out.
 /// Linear: whoever holds one must adopt or close it, so a socket cannot leak between threads.
 pub linear struct NewConn {
     priv fd: std.os.Fd
     priv buffered: std.bytes.Bytes
     priv owner: i64
     priv group: u64
+    priv ends: Ending
 }
 
-pub fn NewConn.new(move fd: std.os.Fd, move buffered: std.bytes.Bytes, owner: i64, group: u64) -> NewConn {
-    NewConn { fd, buffered, owner, group }
+/// Close with `code` after `after_ns`.
+@derive(Copy)
+pub struct Ending {
+    pub after_ns: u64
+    pub code: u16
+}
+
+pub fn NewConn.new(move fd: std.os.Fd, move buffered: std.bytes.Bytes, owner: i64, group: u64, ends: Ending) -> NewConn {
+    NewConn { fd, buffered, owner, group, ends }
 }
 
 pub fn NewConn.close(move c: NewConn) needs { std.sys.Net } {
-    let NewConn { fd, buffered: _, owner: _, group: _ } = move c
+    let NewConn { fd, buffered: _, owner: _, group: _, ends: _ } = move c
     std.sys.Net.close_quiet(move fd)
 }
 
@@ -85,13 +115,26 @@ pub fn Mail.discard(move m: Mail) needs { std.sys.Net } {
 priv struct Conn {
     priv framer: blood_chat.ws.Framer
     priv tx: std.bytes.Bytes
-    priv want_write: bool = false
+    /// What the poller was last asked for, beside reading: to say when we can write, and to stay
+    /// quiet about anything more to read.
+    priv watching_write: bool = false
+    priv watching_held: bool = false
     /// When a closing connection is given up on; 0 while it is open.
     priv close_by: u64 = 0
     /// Our half is shut: only the peer's end of the stream is still awaited.
     priv shut: bool = false
     priv serial: u64 = 0
+    priv owner: i64 = 0
     priv group: u64 = 0
+    /// When something last arrived, and whether a ping has gone out since.
+    priv heard_at: u64 = 0
+    priv pinged: bool = false
+    /// When everything received so far would have been sent at the allowed rate.
+    priv paid_until: u64 = 0
+    /// Not being read, because it sent too much.
+    priv held: bool = false
+    priv ends_at: u64 = 0
+    priv end_code: u16 = 0
 }
 
 /// Slots of sockets and their state, side by side. A slot number is also the poll token.
@@ -100,21 +143,22 @@ priv linear struct Table {
     priv conns: Vec<Conn>
     priv free: Vec<u64>
     priv closing: u64
+    priv held: u64
+    priv owned: Map<i64, u64>
+    priv limits: Limits
     priv serials: u64
     /// What the application hasn't been told yet.
     priv events: Vec<Event>
 }
 
-priv fn new_conn(serial: u64, group: u64) -> Conn {
-    Conn { framer: blood_chat.ws.Framer.new(), tx: std.bytes.Bytes.new(), serial, group }
-}
+priv fn new_conn() -> Conn { Conn { framer: blood_chat.ws.Framer.new(), tx: std.bytes.Bytes.new() } }
 
-priv fn table_new() -> Table {
-    Table { fds: Vec.new_linear(), conns: [], free: [], closing: 0, serials: 0, events: [] }
+priv fn table_new(limits: Limits) -> Table {
+    Table { fds: Vec.new_linear(), conns: [], free: [], closing: 0, held: 0, owned: Map.new(), limits, serials: 0, events: [] }
 }
 
 priv fn table_close(move t: Table) needs { std.sys.Net } {
-    let Table { fds, conns: _, free: _, closing: _, serials: _, events: _ } = move t
+    let Table { fds, conns: _, free: _, closing: _, held: _, owned: _, limits: _, serials: _, events: _ } = move t
     Vec.drain_with(move fds) { move slot =>
         if move slot is .Some(fd) { std.sys.Net.close_quiet(move fd) }
     }
@@ -122,17 +166,20 @@ priv fn table_close(move t: Table) needs { std.sys.Net } {
 
 /// Serves connections from `inbox` until it is closed, then says goodbye to every client. Closes
 /// `inbox` itself if it fails, which is how the HTTP side finds out. `poller` must already carry a waker under `std.sys.WAKE_TOKEN`.
-pub fn run(move poller: std.sys.Poller, inbox: std.sync.Channel<Mail>)
+pub fn run(move poller: std.sys.Poller, inbox: std.sync.Channel<Mail>, limits: Limits)
     needs { App, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
 {
     defer inbox.close()
     defer { std.sys.Poll.close(mut poller) ?? () }
-    let t = table_new()
+    let t = table_new(limits)
     defer table_close(move t)
     let events: Vec<std.sys.PollEvent> = []
     let open = true
+    let swept: u64 = 0
     while open {
-        let limit: Option<u64> = if t.closing > 0 { .Some(LINGER_CHECK_NS) } else { .None }
+        // With no connections there is nothing to look over, and the thread sleeps until it is woken.
+        let every = if t.held > 0 { HELD_CHECK_NS } else if t.closing > 0 { LINGER_CHECK_NS } else { t.limits.check_every_ns }
+        let limit: Option<u64> = if t.free.len() < t.conns.len() { .Some(every) } else { .None }
         let _ = std.sys.Poll.wait(mut poller, mut events, limit)?
         for i in 0..events.len() {
             let ev = events[i]
@@ -152,7 +199,11 @@ pub fn run(move poller: std.sys.Poller, inbox: std.sync.Channel<Mail>)
                 }
             }
         }
-        if t.closing > 0 { drop_overdue(mut t, mut poller) }
+        let now = std.sys.Clock.now()
+        if now - swept >= every {
+            sweep(mut t, mut poller, now)
+            swept = now
+        }
         take_turn(mut t, mut poller)
     }
     for slot in 0..t.conns.len() {
@@ -205,7 +256,8 @@ priv fn is_open(t: Table, slot: u64) -> bool { t.fds[slot] is .Some(_) }
 priv fn adopt(mut t: Table, mut poller: std.sys.Poller, move c: NewConn)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
-    let NewConn { fd, buffered, owner, group } = move c
+    let NewConn { fd, buffered, owner, group, ends } = move c
+    let open = t.conns.len() - t.free.len()
     let slot = t.free.pop() ?? t.conns.len()
     let watched = try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))
     if watched is .Err(_) {
@@ -217,13 +269,21 @@ priv fn adopt(mut t: Table, mut poller: std.sys.Poller, move c: NewConn)
         // The slot is empty, so there is nothing to close in what this replaces.
         let old = std.mem.replace(mut t.fds[slot], .Some(move fd))
         if move old is .Some(stale) { std.sys.Net.close_quiet(move stale) }
-        t.conns[slot] = new_conn(t.serials, group)
     } else {
         t.fds.push_linear(.Some(move fd))
-        t.conns.push(new_conn(t.serials, group))
+        t.conns.push(new_conn())
     }
+    let now = std.sys.Clock.now()
+    let mine = (t.owned.lookup(owner) ?? 0) + 1
+    t.owned.insert(owner, mine)
+    let conn = Conn { serial: t.serials, owner, group, heard_at: now, ends_at: now + ends.after_ns, end_code: ends.code, ..new_conn() }
+    t.conns[slot] = move conn
     t.serials += 1
     t.events.push(.Opened { conn: conn_id(t, slot), owner })
+    if mine > t.limits.per_owner || open >= t.limits.connections {
+        say_goodbye(mut t, mut poller, slot, blood_chat.ws.CLOSE_TRY_LATER)
+        return
+    }
     // Frames sent right behind the upgrade request are here, and no readiness event will mention them.
     if buffered.len() > 0 { on_bytes(mut t, mut poller, slot, buffered.view_of()) }
 }
@@ -271,8 +331,13 @@ priv fn on_bytes(mut t: Table, mut poller: std.sys.Poller, slot: u64, bytes: [u8
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
     if t.conns[slot].close_by > 0 { return }
+    let now = std.sys.Clock.now()
+    t.conns[slot].heard_at = now
+    t.conns[slot].pinged = false
     t.conns[slot].framer.feed(bytes)
+    let frames: u64 = 0
     while move t.conns[slot].framer.next() is .Some(ev) {
+        frames += 1
         match move ev {
             .Text(body) => t.events.push(.Text { conn: conn_id(t, slot), body })
             .Ping(payload) => queue(mut t, slot, http.WS_OPCODE_PONG, payload.view_of())
@@ -280,7 +345,18 @@ priv fn on_bytes(mut t: Table, mut poller: std.sys.Poller, slot: u64, bytes: [u8
             .PeerClosed(code) | .Broken(code) => begin_close(mut t, slot, code)
         }
     }
+    let each = SECOND / t.limits.per_second
+    t.conns[slot].paid_until = std.num.max(t.conns[slot].paid_until, now) + frames * each
+    if !t.conns[slot].held && owes(t, slot, now) && t.conns[slot].close_by == 0 {
+        t.conns[slot].held = true
+        t.held += 1
+    }
     push_out(mut t, mut poller, slot)
+}
+
+/// Whether this connection has used up its burst.
+priv fn owes(t: Table, slot: u64, now: u64) -> bool {
+    t.conns[slot].paid_until > now + t.limits.burst * (SECOND / t.limits.per_second)
 }
 
 priv fn queue(mut t: Table, slot: u64, opcode: u8, payload: [u8]) {
@@ -289,6 +365,8 @@ priv fn queue(mut t: Table, slot: u64, opcode: u8, payload: [u8]) {
 
 priv fn begin_close(mut t: Table, slot: u64, code: u16) needs { std.sys.Clock } {
     if t.conns[slot].close_by > 0 { return }
+    // Reading goes on, so that the peer's end of the stream is noticed.
+    release(mut t, slot)
     queue(mut t, slot, http.WS_OPCODE_CLOSE, [(code >> 8).to_u8(), (code & 0xff).to_u8()])
     t.events.push(.Closed { conn: conn_id(t, slot) })
     t.conns[slot].close_by = std.sys.Clock.now() + LINGER_NS
@@ -302,7 +380,7 @@ priv fn say_goodbye(mut t: Table, mut poller: std.sys.Poller, slot: u64, code: u
     flush(mut t, mut poller, slot)
 }
 
-/// Sends what the socket will take, and asks to be told when it can take the rest.
+/// Sends what the socket will take, and asks the poller for whatever the connection now waits for.
 priv fn flush(mut t: Table, mut poller: std.sys.Poller, slot: u64) needs { std.sys.Net, std.sys.Poll } {
     while t.conns[slot].tx.len() > 0 {
         match send(t, slot) {
@@ -316,12 +394,14 @@ priv fn flush(mut t: Table, mut poller: std.sys.Poller, slot: u64) needs { std.s
     }
     let pending = t.conns[slot].tx.len() > 0
     if !pending { t.conns[slot].tx = std.bytes.Bytes.new() }
-    if pending != t.conns[slot].want_write {
-        if !watch(t, mut poller, slot, pending) {
+    let held = t.conns[slot].held
+    if pending != t.conns[slot].watching_write || held != t.conns[slot].watching_held {
+        if !watch(t, mut poller, slot, pending, held) {
             drop_conn(mut t, mut poller, slot)
             return
         }
-        t.conns[slot].want_write = pending
+        t.conns[slot].watching_write = pending
+        t.conns[slot].watching_held = held
     }
     if !pending && t.conns[slot].close_by > 0 && !t.conns[slot].shut {
         if t.fds[slot] is .Some(fd) { std.sys.Net.shutdown_write(fd) ?? () }
@@ -329,9 +409,15 @@ priv fn flush(mut t: Table, mut poller: std.sys.Poller, slot: u64) needs { std.s
     }
 }
 
-priv fn watch(t: Table, mut poller: std.sys.Poller, slot: u64, for_write: bool) -> bool needs { std.sys.Poll } {
-    let read = std.sys.Interest.of(.Readable)
-    let interest = if for_write { read.with(.Writable) } else { read }
+priv fn watch(t: Table, mut poller: std.sys.Poller, slot: u64, for_write: bool, held: bool) -> bool needs { std.sys.Poll } {
+    let interest = if held {
+        // The poller refuses to watch for nothing. This speaks up once at most, and also on a hangup.
+        let write = std.sys.Interest.of(.Writable)
+        if for_write { write } else { write.with(.Edge) }
+    } else {
+        let read = std.sys.Interest.of(.Readable)
+        if for_write { read.with(.Writable) } else { read }
+    }
     if t.fds[slot] is .Some(fd) {
         (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, interest)) is .Ok(_)
     } else { false }
@@ -343,16 +429,52 @@ priv fn drop_conn(mut t: Table, mut poller: std.sys.Poller, slot: u64) needs { s
         std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
         std.sys.Net.close_quiet(move fd)
         if t.conns[slot].close_by > 0 { t.closing -= 1 } else { t.events.push(.Closed { conn: conn_id(t, slot) }) }
-        t.conns[slot] = new_conn(0, 0)
+        release(mut t, slot)
+        let owner = t.conns[slot].owner
+        let left = (t.owned.remove(owner) ?? 1) - 1
+        if left > 0 { t.owned.insert(owner, left) }
+        t.conns[slot] = new_conn()
         t.free.push(slot)
     }
 }
 
-/// Closes the sockets of peers that never finished their side of the close.
-priv fn drop_overdue(mut t: Table, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let now = std.sys.Clock.now()
+/// Lets a connection be read again, from the next `flush` on.
+priv fn release(mut t: Table, slot: u64) {
+    if !t.conns[slot].held { return }
+    t.conns[slot].held = false
+    t.held -= 1
+}
+
+/// Everything that happens because time passes.
+priv fn sweep(mut t: Table, mut poller: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
     for slot in 0..t.conns.len() {
+        if !is_open(t, slot) { continue }
         let by = t.conns[slot].close_by
-        if by > 0 && now >= by { drop_conn(mut t, mut poller, slot) }
+        if by > 0 {
+            // The peer never finished its side of the close.
+            if now >= by { drop_conn(mut t, mut poller, slot) }
+            continue
+        }
+        if now >= t.conns[slot].ends_at {
+            say_goodbye(mut t, mut poller, slot, t.conns[slot].end_code)
+            continue
+        }
+        if t.conns[slot].held {
+            // Nothing is heard from it only because nobody listens.
+            t.conns[slot].heard_at = now
+            if owes(t, slot, now) { continue }
+            release(mut t, slot)
+            flush(mut t, mut poller, slot)
+            continue
+        }
+        // Reading a batch can take longer than the sweep that follows it, so this may be a little ahead.
+        let silent = if now > t.conns[slot].heard_at { now - t.conns[slot].heard_at } else { 0 }
+        if silent >= t.limits.drop_after_ns {
+            drop_conn(mut t, mut poller, slot)
+        } else if silent >= t.limits.ping_after_ns && !t.conns[slot].pinged {
+            t.conns[slot].pinged = true
+            queue(mut t, slot, http.WS_OPCODE_PING, [])
+            push_out(mut t, mut poller, slot)
+        }
     }
 }

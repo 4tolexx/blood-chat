@@ -1,0 +1,107 @@
+# Blood chat
+
+A person-to-person chat server and its web page, written in [Blood](https://github.com/anomalyco/blood). One program, one SQLite file, no other services.
+
+- Accounts, one-to-one messages and saved history
+- Messages arrive once and in order, also after a lost connection or a crash of the server
+- Online, writing and read, shared only between people who have both written to each other
+- Several devices for one person
+
+**Do not use it for sensitive conversations.** Blood is pre-alpha software and its cryptography, which hashes the passwords here, has not been audited. Messages are not end-to-end encrypted: whoever runs the server can read them.
+
+## Try it
+
+You need Blood 0.0.19 and Clang 16 or later. Blood's own instructions are in its repository.
+
+```sh
+blood build
+./blood_chat          # then open http://127.0.0.1:3000
+```
+
+## Settings
+
+They are environment variables.
+
+| Name | Default | |
+|---|---|---|
+| `PORT` | `3000` | The server listens on `127.0.0.1` only. `0` picks a free port |
+| `DATABASE` | `chat.db` | The SQLite file. Created when missing, readable by its owner only |
+| `WEB` | `web` | The folder with the page. Read once, at startup |
+| `ORIGIN` | | The address people use, such as `https://chat.example.com`. Without it, only `http://127.0.0.1:PORT` and `http://localhost:PORT` work |
+| `MAX_CONNECTIONS` | `10000` | Chat connections in all. Each needs a file descriptor, so `ulimit -n` has to be higher |
+
+## Putting it online
+
+The server speaks plain HTTP to its own machine. A proxy in front of it does the TLS. `deploy/` has files for systemd and for two proxies, Caddy and nginx. Put your own address in the ones you use. This is the way with Caddy:
+
+```sh
+sudo install -D blood_chat /opt/blood-chat/blood_chat
+sudo cp -r web /opt/blood-chat/
+sudo cp deploy/blood-chat.service /etc/systemd/system/
+sudo systemctl enable --now blood-chat
+sudo cp deploy/Caddyfile /etc/caddy/Caddyfile && sudo systemctl reload caddy
+```
+
+- **Keep systemd's `Restart=always`, or something like it.** An error in the program stops all of it, by Blood's design. Clients reconnect by themselves and miss nothing.
+- **The proxy has to add the client's address at the end of `X-Forwarded-For`.** Both files do this. The limits on logins and new accounts count by it. Without it, everyone shares one limit.
+- **Logs** go to standard error, one line for each problem: `journalctl -u blood-chat`.
+- **Is it up?** `GET /healthz` answers `ok`.
+
+**Backups.** Copying the file of a running server can give a broken copy. This gives a good one, without stopping anything:
+
+```sh
+sqlite3 /var/lib/blood-chat/chat.db ".backup 'chat-backup.db'"
+```
+
+**Updates.** Replace the program and `web/`, then restart. The database is brought up to date at startup. There is no way back to an older version except a backup.
+
+## Limits
+
+| What | Limit |
+|---|---|
+| Message | 4 KiB |
+| Connections of one person | 20 |
+| Frames from one connection | 500 at once, then 20 a second. More are read later, not lost |
+| Logins to one name | 5 a minute from one address, 30 from all |
+| New accounts from one address | 10 at once, then 5 a minute |
+| Logins and new accounts together | 20 a second, because hashing a password is slow on purpose |
+| Silent connection | Pinged after 30 seconds, dropped after 60 |
+
+## How it works
+
+```
+browser ──HTTP──> HTTP thread: page, accounts, WebSocket upgrade
+                      │  hands over the socket
+browser <──WS──>  hub thread: every open connection, who is online, all messages
+```
+
+Only the hub thread touches live connections, so nothing needs a lock. It collects everything that arrives at once, stores it in one transaction, and only then answers and delivers. An answer means the message is on disk.
+
+| File | |
+|---|---|
+| `PROTOCOL.md` | The contract between server and client. Start here to write another client |
+| `src/hub.blood` | Who gets what. Pure functions, no sockets and no database |
+| `src/hub_loop.blood`, `src/ws_conn.blood` | Connections. They know nothing about chat, and suit other programs |
+| `src/store.blood` | Every SQL statement, and the migrations |
+| `src/web.blood`, `src/auth.blood` | HTTP, accounts, limits |
+| `src/main.blood` | Settings and startup |
+| `web/chat.js`, `web/app.js` | The connection and its state; what the page shows |
+| `docs/PLAN.md` | Decisions, measurements and what comes next |
+| `NOTES.md` | What we learned about Blood, and what is not verified |
+
+## Working on it
+
+```sh
+./check.sh            # every check, about 15 seconds. Needs Node 22 and Chrome
+```
+
+It runs four kinds:
+
+- **Unit tests** in `src/*_tests.blood`: `blood test`.
+- **Models** in `src/*_model_tests.blood`. They describe the rules for delivery and for status, try every order of events in a small setup, and check that the real hub does the same.
+- **`conformance/run.mjs`** talks to a running server and knows only `PROTOCOL.md`, so it can test a server in any language.
+- **`browser/run.mjs`** drives the page in Chrome, with two people.
+
+`bench/load.mjs` measures a running server.
+
+To add a kind of message: add it to `PROTOCOL.md`, then to the enums in `src/protocol.blood`. The compiler then points at the places in `src/hub.blood` that have to handle it. To change the database, add a migration to `src/store.blood` and never edit an old one. Before relying on a new SQL statement, time it on a large table: Blood's SQLite plans some of them badly, and `NOTES.md` says which.

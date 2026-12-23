@@ -16,7 +16,9 @@ Bodies are JSON and need `Content-Type: application/json`.
 - The session is a cookie named `session`. It lasts 30 days.
 - A username is 3 to 32 letters, digits or underscores. Case is ignored, and the server always answers in lowercase.
 - A password is 8 to 256 bytes.
-- Failures are `{"code","message"}`: 400 `bad_request`, 401 `wrong_login` or `not_logged_in`, 403 `bad_origin`, 409 `username_taken`, 415 `not_json`, 422 `bad_username` or `bad_password`, 429 `too_many_attempts` with `Retry-After`, 500 `server_error`, 503 `busy`.
+- Failures are `{"code","message"}`: 400 `bad_request`, 401 `wrong_login` or `not_logged_in`, 403 `bad_origin`, 409 `username_taken`, 415 `not_json`, 422 `bad_username` or `bad_password`, 429 `too_many_attempts` with `Retry-After` in seconds, 500 `server_error`, 503 `busy`.
+
+- Logins and new accounts are limited for each name and each client address. A server behind a proxy takes the address from the end of `X-Forwarded-For`, which the proxy adds. For IPv6 the first 64 bits count.
 
 ## Chat, over a WebSocket
 
@@ -66,7 +68,7 @@ Status passes only between two people who have **both written to each other**. U
 - When the position moved, your other connections get the same message, and so does `from`.
 - If no answer comes, or the answer is `try_again`, send it again.
 
-**Presence.** `presence{user,online}` says whether `user` is online: at least one of their connections has finished a `sync` and is still open. Connections that end without closing, such as a phone that loses its signal, can count as online until the network gives up on them.
+**Presence.** `presence{user,online}` says whether `user` is online: at least one of their connections has finished a `sync` and is still open. A connection that is lost without closing counts for up to a minute. Someone who reloads a page is gone for a moment only, so a client should wait about 3 seconds before it shows that a person went offline.
 
 **Typing.** Send `typing{to}` when the person starts to write, and again every 3 seconds while they go on. It is never answered or stored. On `typing{from}`, show that `from` is writing for 5 seconds, or until a `message` from them arrives.
 
@@ -88,6 +90,12 @@ An `error` never closes the connection. `client_id` is present when the error is
 | `try_again` | The server could not store or read just now. Send the same request again, a `send` with the same `client_id` |
 | `slow_down` | A second `sync` arrived before the first was answered |
 
+### Limits
+
+- **Silence.** The server sends a WebSocket ping after 30 seconds without a word, and drops the connection after 60. WebSocket libraries answer pings by themselves. Most of them don't show pings to the client, so a client that has heard nothing for a minute should send a `sync` to see whether its connection still works.
+- **Speed.** One connection may send 500 frames at once and 20 a second in the long run. The server reads anything beyond that later. Nothing is lost, but answers take longer.
+- **Connections.** One person may have 20 at a time. More are closed with 1013.
+
 ### Closing
 
 | Code | Meaning |
@@ -97,6 +105,7 @@ An `error` never closes the connection. `client_id` is present when the error is
 | 1003 | Binary frames are not used |
 | 1007 | The text was not valid UTF-8 |
 | 1009 | A message was over 16 KiB |
-| 4001 | This session was logged out. Log in before reconnecting |
+| 1013 | Too many connections, for this person or in all. Wait longer after each try |
+| 4001 | This session was logged out or ran out. Log in before reconnecting |
 
 A client that reads too slowly is disconnected without a close code. It loses nothing: reconnect and `sync`.

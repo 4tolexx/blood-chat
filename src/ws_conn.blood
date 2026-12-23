@@ -11,6 +11,7 @@ pub const CLOSE_PROTOCOL: u16 = 1002
 pub const CLOSE_UNSUPPORTED: u16 = 1003
 pub const CLOSE_BAD_UTF8: u16 = 1007
 pub const CLOSE_TOO_BIG: u16 = 1009
+pub const CLOSE_TRY_LATER: u16 = 1013
 
 @derive(Eq, Show)
 pub enum Event {

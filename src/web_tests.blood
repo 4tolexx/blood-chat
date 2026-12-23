@@ -31,41 +31,60 @@ test "the cookie is Secure only when the site is served over https" {
 test "an admitted connection is claimed once, and never by a later one in the same slot" {
     let gate = Gate.new()?
     let id = http.ConnId { slot: 7, gen: 1 }
-    gate.admit(id, 42, 9)
+    gate.admit(id, 42, 9, 0)
     let first = gate.claim(id) ?? return assert false
     assert first.user_id == 42 && first.group == 9
     assert gate.claim(id) is .None
 
     // Admitted, then dropped before its socket was handed over.
-    gate.admit(id, 42, 9)
+    gate.admit(id, 42, 9, 0)
     assert gate.claim(http.ConnId { slot: 7, gen: 2 }) is .None
     assert gate.claim(id) is .None
 }
 
 test "logging out withdraws a connection that is still being handed over" {
     let gate = Gate.new()?
-    gate.admit(http.ConnId { slot: 1, gen: 1 }, 42, 9)
-    gate.admit(http.ConnId { slot: 2, gen: 1 }, 42, 8)
+    gate.admit(http.ConnId { slot: 1, gen: 1 }, 42, 9, 0)
+    gate.admit(http.ConnId { slot: 2, gen: 1 }, 42, 8, 0)
     gate.withdraw(9)
     assert gate.claim(http.ConnId { slot: 1, gen: 1 }) is .None
     assert gate.claim(http.ConnId { slot: 2, gen: 1 }) is .Some(_)
 }
 
-test "five logins a minute per name, and other names are unaffected" {
+test "one address guessing at an account doesn't lock its owner out, but many together are slowed" {
     let gate = Gate.new()?
     let start = 100 * SECOND
-    for _ in 0..5 { assert gate.allows(false, "ada", start) }
-    assert !gate.allows(false, "ada", start)
-    assert gate.allows(false, "ben", start)
-    assert gate.allows(false, "ada", start + 60 * SECOND)
+    for _ in 0..5 { assert gate.allows(false, "ada", "6.6.6.6", start) }
+    assert !gate.allows(false, "ada", "6.6.6.6", start)
+    assert gate.allows(false, "ben", "6.6.6.6", start)
+    assert gate.allows(false, "ada", "10.0.0.1", start)
+    assert gate.allows(false, "ada", "6.6.6.6", start + 60 * SECOND)
+    let through: u64 = 0
+    for i in 0..100 { if gate.allows(false, "cy", "10.1.0.$i", start + (100 + i) * SECOND / 10) { through += 1 } }
+    assert through >= 30 && through < 40
 }
 
-test "signups and password hashing each have a ceiling" {
+test "one address can't use up the signups or the hashing that everyone shares" {
     let gate = Gate.new()?
     let start = 100 * SECOND
-    for _ in 0..20 { assert gate.allows(true, "x", start) }
-    assert !gate.allows(true, "x", start)
-    // 21 of the 40 hashes are spent, whether or not the signup went ahead.
-    for i in 0..19 { assert gate.allows(false, "user$i", start) }
-    assert !gate.allows(false, "fresh", start)
+    for _ in 0..10 { assert gate.allows(true, "x", "6.6.6.6", start) }
+    for _ in 0..1000 { assert !gate.allows(true, "x", "6.6.6.6", start) }
+    assert gate.allows(true, "x", "10.0.0.1", start)
+    for i in 0..1000 { assert !gate.allows(false, "user$i", "6.6.6.6", start) }
+    assert gate.guesses.len() == 0
+    assert gate.allows(false, "ada", "10.0.0.1", start)
+    // Everyone together still has a ceiling: 40 at once, of which 12 are gone.
+    let rest: u64 = 0
+    for i in 0..100 { if gate.allows(false, "user$i", "10.2.0.$i", start) { rest += 1 } }
+    assert rest == 28
+}
+
+test "a client is known by the address its proxy saw, never by its own claim" {
+    assert client_address(.None) == "direct"
+    assert client_address(.Some("203.0.113.9")) == "203.0.113.9"
+    assert client_address(.Some("1.2.3.4, 203.0.113.9")) == "203.0.113.9"
+    assert client_address(.Some("203.0.113.9, nonsense")) == "direct"
+    assert client_address(.Some("")) == "direct"
+    assert client_address(.Some("2001:db8:1:2:aaaa::1")) == client_address(.Some("2001:db8:1:2:bbbb::2"))
+    assert client_address(.Some("2001:db8:1:2::1")) != client_address(.Some("2001:db8:1:3::1"))
 }

@@ -114,10 +114,12 @@ class Raw {
 const base = `http://${url.host}`;
 const PASSWORD = "correct horse";
 const newName = () => `t_${randomBytes(8).toString("hex")}`;
+/** Every request seems to come from another address, so that the limits for one address don't apply. */
+const somewhere = () => `10.${[...randomBytes(3)].join(".")}`;
 /** A JSON POST. `body` may be a string to send as it is. */
 const post = (path, body = {}, headers = {}) => fetch(base + path, {
   method: "POST",
-  headers: { "Content-Type": "application/json", ...headers },
+  headers: { "Content-Type": "application/json", "X-Forwarded-For": somewhere(), ...headers },
   body: typeof body === "string" ? body : JSON.stringify(body),
 });
 const me = (cookie) => fetch(`${base}/me`, { headers: cookie ? { Cookie: cookie } : {} });
@@ -228,11 +230,20 @@ const tests = {
     await refused(post("/logout", "", { Origin, Cookie: cookie }), 403, "bad_origin");
     assert.equal((await me(cookie)).status, 200);
   },
-  async "guessing one account's password is slowed down"() {
+  async "guessing one account's password is slowed down, without locking its owner out"() {
     const { username } = await signUp();
-    for (let i = 0; i < 5; i++) await refused(post("/login", { username, password: "wrong horse" }), 401, "wrong_login");
-    const r = await refused(post("/login", { username, password: PASSWORD }), 429, "too_many_attempts");
+    // Whatever the client claims comes before the address that the proxy adds.
+    const from = () => ({ "X-Forwarded-For": `${somewhere()}, 192.0.2.66` });
+    for (let i = 0; i < 5; i++) await refused(post("/login", { username, password: "wrong horse" }, from()), 401, "wrong_login");
+    const r = await refused(post("/login", { username, password: PASSWORD }, from()), 429, "too_many_attempts");
     assert.ok(Number(r.headers.get("retry-after")) > 0);
+    assert.equal((await post("/login", { username, password: PASSWORD })).status, 200);
+  },
+  async "one address can't create accounts without end"() {
+    const from = { "X-Forwarded-For": "2001:db8:7:7::1" }, neighbour = { "X-Forwarded-For": "2001:db8:7:7:ffff::2" };
+    let refusals = 0;
+    for (let i = 0; i < 12; i++) refusals += (await post("/register", { username: newName(), password: PASSWORD }, i % 2 ? from : neighbour)).status === 429;
+    assert.equal(refusals, 2);
   },
   async "a WebSocket needs a session and the right origin"() {
     const { cookie } = await signUp();
@@ -476,26 +487,77 @@ const tests = {
   },
   async "a client that never reads is dropped, others carry on"() {
     const ada = await signUp(), ben = await signUp();
-    const slow = await openLive(ben.cookie), ok = await openLive(ben.cookie), a = await openLive(ada.cookie);
+    const slow = await openLive(ben.cookie), ok = await openLive(ben.cookie);
+    // Enough senders that none goes past what one connection may send.
+    const from = await Promise.all(Array.from({ length: 10 }, () => open("", ada.cookie)));
     slow.sock.pause();
     let sent = 0;
     // 10 MB in all: far more than the kernel's own buffers plus the server's limit.
     for (let round = 0; round < 100; round++) {
-      const from = sent;
-      for (; sent < from + 25; sent++) a.say({ type: "send", client_id: `s${sent}`, to: ben.username, body: "x".repeat(4096) });
-      for (let i = from; i < sent; i++) { await a.acked(`s${i}`); assert.equal((await ok.json()).type, "message"); }
+      const first = sent;
+      for (; sent < first + 25; sent++) from[sent % 10].say({ type: "send", client_id: `s${sent}`, to: ben.username, body: "x".repeat(4096) });
+      for (let i = first; i < sent; i++) { await from[i % 10].acked(`s${i}`); assert.equal((await ok.json()).type, "message"); }
     }
     slow.sock.resume();
     let received = 0;
     await assert.rejects(async () => { for (;;) { await slow.json(); received++; } }, /closed before a frame/);
     assert.ok(received < sent, "server kept buffering for a client that never reads");
-    a.sock.destroy(); ok.sock.destroy();
+    for (const c of [...from, ok]) c.sock.destroy();
+  },
+  async "a flood is slowed down, and nothing in it is lost"() {
+    const { username, cookie } = await signUp();
+    const a = await open("", cookie), start = Date.now();
+    for (let i = 0; i < 560; i++) a.say({ type: "send", client_id: `f${i}`, to: username, body: "x" });
+    for (let i = 0; i < 560; i++) await a.acked(`f${i}`);
+    a.say({ type: "sync", after_id: 1e15 });
+    assert.equal((await a.json()).type, "sync_done");
+    assert.ok(Date.now() - start > 1500, "a flood was read at full speed");
+    a.sock.destroy();
+  },
+  async "one person can't open connections without end"() {
+    const { cookie } = await signUp();
+    const mine = [];
+    for (let i = 0; i < 20; i++) mine.push(await openLive(cookie));
+    const extra = await open("", cookie);
+    extra.send(frame(CLOSE, Buffer.from([3, 245])));
+    await extra.closed(1013);
+    await leave(mine.pop());
+    mine.push(await openLive(cookie));
+    for (const c of mine) c.sock.destroy();
+  },
+  async "garbage breaks nothing"() {
+    const watcher = await signUp(), healthy = await openLive(watcher.cookie);
+    const people = [];
+    for (let i = 0; i < 10; i++) people.push((await signUp()).cookie);
+    const shapes = [
+      () => randomBytes(1 + Math.random() * 300),
+      () => frame(Math.random() * 16, randomBytes(Math.random() * 200), { fin: Math.random() < 0.8 }),
+      () => frame(TEXT, "[".repeat(16000)), () => frame(TEXT, '{"type":'.repeat(1500)),
+      () => frame(TEXT, JSON.stringify({ type: ["send", "sync", "read", "typing", null, 7][Math.trunc(Math.random() * 6)], client_id: "\0", to: [myself, "", "é", {}][Math.trunc(Math.random() * 4)], from: myself, body: "\ud800", after_id: [2 ** 63, -(2 ** 63), 1e400, 0.5, "0"][Math.trunc(Math.random() * 5)], up_to: [2 ** 63 - 1025, -1, 0][Math.trunc(Math.random() * 3)] })),
+    ];
+    for (let round = 0; round < 10; round++) {
+      await Promise.all(Array.from({ length: 100 }, async (_, i) => {
+        const c = await open("", people[i % 10]);
+        for (let j = 0; j < 5; j++) c.send(shapes[Math.trunc(Math.random() * shapes.length)]());
+        await new Promise((r) => setTimeout(r, 5));
+        c.sock.destroy();
+        const plain = new Raw();
+        plain.send(Math.random() < 0.5 ? randomBytes(400) : `${["GET", "POST", "\0"][i % 3]} /${"%".repeat(i)} HTTP/1.${i % 4}\r\nContent-Length: ${["-1", "9".repeat(30), "5"][i % 3]}\r\nCookie: session=${"a".repeat(i * 50)}\r\n\r\nx`);
+        await new Promise((r) => setTimeout(r, 5));
+        plain.sock.destroy();
+      }));
+    }
+    await healthy.deliver(watcher.username, "still here");
+    assert.equal((await fetch(`${base}/healthz`)).status, 200);
+    healthy.sock.destroy();
   },
   async "200 connections at once, each gets its own answers"() {
     const text = (id) => JSON.stringify({ type: "send", client_id: id, to: myself, body: id });
+    const people = [];
+    for (let i = 0; i < 10; i++) people.push((await signUp()).cookie);
     const run = newId();
     await Promise.all(Array.from({ length: 200 }, async (_, i) => {
-      const c = await open(frame(TEXT, text(`${run}:${i}`)));
+      const c = await open(frame(TEXT, text(`${run}:${i}`)), people[i % 10]);
       await c.acked(`${run}:${i}`);
       for (let j = 0; j < 20; j++) { c.send(frame(TEXT, text(`${run}:${i}:${j}`))); await c.acked(`${run}:${i}:${j}`); }
       if (i % 2) c.sock.destroy(); else { c.send(frame(CLOSE)); await c.closed(1000); }

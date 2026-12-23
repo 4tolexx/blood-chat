@@ -81,9 +81,16 @@ pub fn add_session(token_hash: Vec<u8>, user_id: i64, expires_at: i64) needs { s
     let _ = sql"INSERT INTO sessions(token_hash, user_id, expires_at) VALUES($token_hash, $user_id, $expires_at)".exec()?
 }
 
+@derive(sql.Row, Eq, Show)
+pub struct SessionUser {
+    pub id: i64
+    pub username: str
+    pub expires_at: i64
+}
+
 /// The user a live session belongs to.
-pub fn session_user(token_hash: Vec<u8>, now_ms: i64) -> Option<User> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT u.id, u.username FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $token_hash AND s.expires_at > $now_ms".query_opt<User>()?
+pub fn session_user(token_hash: Vec<u8>, now_ms: i64) -> Option<SessionUser> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT u.id, u.username, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $token_hash AND s.expires_at > $now_ms".query_opt<SessionUser>()?
 }
 
 pub fn remove_session(token_hash: Vec<u8>) needs { sql.Db } fails { sql.Error } {

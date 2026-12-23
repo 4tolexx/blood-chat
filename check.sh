@@ -1,0 +1,30 @@
+#!/bin/sh
+# Runs every check: the unit and model tests, then the protocol and the page against a real server.
+#   ./check.sh
+# Needs Blood, Node 22 and Chrome. It uses databases of its own and never touches chat.db.
+set -eu
+cd "$(dirname "$0")"
+PATH="$HOME/.blood/bin:$PATH"
+work=$(mktemp -d)
+server=
+cleanup() {
+  [ -z "$server" ] || kill "$server" 2>/dev/null || :
+  rm -r "${work:?}"
+}
+trap cleanup EXIT
+
+blood check
+blood build
+(blood test && blood lint src/*.blood) >"$work/unit" 2>&1 & unit=$!
+node browser/run.mjs >"$work/browser" 2>&1 & browser=$!
+PORT=0 DATABASE="$work/chat.db" ./blood_chat >"$work/server" 2>&1 & server=$!
+until grep -q "listening on" "$work/server"; do kill -0 "$server"; sleep 0.1; done
+address=$(sed -n 's/.*http:/ws:/p' "$work/server")
+node conformance/run.mjs "$address/ws" >"$work/conformance" 2>&1 & conformance=$!
+
+failed=0
+wait "$unit" || failed=1
+wait "$browser" || failed=1
+wait "$conformance" || failed=1
+for part in unit browser conformance server; do echo "== $part"; cat "$work/$part"; done
+exit "$failed"

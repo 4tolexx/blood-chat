@@ -12,9 +12,9 @@ priv const ROUTE_PAGES: u32 = 100
 
 priv const COOKIE: str = "session"
 priv const MAX_BODY: u64 = 4096
-/// WebSocket close code: the session behind this connection was logged out.
-priv const CLOSE_LOGGED_OUT: u16 = 4001
-priv const MAX_TRACKED_NAMES: u64 = 10_000
+/// WebSocket close code: the session behind this connection was logged out, or ran out.
+priv const CLOSE_SESSION_OVER: u16 = 4001
+priv const MAX_TRACKED: u64 = 10_000
 
 /// Where the app is served, which decides whose requests are trusted.
 pub struct Site {
@@ -39,11 +39,15 @@ pub fn Site.trusts(s: Site, origin: Option<str>) -> bool {
 
 /// State that outlives one request. Only the HTTP thread uses it.
 pub struct Gate {
-    /// Every password hash costs real CPU on the HTTP thread, so together they have a ceiling.
+    /// Every password hash costs real CPU on the HTTP thread, so together they have a ceiling. One
+    /// address can take only a part of it, or it could keep everyone else from logging in.
     priv hashing: ratelimit.Limiter
-    priv signups: ratelimit.Limiter
-    /// Guesses against one account.
-    priv logins: ratelimit.KeyedLimiter<str>
+    priv addresses: ratelimit.KeyedLimiter<str>
+    priv signups: ratelimit.KeyedLimiter<str>
+    /// Guesses at one account from one address, and from all of them. The second is higher, so that
+    /// guessing from a single address doesn't lock the owner out.
+    priv guesses: ratelimit.KeyedLimiter<str>
+    priv names: ratelimit.KeyedLimiter<str>
     /// Who each upgrading connection belongs to, until its socket is handed over. A connection
     /// slot is reused only with a new generation, so an abandoned entry is replaced, never matched.
     priv upgrading: Map<u32, Admission>
@@ -54,21 +58,28 @@ pub struct Admission {
     pub user_id: i64
     /// Which session it was, so logging out can find the connection.
     pub group: u64
+    /// When the session ends, in Unix milliseconds.
+    pub expires_at: i64
     priv id: http.ConnId
 }
 
 pub fn Gate.new() -> Gate fails { ratelimit.Error } {
-    let per_name = ratelimit.KeyedConfig { rate: ratelimit.Rate.per_minute(5), burst: 5, max_keys: MAX_TRACKED_NAMES }
     Gate {
         hashing: ratelimit.Limiter.new(ratelimit.Config.per_second(20, 40)),
-        signups: ratelimit.Limiter.new(ratelimit.Config.per_second(1, 20)),
-        logins: ratelimit.KeyedLimiter.new<str>(per_name)?,
+        addresses: per_minute(60, 20)?,
+        signups: per_minute(5, 10)?,
+        guesses: per_minute(5, 5)?,
+        names: per_minute(30, 30)?,
         upgrading: Map.new(),
     }
 }
 
-pub fn Gate.admit(mut g: Gate, id: http.ConnId, user_id: i64, group: u64) {
-    g.upgrading.insert(id.slot, Admission { user_id, group, id })
+priv fn per_minute(rate: u64, burst: u64) -> ratelimit.KeyedLimiter<str> fails { ratelimit.Error } {
+    ratelimit.KeyedLimiter.new<str>(ratelimit.KeyedConfig { rate: ratelimit.Rate.per_minute(rate), burst, max_keys: MAX_TRACKED })?
+}
+
+pub fn Gate.admit(mut g: Gate, id: http.ConnId, user_id: i64, group: u64, expires_at: i64) {
+    g.upgrading.insert(id.slot, Admission { user_id, group, expires_at, id })
 }
 
 /// The user admitted on exactly this connection. Answers once.
@@ -113,13 +124,13 @@ pub layer Web(
                 http.write_response(mut tx, move res, date, close, .Full)
                 .Respond
             }
-            .Upgrade { user_id, group } => {
+            .Upgrade { user_id, group, expires_at } => {
                 let key = req.header("Sec-WebSocket-Key") ?? ""
                 if !http.write_websocket_upgrade(mut tx, key, "", date) {
                     http.write_response(mut tx, refuse(400, "bad_key", "bad Sec-WebSocket-Key"), date, close, .Full)
                     return .Respond
                 }
-                gate.with_mutex { mut g => g.admit(id, user_id, group) }
+                gate.with_mutex { mut g => g.admit(id, user_id, group, expires_at) }
                 .UpgradeDetach
             }
         }
@@ -136,7 +147,10 @@ pub layer Web(
             std.sys.Net.close_quiet(move fd)
             return
         }
-        let conn = blood_chat.hub.NewConn.new(move fd, move buffered, who.user_id, who.group)
+        // Within what a session can last, whatever the database or the clock says.
+        let left_ms = std.num.clamp(who.expires_at - blood_chat.auth.now_ms(), 0, blood_chat.auth.SESSION_SECONDS.to_i64() * 1000)
+        let ends = blood_chat.hub.Ending { after_ns: left_ms.to_u64() * 1_000_000, code: CLOSE_SESSION_OVER }
+        let conn = blood_chat.hub.NewConn.new(move fd, move buffered, who.user_id, who.group, ends)
         let _ = post(inbox, bell, blood_chat.hub.Mail.adopt(move conn))
     }
 }
@@ -156,7 +170,7 @@ priv struct UserView {
 priv enum Answer {
     Reply(http.Response)
     /// Turn the connection into a WebSocket belonging to this user.
-    Upgrade { user_id: i64, group: u64 }
+    Upgrade { user_id: i64, group: u64, expires_at: i64 }
 }
 
 /// Logs what went wrong, and tells the client only that something did.
@@ -211,7 +225,7 @@ priv fn respond(
             let group = blood_chat.auth.session_group(token)
             gate.with_mutex { mut g => g.withdraw(group) }
             // Before the session goes, so a hub too busy to hear about it leaves the user able to retry.
-            if !post(inbox, bell, blood_chat.hub.Mail.close(group, CLOSE_LOGGED_OUT)) {
+            if !post(inbox, bell, blood_chat.hub.Mail.close(group, CLOSE_SESSION_OVER)) {
                 return .Reply(refuse(503, "busy", "try again in a moment"))
             }
             blood_chat.auth.logout(token)?
@@ -221,7 +235,7 @@ priv fn respond(
     let .Some(user) = known else {
         return .Reply(refuse(401, "not_logged_in", "log in first"))
     }
-    if route == ROUTE_WS { return .Upgrade { user_id: user.id, group: blood_chat.auth.session_group(token) } }
+    if route == ROUTE_WS { return .Upgrade { user_id: user.id, group: blood_chat.auth.session_group(token), expires_at: user.expires_at } }
     .Reply(private(http.Response.json(200, UserView { id: user.id, username: user.username })))
 }
 
@@ -239,7 +253,8 @@ priv fn open_account(site: Site, gate: Shared<Mutex<Gate>>, req: http.Request, r
     let registering = route == ROUTE_REGISTER
     let now = std.sys.Clock.now()
     let name = blood_chat.auth.clean_username(form.username) ?? ""
-    let allowed = gate.with_mutex { mut g => g.allows(registering, name, now) }
+    let address = client_address(req.header("X-Forwarded-For"))
+    let allowed = gate.with_mutex { mut g => g.allows(registering, name, address, now) }
     if !allowed {
         return refuse(429, "too_many_attempts", "wait a minute and try again").with_header("Retry-After", "60")
     }
@@ -257,11 +272,33 @@ priv fn open_account(site: Site, gate: Shared<Mutex<Gate>>, req: http.Request, r
 }
 
 /// Whether one more register or login may go ahead.
-pub fn Gate.allows(mut g: Gate, registering: bool, name: str, now_ns: u64) -> bool {
-    // The shared ceiling comes first, which also bounds how fast new names can be tracked.
-    if !g.hashing.allow(now_ns) { return false }
-    if registering { return g.signups.allow(now_ns) }
-    g.logins.allow(name, now_ns) ?? false
+pub fn Gate.allows(mut g: Gate, registering: bool, name: str, address: str, now_ns: u64) -> bool {
+    // The address comes first, or one client could fill the other tables with made-up names. What
+    // everyone shares comes last, so that a request refused earlier uses none of it.
+    if !(g.addresses.allow(address, now_ns) ?? false) { return false }
+    let within = if registering {
+        g.signups.allow(address, now_ns) ?? false
+    } else {
+        (g.guesses.allow("$name $address", now_ns) ?? false) && (g.names.allow(name, now_ns) ?? false)
+    }
+    within && g.hashing.allow(now_ns)
+}
+
+/// Who to count a request against. This server listens on the loopback address only, so anyone from
+/// elsewhere comes through a proxy, which adds their address at the end of `X-Forwarded-For`. What
+/// stands before it is the client's own claim. One IPv6 customer has a whole /64 of addresses.
+pub fn client_address(forwarded: Option<str>) -> str {
+    let hops = (forwarded ?? "").split(",")
+    let last = hops[hops.len() - 1].trim()
+    let ip = std.sys.IpAddr.parse(last) ?? return "direct"
+    match ip {
+        .V4(_) => ip.text()
+        .V6(v6) => {
+            let octets = v6.octets()
+            for i in 8..16 { octets[i] = 0 }
+            std.sys.Ipv6Addr.from_octets(octets).text()
+        }
+    }
 }
 
 priv fn set_cookie(move res: http.Response, site: Site, value: str, max_age: u64) -> http.Response {

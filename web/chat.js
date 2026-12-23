@@ -3,6 +3,10 @@
 const REPLY_MS = 10_000;
 const MAX_WAIT_MS = 30_000;
 const RETRY_MS = 1_500;
+/** Someone who reloads a page is gone for a moment only, so wait before saying it. */
+const OFFLINE_AFTER_MS = 3_000;
+/** After this long without a word, ask whether the connection still works. */
+const QUIET_MS = 60_000;
 const TYPING_EVERY_MS = 3_000;
 const TYPING_SHOWN_MS = 5_000;
 
@@ -27,6 +31,8 @@ export class Chat {
     this.reported = new Map();
     /** Name -> online or not. Someone missing is someone we aren't told about. */
     this.online = new Map();
+    /** Name -> the timer that will show them offline. */
+    this.leaving = new Map();
     /** Name -> the timer that ends "is writing". */
     this.typing = new Map();
     this.lastTyping = {};
@@ -34,6 +40,8 @@ export class Chat {
     this.failures = 0;
     this.stopped = false;
     for (const { clientId, to, body } of load(sessionStorage, this.outboxKey()) ?? []) this.queue(clientId, to, body);
+    this.heardAt = 0;
+    this.heartbeat = setInterval(() => { if (this.live && Date.now() - this.heardAt > QUIET_MS) this.wake(); }, QUIET_MS / 4);
     this.connect();
   }
 
@@ -85,6 +93,7 @@ export class Chat {
 
   stop() {
     this.stopped = true;
+    clearInterval(this.heartbeat);
     this.drop();
     clearTimeout(this.reconnect);
   }
@@ -128,6 +137,8 @@ export class Chat {
     clearTimeout(this.overdue);
     this.overdue = null;
     this.online.clear();
+    for (const timer of this.leaving.values()) clearTimeout(timer);
+    this.leaving.clear();
     for (const peer of [...this.typing.keys()]) this.stopTyping(peer);
     if (!socket) return;
     socket.onopen = socket.onmessage = socket.onclose = null;
@@ -181,12 +192,13 @@ export class Chat {
     clearTimeout(this.overdue);
     this.overdue = null;
     this.failures = 0;
+    this.heardAt = Date.now();
     switch (msg.type) {
       case "ack": this.stored(msg); break;
       case "message": this.arrived(msg); break;
       case "sync_done": this.synced(msg); break;
       case "read": this.moved(msg); break;
-      case "presence": this.online.set(msg.user, msg.online); if (!msg.online) this.stopTyping(msg.user); break;
+      case "presence": this.presence(msg); break;
       case "typing": this.startTyping(msg.from); break;
       case "error": this.refused(msg); break;
     }
@@ -227,6 +239,14 @@ export class Chat {
     if (by !== this.me) return raise(this.readByPeer, by);
     raise(this.read, from);
     raise(this.reported, from);
+  }
+
+  presence({ user, online }) {
+    clearTimeout(this.leaving.get(user));
+    this.leaving.delete(user);
+    if (online || !this.online.get(user)) { this.online.set(user, online); return; }
+    this.stopTyping(user);
+    this.leaving.set(user, setTimeout(() => { this.leaving.delete(user); this.online.set(user, false); this.changed(); }, OFFLINE_AFTER_MS));
   }
 
   startTyping(peer) {

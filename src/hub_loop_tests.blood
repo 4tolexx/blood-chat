@@ -9,13 +9,15 @@ priv layer Echo: App {
     }
 }
 
+priv const FOREVER: Ending = Ending { after_ns: 1_000_000_000_000, code: 4001 }
+
 test "a hub that fails closes its inbox, so the HTTP side can stop" {
     provide { Echo, std.sys.Poll.Live, std.sys.Net.Live, std.sys.Clock.Live } {
         let inbox = std.sync.Channel.new<Mail>(1)
         defer inbox.close_drain { move m => Mail.discard(move m) }
         let poller = std.sys.Poll.open()?
         std.sys.Poll.close(mut poller)?
-        assert (try run(move poller, inbox)) is .Err(_)
+        assert (try run(move poller, inbox, Limits {})) is .Err(_)
         assert inbox.is_closed()
     }
 }
@@ -31,7 +33,7 @@ test "a hub told to stop closes the sockets still waiting in its inbox" {
 
         let inbox = std.sync.Channel.new<Mail>(1)
         defer inbox.close_drain { move m => Mail.discard(move m) }
-        match move inbox.try_send(.Adopt(NewConn.new(move served, std.bytes.Bytes.new(), 1, 1))) {
+        match move inbox.try_send(.Adopt(NewConn.new(move served, std.bytes.Bytes.new(), 1, 1, FOREVER))) {
             .Ok(_) => {}
             .Err(refused) => match move refused {
                 .Full(m) => Mail.discard(move m)
@@ -43,11 +45,166 @@ test "a hub told to stop closes the sockets still waiting in its inbox" {
         let bell = poller.waker(std.sys.WAKE_TOKEN)?
         defer std.sys.Waker.release(move bell)
         bell.wake()
-        run(move poller, inbox)?
+        run(move poller, inbox, Limits {})?
 
         // The peer sees a Close frame with code 1001, then the end of the stream.
         let got = std.bytes.Bytes.new()
         while std.sys.Net.recv_upto(peer, mut got, 64)? > 0 {}
         assert got.view_of() == [0x88, 0x02, 0x03, 0xe9]
+    }
+}
+
+/// A hub on its own thread, reached through real sockets.
+priv fn serve_echo(handover: std.sync.Channel<std.sys.Poller>, inbox: std.sync.Channel<Mail>, limits: Limits)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    let .Ok(poller) = move handover.try_recv() else { return }
+    provide { Echo } { run(move poller, inbox, limits)? }
+}
+
+priv const MS: u64 = 1_000_000
+priv const HI: [u8; 4] = [0x81, 0x02, 'h', 'i']
+
+/// What the clients of one test do.
+@derive(Copy)
+priv enum Script {
+    /// Read what comes, up to 4 bytes.
+    Listen
+    /// The first answers its pings, for twice as long as a silent client may live. The second is silent.
+    AnswerPings
+    /// The third listens, the others talk.
+    Crowd
+    /// The first sends 60 messages at once and then one more, the second says hello meanwhile.
+    Flood
+}
+
+/// What the clients received, and how long two of the waits took.
+priv struct Seen {
+    got: Vec<Vec<u8>>
+    other_ns: u64 = 0
+    last_ns: u64 = 0
+}
+
+priv fn play(script: Script, clients: Vec<std.os.Fd>) -> Seen needs { std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    match script {
+        .Listen => Seen { got: [read(clients[0], 4)?] }
+        .AnswerPings => {
+            let pings: Vec<u8> = []
+            for _ in 0..5 {
+                pings.append_copy(read(clients[0], 2)?)
+                say(clients[0], http.WS_OPCODE_PONG, [], 1)?
+            }
+            Seen { got: [pings, read(clients[1], 100)?, echo(clients[0])?] }
+        }
+        .Crowd => Seen { got: [read(clients[2], 4)?, echo(clients[0])?, echo(clients[1])?] }
+        .Flood => {
+            let start = std.sys.Clock.now()
+            say(clients[0], http.WS_OPCODE_TEXT, b"x", 60)?
+            let first = read(clients[0], 180)?
+            say(clients[0], http.WS_OPCODE_TEXT, b"y", 1)?
+            let other = echo(clients[1])?
+            let other_ns = std.sys.Clock.now() - start
+            let last = read(clients[0], 3)?
+            Seen { got: [first, other, last], other_ns, last_ns: std.sys.Clock.now() - start }
+        }
+    }
+}
+
+/// Reads until `count` bytes are here, or the end of the stream.
+priv fn read(fd: std.os.Fd, count: u64) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    let got = std.bytes.Bytes.new()
+    while got.len() < count && std.sys.Net.recv_upto(fd, mut got, count - got.len())? > 0 {}
+    std.bytes.Bytes.into_vec(move got)
+}
+
+priv fn say(fd: std.os.Fd, opcode: u8, payload: [u8], times: u64) needs { std.sys.Net } fails { std.sys.IoError } {
+    let wire = std.bytes.Bytes.new()
+    for _ in 0..times { http.ws_encode_frame_into(mut wire, true, opcode, payload, .Some([1, 2, 3, 4])) }
+    std.sys.Net.send(fd, wire)?
+}
+
+priv fn echo(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoError } {
+    say(fd, http.WS_OPCODE_TEXT, b"hi", 1)?
+    read(fd, 4)?
+}
+
+/// Connects `count` clients of owner 1 to a hub on its own thread, and lets them play.
+priv fn with_hub(script: Script, count: u64, ends: Ending, limits: Limits) -> Seen
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let listener = http.listen_on(http.LOOPBACK, 0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let addr = std.sys.SocketAddr.localhost(std.sys.Net.local_port(listener)?)
+    let poller = std.sys.Poll.open()?
+    let bell = poller.waker(std.sys.WAKE_TOKEN)?
+    defer std.sys.Waker.release(move bell)
+    let handover = std.sync.Channel.new<std.sys.Poller>(1)
+    defer std.sync.Channel.release(move handover)
+    let _ = handover.try_send(move poller)
+    let inbox = std.sync.Channel.new<Mail>(count)
+    defer inbox.close_drain { move m => Mail.discard(move m) }
+    let clients: Vec<std.os.Fd> = Vec.new_linear()
+    defer hang_up(move clients)
+    for _ in 0..count {
+        clients.push_linear(std.sys.Net.connect(addr, .None)?)
+        let conn = NewConn.new(std.sys.Net.accept_nonblocking(listener)?, std.bytes.Bytes.new(), 1, 1, ends)
+        match move inbox.try_send(.Adopt(move conn)) {
+            .Ok(_) => {}
+            .Err(refused) => match move refused {
+                .Full(m) => Mail.discard(move m)
+                .Closed(m) => Mail.discard(move m)
+            }
+        }
+    }
+    bell.wake()
+    scope {
+        let hub = fork { serve_echo(handover, inbox, limits)? }
+        let seen = try { play(script, clients)? }
+        inbox.close()
+        bell.wake()
+        hub.join()?
+        seen?
+    }
+}
+
+priv fn hang_up(move clients: Vec<std.os.Fd>) needs { std.sys.Net } {
+    Vec.drain_with(move clients) { move fd => std.sys.Net.close_quiet(move fd) }
+}
+
+test "a silent connection is pinged and then dropped, and one that answers stays" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen = with_hub(.AnswerPings, 2, FOREVER, Limits { ping_after_ns: 200 * MS, drop_after_ns: 500 * MS, check_every_ns: 20 * MS })?
+        assert seen.got[0] == [0x89, 0, 0x89, 0, 0x89, 0, 0x89, 0, 0x89, 0]
+        assert seen.got[1] == [0x89, 0]
+        assert seen.got[2] == HI
+    }
+}
+
+test "a connection ends when its time is up, with the code it was given" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen = with_hub(.Listen, 1, Ending { after_ns: 200 * MS, code: 4001 }, Limits { check_every_ns: 20 * MS })?
+        assert seen.got[0] == [0x88, 0x02, 0x0f, 0xa1]
+    }
+}
+
+test "connections past one owner's share, or past the total, are turned away" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for limits in [Limits { per_owner: 2 }, Limits { connections: 2 }] {
+            let seen = with_hub(.Crowd, 3, FOREVER, limits)?
+            assert seen.got[0] == [0x88, 0x02, 0x03, 0xf5]
+            assert seen.got[1] == HI && seen.got[2] == HI
+        }
+    }
+}
+
+test "a flood is read slowly, loses nothing, and holds nobody else up" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        // It is held for longer than a silent connection may live, which must not count as silence.
+        let limits = Limits { per_second: 50, burst: 10, ping_after_ns: 5000 * MS, drop_after_ns: 600 * MS, check_every_ns: 20 * MS }
+        let seen = with_hub(.Flood, 2, FOREVER, limits)?
+        assert seen.got[0].len() == 180 && seen.got[1] == HI && seen.got[2] == [0x81, 0x01, 'y']
+        assert seen.other_ns < 400 * MS
+        // 60 frames at 50 a second, less the 10 that are free.
+        assert seen.last_ns >= 900 * MS
     }
 }

@@ -27,7 +27,8 @@ test "register, log in, look up, log out" {
         blood_chat.store.migrate()?
         let first = register("Ada", "correct horse")?
         assert first.user.username == "ada"
-        assert who(first.token)? == .Some(first.user.clone())
+        let found = who(first.token)? ?? return assert false
+        assert found.id == first.user.id && found.username == first.user.username
 
         let second = login("ADA", "correct horse")?
         assert second.user == first.user

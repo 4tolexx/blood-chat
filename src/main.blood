@@ -5,7 +5,11 @@ priv const DEFAULT_PORT: u16 = 3000
 /// Upgraded sockets that may wait for the hub before new ones are refused.
 priv const INBOX_SIZE: u64 = 1024
 priv const DRAIN_MS: u64 = 2000
+/// How long one HTTP request may take to arrive, and an idle connection is kept.
+priv const REQUEST_MS: u64 = 20_000
 priv const HUB_CHECK_MS: u64 = 1000
+/// Each one needs a file descriptor. See the README before raising it.
+priv const DEFAULT_CONNECTIONS: u64 = 10_000
 priv const DEFAULT_DATABASE: str = "chat.db"
 priv const DEFAULT_WEB: str = "web"
 
@@ -13,29 +17,39 @@ priv const DEFAULT_WEB: str = "web"
 /// interrupts a busy server too often, and much more makes each interruption long.
 priv const CHECKPOINT_PAGES: u64 = 4000
 
-pub struct BadPort { given: str }
+/// The environment variable `name` needs a number up to `most`.
+pub struct BadNumber { name: str, given: str, most: u64 }
+
+/// The C library's own call. Blood has none for it.
+priv extern service Umask { fn umask(mask: u32) -> u32 = "umask"; }
+/// New files are for the server's own user: the database holds everyone's messages.
+priv const PRIVATE: u32 = 0o077
 
 /// The port in `text`; 0 asks the system for a free one.
-pub fn parse_port(text: Option<str>) -> u16 fails { BadPort } {
-    let .Some(given) = text else { return DEFAULT_PORT }
-    let n = std.num.parse_u64(given) ?? 65_536
-    if n > 65_535 { fail BadPort { given: given.clone() } }
-    n.to_u16()
+pub fn parse_port(text: Option<str>) -> u16 fails { BadNumber } { number("PORT", text, DEFAULT_PORT.to_u64(), 65_535)?.to_u16() }
+
+priv fn number(name: str, text: Option<str>, default: u64, most: u64) -> u64 fails { BadNumber } {
+    let .Some(given) = text else { return default }
+    let n = std.num.parse_u64(given) ?? std.u64.MAX
+    if n > most { fail BadNumber { name: name.clone(), given: given.clone(), most } }
+    n
 }
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        provide { Umask } { let _ = Umask.umask(PRIVATE) }
         let database = std.sys.Env.var("DATABASE") ?? DEFAULT_DATABASE
         try {
             let port = parse_port(std.sys.Env.var("PORT"))?
+            let most = number("MAX_CONNECTIONS", std.sys.Env.var("MAX_CONNECTIONS"), DEFAULT_CONNECTIONS, 1_000_000)?
             let pages = blood_chat.page.load(std.sys.Env.var("WEB") ?? DEFAULT_WEB)?
             provide { sql.sqlite.Open(database, database_options()) } {
                 blood_chat.store.migrate()?
-                serve(port, std.sys.Env.var("ORIGIN"), database, pages)?
+                serve(port, std.sys.Env.var("ORIGIN"), database, pages, blood_chat.hub.Limits { connections: most })?
             }
             0
         } catch {
-            BadPort { given } => complain("PORT must be a number from 0 to 65535, not \"$given\"")
+            BadNumber { name, given, most } => complain("$name must be a number from 0 to $most, not \"$given\"")
             std.Malformed { .. } => complain("a file of the web page is not UTF-8 text")
             std.sys.IoError { kind, path } => complain(std.text.show(std.sys.io(kind, path)))
             err => complain("can't use the database \"$database\": ${std.text.show(err)}")
@@ -54,7 +68,7 @@ priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
 
 /// `origin` is the address people use, such as `https://chat.example.com`. Without it only
 /// loopback addresses are accepted.
-priv fn serve(port: u16, origin: Option<str>, database: str, pages: Vec<blood_chat.page.File>)
+priv fn serve(port: u16, origin: Option<str>, database: str, pages: Vec<blood_chat.page.File>, limits: blood_chat.hub.Limits)
     needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
@@ -85,7 +99,7 @@ priv fn serve(port: u16, origin: Option<str>, database: str, pages: Vec<blood_ch
             err => fail std.sys.io(.Invalid, "routes: ${std.text.show(err)}")
         }
         scope {
-            let hub = fork { run_hub(handover, inbox, database)? }
+            let hub = fork { run_hub(handover, inbox, database, limits)? }
             let served = try { serve_http(listener, signals, router, inbox)? }
             // Tell the hub to finish, whether HTTP ended by request or by failure.
             inbox.close()
@@ -98,7 +112,7 @@ priv fn serve(port: u16, origin: Option<str>, database: str, pages: Vec<blood_ch
 }
 
 /// The hub thread. It has its own database connection, because one can't be shared between threads.
-priv fn run_hub(handover: std.sync.Channel<std.sys.Poller>, inbox: std.sync.Channel<blood_chat.hub.Mail>, database: str)
+priv fn run_hub(handover: std.sync.Channel<std.sys.Poller>, inbox: std.sync.Channel<blood_chat.hub.Mail>, database: str, limits: blood_chat.hub.Limits)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError }
 {
     // However this ends, the HTTP side has to hear of it.
@@ -107,7 +121,7 @@ priv fn run_hub(handover: std.sync.Channel<std.sys.Poller>, inbox: std.sync.Chan
     try {
         provide { sql.sqlite.Open(database, database_options()), blood_chat.chat.Live } {
             sql.sqlite.Sqlite.pragma_exec("wal_autocheckpoint = $CHECKPOINT_PAGES")?
-            blood_chat.hub.run(move poller, inbox)?
+            blood_chat.hub.run(move poller, inbox, limits)?
         }
     } catch {
         std.sys.IoError { kind, path } => fail std.sys.io(kind, path)
@@ -125,7 +139,8 @@ priv fn serve_http(
     needs { http.StreamApp, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio }
     fails { std.sys.IoError }
 {
-    let options = http.ServeOptions { tick_ms: .Some(HUB_CHECK_MS), drain_ms: DRAIN_MS }
+    let config = http.Config { idle_ms: REQUEST_MS }
+    let options = http.ServeOptions { config, tick_ms: .Some(HUB_CHECK_MS), drain_ms: DRAIN_MS }
     let (cycle, reactor, transport) = http.SignalCycle.open(listener, signals, options)?
     defer { cycle.close(mut reactor); reactor.close_sockets(transport) }
     std.sys.Stdio.write_out("listening on http://127.0.0.1:${std.sys.Net.local_port(listener)?}\n")?

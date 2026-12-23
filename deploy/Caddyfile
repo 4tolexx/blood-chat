@@ -1,0 +1,7 @@
+# Caddy gets a certificate by itself, and passes on WebSockets and the client's address.
+# Another proxy has to add the client's address at the end of X-Forwarded-For.
+chat.example.com {
+	encode
+	header Strict-Transport-Security "max-age=31536000"
+	reverse_proxy 127.0.0.1:3000
+}

@@ -1,0 +1,47 @@
+# systemd unit. README.md, "Putting it online", says how to install it.
+[Unit]
+Description=Blood chat
+After=network.target
+# A crash of the server ends every connection, so always start it again.
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/opt/blood-chat/blood_chat
+Environment=PORT=3000
+Environment=WEB=/opt/blood-chat/web
+Environment=DATABASE=/var/lib/blood-chat/chat.db
+# The address people use. Without the right one, nobody can log in.
+Environment=ORIGIN=https://chat.example.com
+Restart=always
+RestartSec=1
+# One for each connection, and some to spare. Keep it above MAX_CONNECTIONS (10000 by default).
+LimitNOFILE=20000
+
+# It runs as a user that exists for this service only, and can write nothing but its own folder.
+DynamicUser=yes
+StateDirectory=blood-chat
+StateDirectoryMode=0700
+UMask=0077
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectProc=invisible
+ProtectClock=yes
+ProtectHostname=yes
+ProtectKernelLogs=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_INET
+RestrictNamespaces=yes
+RestrictRealtime=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+
+[Install]
+WantedBy=multi-user.target

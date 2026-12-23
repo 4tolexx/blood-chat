@@ -78,7 +78,7 @@ pub fn login(username: str, password: str) -> Session
 }
 
 /// The user behind a session token, or `.None` when it is unknown or expired.
-pub fn who(token: str) -> Option<blood_chat.store.User> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+pub fn who(token: str) -> Option<blood_chat.store.SessionUser> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     blood_chat.store.session_user(token_hash(token), now_ms())?
 }
 
@@ -117,4 +117,4 @@ priv fn hash_password(password: str, salt: [u8]) -> Vec<u8> {
 
 priv fn token_hash(token: str) -> Vec<u8> { std.slice.to_vec(std.crypto.sha256(token)) }
 
-priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }
