@@ -58,7 +58,7 @@ pub fn register(username: str, password: str) -> Session
         sql.Error.UniqueViolation => fail Refusal.UsernameTaken
         _ => ?
     }
-    open_session(blood_chat.store.User { id, username: name.clone() })?
+    open_session(blood_chat.store.User { id, username: name })?
 }
 
 pub fn login(username: str, password: str) -> Session
@@ -74,7 +74,7 @@ pub fn login(username: str, password: str) -> Session
     let hash = hash_password(password, who.salt.view_of())
     let matches = std.crypto.ct_eq(hash.view_of(), who.password_hash.view_of())
     if !(matches && known) { fail .WrongLogin }
-    open_session(blood_chat.store.User { id: who.id, username: name.clone() })?
+    open_session(blood_chat.store.User { id: who.id, username: name })?
 }
 
 /// The user behind a session token, or `.None` when it is unknown or expired.
@@ -105,8 +105,8 @@ priv fn open_session(move user: blood_chat.store.User) -> Session
 }
 
 priv fn hash_password(password: str, salt: [u8]) -> Vec<u8> {
-    match (try std.crypto.argon2id(password, salt, ARGON_MEM_KIB, ARGON_PASSES, ARGON_LANES, HASH_LEN)) {
-        .Ok(hash) => hash.clone()
+    match move (try std.crypto.argon2id(password, salt, ARGON_MEM_KIB, ARGON_PASSES, ARGON_LANES, HASH_LEN)) {
+        .Ok(hash) => move hash
         .Err(_) => {
             // Only bad parameters fail, and ours are constants. Stop rather than answer a made-up hash.
             assert false

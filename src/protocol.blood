@@ -32,7 +32,7 @@ pub enum Reply {
     Error { code: str, @std.Json(omit_empty: true) client_id: str }
 }
 
-pub fn Reply.encode(r: Reply) -> str { std.json.encode<Reply>(r) }
+pub fn Reply.encode(r: Reply) -> str { std.json.encode(r) }
 
 /// A request that is safe to act on, or the error to answer with.
 pub fn parse(text: str) -> Result<Request, Reply> {
@@ -44,7 +44,7 @@ pub fn parse(text: str) -> Result<Request, Reply> {
         }
         .Sync { after_id } => if after_id < 0 { return .Err(refusal(BAD_MESSAGE, "")) }
     }
-    .Ok(req.clone())
+    .Ok(move req)
 }
 
 pub fn refusal(code: str, client_id: str) -> Reply { .Error { code: code.clone(), client_id: client_id.clone() } }

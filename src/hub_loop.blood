@@ -110,12 +110,12 @@ priv fn new_conn(serial: u64, group: u64) -> Conn {
 }
 
 priv fn table_new() -> Table {
-    Table { fds: Vec.new_linear<Option<std.os.Fd>>(), conns: [], free: [], closing: 0, serials: 0, events: [] }
+    Table { fds: Vec.new_linear(), conns: [], free: [], closing: 0, serials: 0, events: [] }
 }
 
 priv fn table_close(move t: Table) needs { std.sys.Net } {
     let Table { fds, conns: _, free: _, closing: _, serials: _, events: _ } = move t
-    Vec.drain_with<Option<std.os.Fd>>(move fds) { move slot =>
+    Vec.drain_with(move fds) { move slot =>
         if move slot is .Some(fd) { std.sys.Net.close_quiet(move fd) }
     }
 }
@@ -215,7 +215,7 @@ priv fn adopt(mut t: Table, mut poller: std.sys.Poller, move c: NewConn)
     }
     if slot < t.conns.len() {
         // The slot is empty, so there is nothing to close in what this replaces.
-        let old = std.mem.replace<Option<std.os.Fd>>(mut t.fds[slot], .Some(move fd))
+        let old = std.mem.replace(mut t.fds[slot], .Some(move fd))
         if move old is .Some(stale) { std.sys.Net.close_quiet(move stale) }
         t.conns[slot] = new_conn(t.serials, group)
     } else {
@@ -338,7 +338,7 @@ priv fn watch(t: Table, mut poller: std.sys.Poller, slot: u64, for_write: bool) 
 }
 
 priv fn drop_conn(mut t: Table, mut poller: std.sys.Poller, slot: u64) needs { std.sys.Net, std.sys.Poll } {
-    let old = std.mem.replace<Option<std.os.Fd>>(mut t.fds[slot], .None)
+    let old = std.mem.replace(mut t.fds[slot], .None)
     if move old is .Some(fd) {
         std.sys.Poll.deregister_fd(mut poller, fd.borrow()) ?? ()
         std.sys.Net.close_quiet(move fd)

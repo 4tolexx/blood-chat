@@ -73,10 +73,10 @@ priv fn serve(port: u16, origin: Option<str>, database: str)
     defer inbox.close_drain { move m => blood_chat.hub.Mail.discard(move m) }
 
     let site = blood_chat.web.Site.new(origin, std.sys.Net.local_port(listener)?)
-    let gate = std.sync.Shared.new_mutex(blood_chat.web.Gate.new() catch {
+    let gate = Shared.new_mutex(blood_chat.web.Gate.new() catch {
         err => fail std.sys.io(.Invalid, "rate limits: ${std.text.show(err)}")
     })
-    defer std.sync.Shared.release_mutex(move gate)
+    defer Shared.release_mutex(move gate)
     provide { blood_chat.web.Web(inbox, bell, site, gate) } {
         let router = http.compile_stream_app() catch {
             err => fail std.sys.io(.Invalid, "routes: ${std.text.show(err)}")

@@ -66,15 +66,15 @@ pub fn Hub.take(mut h: Hub, events: Vec<blood_chat.hub.Event>) -> Work {
 }
 
 priv fn request(mut work: Work, conn: blood_chat.hub.ConnId, user_id: i64, text: str) {
-    match blood_chat.protocol.parse(text) {
+    match move blood_chat.protocol.parse(text) {
         .Err(refusal) => work.out.push(only(conn, refusal))
         .Ok(.Send { client_id, to, body }) => {
             work.asked.push(conn)
             work.drafts.push(blood_chat.store.Draft {
                 sender_id: user_id,
-                client_id: client_id.clone(),
+                client_id,
                 to: blood_chat.auth.clean_username(to) ?? "",
-                body: body.clone(),
+                body,
             })
         }
         .Ok(.Sync { after_id }) => {
@@ -133,7 +133,7 @@ priv fn Hub.add_live(h: Hub, mut to: Vec<blood_chat.hub.ConnId>, user_id: i64, s
 
 /// Step three: answer one sync. It comes after the sends, so `page` already holds this turn's
 /// messages. It holds up to `rows_to_read` messages; `.None` means the read failed.
-pub fn Hub.synced(mut h: Hub, sync: Sync, page: Option<Vec<blood_chat.store.Message>>, mut out: Vec<blood_chat.hub.Send>) {
+pub fn Hub.synced(mut h: Hub, sync: Sync, move page: Option<Vec<blood_chat.store.Message>>, mut out: Vec<blood_chat.hub.Send>) {
     let .Some(rows) = page else {
         h.set_live(sync.conn, false)
         out.push(only(sync.conn, blood_chat.protocol.refusal(blood_chat.protocol.TRY_AGAIN, "")))
@@ -142,15 +142,17 @@ pub fn Hub.synced(mut h: Hub, sync: Sync, page: Option<Vec<blood_chat.store.Mess
     let last_id = sync.after_id
     let sent: u64 = 0
     let bytes: u64 = 0
-    while sent < rows.len() && sent < h.page_rows.to_u64() && bytes < PAGE_BYTES {
-        let m = rows[sent]
-        let text = blood_chat.protocol.Reply.Message { id: m.id, sender: m.sender.clone(), recipient: m.recipient.clone(), body: m.body.clone(), created_at: m.created_at }.encode()
+    let total = rows.len()
+    for m in move rows {
+        if sent == h.page_rows.to_u64() || bytes >= PAGE_BYTES { break }
+        let blood_chat.store.Message { id, sender, recipient, body, created_at } = move m
+        let text = blood_chat.protocol.Reply.Message { id, sender, recipient, body, created_at }.encode()
         bytes += text.len()
         out.push(blood_chat.hub.Send { to: [sync.conn], text })
-        last_id = m.id
+        last_id = id
         sent += 1
     }
-    let more = sent < rows.len()
+    let more = sent < total
     h.set_live(sync.conn, !more)
     out.push(only(sync.conn, .SyncDone { last_id, more }))
 }
@@ -180,10 +182,10 @@ priv fn only(conn: blood_chat.hub.ConnId, reply: blood_chat.protocol.Reply) -> b
 
 /// The chat application, as the connection loop sees it.
 pub layer Live: blood_chat.hub.App needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Stdio } {
-    let state: std.sync.Shared<std.sync.Mutex<Hub>> = std.sync.Shared.new_mutex<Hub>(Hub.new(PAGE_ROWS))
+    let state: Shared<Mutex<Hub>> = Shared.new_mutex(Hub.new(PAGE_ROWS))
 
     fn turn(events: Vec<blood_chat.hub.Event>) -> Vec<blood_chat.hub.Send> {
-        std.sync.Shared.with_mutex(state) { mut h => run_turn(mut h, events) }
+        state.with_mutex { mut h => run_turn(mut h, events) }
     }
 }
 
@@ -198,7 +200,7 @@ priv fn run_turn(mut h: Hub, events: Vec<blood_chat.hub.Event>) -> Vec<blood_cha
     }
     for s in work.syncs {
         let page = or_log("reading messages", try blood_chat.store.messages_after(s.user_id, s.after_id, h.rows_to_read()))
-        h.synced(s, page, mut out)
+        h.synced(s, move page, mut out)
     }
     out
 }

@@ -136,7 +136,7 @@ pub fn save_messages(drafts: Vec<Draft>, now_ms: i64) -> Vec<Saved> needs { sql.
     // An ack promises the message is stored, so the commit has to reach the disk itself. Set each
     // time, because Blood silently replaces a damaged connection with one that has the default.
     sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
-    sql.tx_write(|mut t: sql.Tx| -> Vec<Saved> {
+    sql.tx_write({ mut t =>
         provide { sql.InTx(t.id()) } {
             let out: Vec<Saved> = Vec.with_capacity(drafts.len())
             for d in drafts { out.push(save_message(d, now_ms)?) }
@@ -154,9 +154,9 @@ priv fn save_message(d: Draft, now_ms: i64) -> Saved needs { sql.Db } fails { sq
     let client_id = d.client_id
     let body = d.body
     let added = sql"INSERT INTO messages(sender_id, recipient_id, client_id, body, created_at) VALUES($sender_id, $recipient_id, $client_id, $body, $now_ms) ON CONFLICT(sender_id, client_id) DO NOTHING RETURNING id".scalar_opt<i64>()?
-    if added is .Some(id) { return .Stored { id, recipient_id, sender: r.sender.clone(), created_at: now_ms, fresh: true } }
+    if added is .Some(id) { return .Stored { id, recipient_id, sender: r.sender, created_at: now_ms, fresh: true } }
     let first = sql"SELECT id, recipient_id, created_at FROM messages WHERE sender_id = $sender_id AND client_id = $client_id".query_one<Original>()?
-    .Stored { id: first.id, recipient_id: first.recipient_id, sender: r.sender.clone(), created_at: first.created_at, fresh: false }
+    .Stored { id: first.id, recipient_id: first.recipient_id, sender: r.sender, created_at: first.created_at, fresh: false }
 }
 
 @derive(sql.Row, Copy)
@@ -197,7 +197,7 @@ pub fn messages_after(user_id: i64, after_id: i64, limit: i64) -> Vec<Message> n
             id,
             sender: if incoming { peer.clone() } else { me.clone() },
             recipient: if incoming { me.clone() } else { peer.clone() },
-            body: text.body.clone(),
+            body: text.body,
             created_at: text.created_at,
         })
     }

@@ -85,7 +85,7 @@ pub layer Web(
     inbox: std.sync.Channel<blood_chat.hub.Mail>,
     bell: std.sys.Waker,
     site: Site,
-    gate: std.sync.Shared<std.sync.Mutex<Gate>>,
+    gate: Shared<Mutex<Gate>>,
 ): http.StreamApp needs { sql.Db, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
         let body = http.RoutePolicy { max_body: .Some(MAX_BODY) }
@@ -104,9 +104,9 @@ pub layer Web(
             std.os.Errno { code } => server_fault("random source: errno $code")
             err => server_fault("database: ${std.text.show(err)}")
         }
-        match answer {
+        match move answer {
             .Reply(res) => {
-                http.write_response(mut tx, res.clone(), date, close, .Full)
+                http.write_response(mut tx, move res, date, close, .Full)
                 .Respond
             }
             .Upgrade { user_id, group } => {
@@ -115,18 +115,18 @@ pub layer Web(
                     http.write_response(mut tx, refuse(400, "bad_key", "bad Sec-WebSocket-Key"), date, close, .Full)
                     return .Respond
                 }
-                std.sync.Shared.with_mutex(gate) { mut g => g.admit(id, user_id, group) }
+                gate.with_mutex { mut g => g.admit(id, user_id, group) }
                 .UpgradeDetach
             }
         }
     }
 
-    fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) { () }
+    fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}
 
     /// Runs once the 101 response is fully sent and the HTTP side has let go of the socket.
     fn on_upgrade_detach(move detached: http.DetachedConn) {
         let id = detached.id()
-        let admitted = std.sync.Shared.with_mutex(gate) { mut g => g.claim(id) }
+        let admitted = gate.with_mutex { mut g => g.claim(id) }
         let (fd, buffered) = detached.into_fd()
         let .Some(who) = admitted else {
             std.sys.Net.close_quiet(move fd)
@@ -180,17 +180,19 @@ priv fn post(inbox: std.sync.Channel<blood_chat.hub.Mail>, bell: std.sys.Waker, 
 
 priv fn respond(
     site: Site,
-    gate: std.sync.Shared<std.sync.Mutex<Gate>>,
+    gate: Shared<Mutex<Gate>>,
     inbox: std.sync.Channel<blood_chat.hub.Mail>,
     bell: std.sys.Waker,
     req: http.Request,
 ) -> Answer
     needs { sql.Db, std.sys.Net, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno }
 {
-    if http.unmatched_response(req) is .Some(res) { return .Reply(res.clone()) }
+    if move http.unmatched_response(req) is .Some(res) { return .Reply(move res) }
     let route = req.route_id()
     if route == ROUTE_HEALTH { return .Reply(http.Response.ok("ok\n")) }
-    if route == ROUTE_WS && upgrade_refusal(req) is .Some(res) { return .Reply(res.clone()) }
+    if route == ROUTE_WS {
+        if move upgrade_refusal(req) is .Some(res) { return .Reply(move res) }
+    }
     if route != ROUTE_ME && !site.trusts(req.header("Origin")) {
         return .Reply(refuse(403, "bad_origin", "this request came from another site"))
     }
@@ -201,7 +203,7 @@ priv fn respond(
     if route == ROUTE_LOGOUT {
         if known is .Some(_) {
             let group = blood_chat.auth.session_group(token)
-            std.sync.Shared.with_mutex(gate) { mut g => g.withdraw(group) }
+            gate.with_mutex { mut g => g.withdraw(group) }
             // Before the session goes, so a hub too busy to hear about it leaves the user able to retry.
             if !post(inbox, bell, blood_chat.hub.Mail.close(group, CLOSE_LOGGED_OUT)) {
                 return .Reply(refuse(503, "busy", "try again in a moment"))
@@ -214,11 +216,11 @@ priv fn respond(
         return .Reply(refuse(401, "not_logged_in", "log in first"))
     }
     if route == ROUTE_WS { return .Upgrade { user_id: user.id, group: blood_chat.auth.session_group(token) } }
-    .Reply(private(http.Response.json(200, UserView { id: user.id, username: user.username.clone() })))
+    .Reply(private(http.Response.json(200, UserView { id: user.id, username: user.username })))
 }
 
 /// Registers or logs in, and answers with the session cookie.
-priv fn open_account(site: Site, gate: std.sync.Shared<std.sync.Mutex<Gate>>, req: http.Request, route: u32) -> http.Response
+priv fn open_account(site: Site, gate: Shared<Mutex<Gate>>, req: http.Request, route: u32) -> http.Response
     needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno }
 {
     // A form on another site can't send this type without the browser asking us first.
@@ -231,7 +233,7 @@ priv fn open_account(site: Site, gate: std.sync.Shared<std.sync.Mutex<Gate>>, re
     let registering = route == ROUTE_REGISTER
     let now = std.sys.Clock.now()
     let name = blood_chat.auth.clean_username(form.username) ?? ""
-    let allowed = std.sync.Shared.with_mutex(gate) { mut g => g.allows(registering, name, now) }
+    let allowed = gate.with_mutex { mut g => g.allows(registering, name, now) }
     if !allowed {
         return refuse(429, "too_many_attempts", "wait a minute and try again").with_header("Retry-After", "60")
     }
@@ -244,7 +246,7 @@ priv fn open_account(site: Site, gate: std.sync.Shared<std.sync.Mutex<Gate>>, re
         blood_chat.auth.Refusal.WrongLogin => return refuse(401, "wrong_login", "wrong username or password")
         _ => ?
     }
-    let view = UserView { id: opened.user.id, username: opened.user.username.clone() }
+    let view = UserView { id: opened.user.id, username: opened.user.username }
     set_cookie(http.Response.json(if registering { 201 } else { 200 }, view), site, opened.token, blood_chat.auth.SESSION_SECONDS)
 }
 
