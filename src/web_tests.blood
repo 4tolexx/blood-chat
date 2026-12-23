@@ -1,0 +1,61 @@
+namespace blood_chat.web
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv fn cookie_from(origin: Option<str>) -> str {
+    let res = set_cookie(http.Response.no_content(), Site.new(origin, 3000), "abc", 60)
+    (res.header("Set-Cookie") ?? "").clone()
+}
+
+test "only the site's own origin is trusted, and a missing one" {
+    let local = Site.new(.None, 3000)
+    assert local.trusts(.None)
+    assert local.trusts(.Some("http://127.0.0.1:3000"))
+    assert local.trusts(.Some("http://localhost:3000"))
+    for bad in ["http://localhost:3001", "https://localhost:3000", "http://evil.example", "null", ""] {
+        assert !local.trusts(.Some(bad.clone()))
+    }
+    let public = Site.new(.Some("https://chat.example.com"), 3000)
+    assert public.trusts(.Some("https://chat.example.com"))
+    for bad in ["http://chat.example.com", "https://chat.example.com.evil.example", "http://localhost:3000"] {
+        assert !public.trusts(.Some(bad.clone()))
+    }
+}
+
+test "the cookie is Secure only when the site is served over https" {
+    let local = cookie_from(.None)
+    assert local.contains("HttpOnly") && local.contains("SameSite=Lax") && !local.contains("Secure")
+    assert cookie_from(.Some("https://chat.example.com")).contains("Secure")
+}
+
+test "an admitted connection is claimed once, and never by a later one in the same slot" {
+    let gate = Gate.new()?
+    let id = http.ConnId { slot: 7, gen: 1 }
+    gate.admit(id, 42)
+    assert gate.claim(id) == .Some(42)
+    assert gate.claim(id) is .None
+
+    // Admitted, then dropped before its socket was handed over.
+    gate.admit(id, 42)
+    assert gate.claim(http.ConnId { slot: 7, gen: 2 }) is .None
+    assert gate.claim(id) is .None
+}
+
+test "five logins a minute per name, and other names are unaffected" {
+    let gate = Gate.new()?
+    let start = 100 * SECOND
+    for _ in 0..5 { assert gate.allows(false, "ada", start) }
+    assert !gate.allows(false, "ada", start)
+    assert gate.allows(false, "ben", start)
+    assert gate.allows(false, "ada", start + 60 * SECOND)
+}
+
+test "signups and password hashing each have a ceiling" {
+    let gate = Gate.new()?
+    let start = 100 * SECOND
+    for _ in 0..20 { assert gate.allows(true, "x", start) }
+    assert !gate.allows(true, "x", start)
+    // 21 of the 40 hashes are spent, whether or not the signup went ahead.
+    for i in 0..19 { assert gate.allows(false, "user$i", start) }
+    assert !gate.allows(false, "fresh", start)
+}

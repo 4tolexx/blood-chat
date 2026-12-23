@@ -1,0 +1,112 @@
+/// Accounts and sessions. Passwords are kept as Argon2id hashes, and session tokens as SHA-256
+/// hashes, so a stolen database holds neither.
+namespace blood_chat.auth
+
+pub const MIN_PASSWORD: u64 = 8
+/// Long enough for any passphrase, short enough that hashing one can't be used to stall us.
+pub const MAX_PASSWORD: u64 = 256
+priv const MIN_USERNAME: u64 = 3
+priv const MAX_USERNAME: u64 = 32
+
+/// The OWASP baseline for Argon2id: 19 MiB, two passes, one lane.
+priv const ARGON_MEM_KIB: u32 = 19_456
+priv const ARGON_PASSES: u32 = 2
+priv const ARGON_LANES: u32 = 1
+priv const SALT_LEN: u64 = 16
+priv const HASH_LEN: u64 = 32
+priv const TOKEN_LEN: u64 = 32
+
+pub const SESSION_SECONDS: u64 = 2_592_000 // 30 days
+
+/// Why an account request was turned down. Everything else is a server fault.
+@derive(Copy, Eq, Show)
+pub enum Refusal {
+    BadUsername
+    BadPassword
+    UsernameTaken
+    /// Deliberately silent about whether the name or the password was wrong.
+    WrongLogin
+}
+
+pub struct Session {
+    pub user: blood_chat.store.User
+    /// Goes to the client once, in its cookie. We keep only the hash.
+    pub token: str
+}
+
+/// Lowercases a name and checks it: 3 to 32 letters, digits or underscores.
+pub fn clean_username(raw: str) -> Option<str> {
+    if raw.len() < MIN_USERNAME || raw.len() > MAX_USERNAME { return .None }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        let lower = if c >= 'A' && c <= 'Z' { c + 32 } else { c }
+        if !((lower >= 'a' && lower <= 'z') || (lower >= '0' && lower <= '9') || lower == '_') { return .None }
+        out.push_byte(lower)
+    }
+    (try out.to_str()).ok()
+}
+
+pub fn register(username: str, password: str) -> Session
+    needs { sql.Db, std.sys.Random, std.sys.Clock } fails { Refusal, sql.Error, std.os.Errno }
+{
+    let .Some(name) = clean_username(username) else { fail .BadUsername }
+    if password.len() < MIN_PASSWORD || password.len() > MAX_PASSWORD { fail .BadPassword }
+    let salt = std.sys.Random.bytes(SALT_LEN)?
+    let hash = hash_password(password, salt.view_of())
+    let id = blood_chat.store.add_user(name, hash, salt, now_ms()) catch {
+        sql.Error.UniqueViolation => fail Refusal.UsernameTaken
+        _ => ?
+    }
+    open_session(blood_chat.store.User { id, username: name.clone() })?
+}
+
+pub fn login(username: str, password: str) -> Session
+    needs { sql.Db, std.sys.Random, std.sys.Clock } fails { Refusal, sql.Error, std.os.Errno }
+{
+    if password.len() > MAX_PASSWORD { fail .WrongLogin }
+    let name = clean_username(username) ?? ""
+    let found = blood_chat.store.credentials(name)?
+    // An unknown name costs the same work, so timing doesn't reveal which names exist.
+    let nobody = blood_chat.store.Credentials { id: 0, password_hash: Vec.filled(HASH_LEN, 0), salt: Vec.filled(SALT_LEN, 0) }
+    let known = found.is_some()
+    let who = found ?? nobody
+    let hash = hash_password(password, who.salt.view_of())
+    let matches = std.crypto.ct_eq(hash.view_of(), who.password_hash.view_of())
+    if !(matches && known) { fail .WrongLogin }
+    open_session(blood_chat.store.User { id: who.id, username: name.clone() })?
+}
+
+/// The user behind a session token, or `.None` when it is unknown or expired.
+pub fn who(token: str) -> Option<blood_chat.store.User> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    blood_chat.store.session_user(token_hash(token), now_ms())?
+}
+
+pub fn logout(token: str) needs { sql.Db } fails { sql.Error } {
+    blood_chat.store.remove_session(token_hash(token))?
+}
+
+priv fn open_session(move user: blood_chat.store.User) -> Session
+    needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno }
+{
+    let token = std.enc.hex_str(std.sys.Random.bytes(TOKEN_LEN)?.view_of())
+    let now = now_ms()
+    blood_chat.store.remove_expired_sessions(now)?
+    blood_chat.store.add_session(token_hash(token), user.id, now + SESSION_SECONDS.to_i64() * 1000)?
+    Session { user, token }
+}
+
+priv fn hash_password(password: str, salt: [u8]) -> Vec<u8> {
+    match (try std.crypto.argon2id(password, salt, ARGON_MEM_KIB, ARGON_PASSES, ARGON_LANES, HASH_LEN)) {
+        .Ok(hash) => hash.clone()
+        .Err(_) => {
+            // Only bad parameters fail, and ours are constants. Stop rather than answer a made-up hash.
+            assert false
+            []
+        }
+    }
+}
+
+priv fn token_hash(token: str) -> Vec<u8> { std.slice.to_vec(std.crypto.sha256(token)) }
+
+priv fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1_000_000 }

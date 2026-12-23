@@ -6,6 +6,7 @@ priv const DEFAULT_PORT: u16 = 3000
 priv const INBOX_SIZE: u64 = 1024
 priv const DRAIN_MS: u64 = 2000
 priv const HUB_CHECK_MS: u64 = 1000
+priv const DEFAULT_DATABASE: str = "chat.db"
 
 pub struct BadPort { given: str }
 
@@ -19,13 +20,18 @@ pub fn parse_port(text: Option<str>) -> u16 fails { BadPort } {
 
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
+        let database = std.sys.Env.var("DATABASE") ?? DEFAULT_DATABASE
         try {
-            serve(parse_port(std.sys.Env.var("PORT"))?)?
+            let port = parse_port(std.sys.Env.var("PORT"))?
+            provide { sql.sqlite.Open(database, .{}) } {
+                blood_chat.store.migrate()?
+                serve(port, std.sys.Env.var("ORIGIN"))?
+            }
             0
         } catch {
             BadPort { given } => complain("PORT must be a number from 0 to 65535, not \"$given\"")
             std.sys.IoError { kind, path } => complain(std.text.show(std.sys.io(kind, path)))
-            conflict => complain(std.text.show(conflict))
+            err => complain("can't use the database \"$database\": ${std.text.show(err)}")
         }
     }
 }
@@ -35,9 +41,11 @@ priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
     1
 }
 
-priv fn serve(port: u16)
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
-    fails { std.sys.IoError, http.RouteConflict }
+/// `origin` is the address people use, such as `https://chat.example.com`. Without it only
+/// loopback addresses are accepted.
+priv fn serve(port: u16, origin: Option<str>)
+    needs { sql.Db, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
+    fails { std.sys.IoError }
 {
     let listener = http.listen_on(http.LOOPBACK, port)?
     defer std.sys.Net.close_quiet(move listener)
@@ -56,8 +64,15 @@ priv fn serve(port: u16)
     let inbox = std.sync.Channel.new<blood_chat.hub.NewConn>(INBOX_SIZE)
     defer inbox.close_drain { move c => blood_chat.hub.NewConn.close(move c) }
 
-    provide { blood_chat.web.Web(inbox, bell) } {
-        let router = http.compile_stream_app()?
+    let site = blood_chat.web.Site.new(origin, std.sys.Net.local_port(listener)?)
+    let gate = std.sync.Shared.new_mutex(blood_chat.web.Gate.new() catch {
+        err => fail std.sys.io(.Invalid, "rate limits: ${std.text.show(err)}")
+    })
+    defer std.sync.Shared.release_mutex(move gate)
+    provide { blood_chat.web.Web(inbox, bell, site, gate) } {
+        let router = http.compile_stream_app() catch {
+            err => fail std.sys.io(.Invalid, "routes: ${std.text.show(err)}")
+        }
         scope {
             let hub = fork { run_hub(handover, inbox)? }
             let served = try { serve_http(listener, signals, router, inbox)? }

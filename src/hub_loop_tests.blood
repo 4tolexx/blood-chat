@@ -22,7 +22,7 @@ test "a hub told to stop closes the sockets still waiting in its inbox" {
 
         let inbox = std.sync.Channel.new<NewConn>(1)
         defer inbox.close_drain { move c => NewConn.close(move c) }
-        match move inbox.try_send(NewConn.new(move served, std.bytes.Bytes.new())) {
+        match move inbox.try_send(NewConn.new(move served, std.bytes.Bytes.new(), 1)) {
             .Ok(_) => {}
             .Err(refused) => match move refused {
                 .Full(c) => NewConn.close(move c)

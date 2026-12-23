@@ -12,18 +12,22 @@ priv const LINGER_CHECK_NS: u64 = 250_000_000
 priv const READ_SIZE: u64 = 16_384
 
 /// An upgraded socket on its way to the hub, with any bytes that arrived behind the HTTP request.
+/// `owner` is the application's own number for whoever connected; the hub only carries it.
 /// Linear: whoever holds one must adopt or close it, so a socket cannot leak between threads.
 pub linear struct NewConn {
     priv fd: std.os.Fd
     priv buffered: std.bytes.Bytes
+    priv owner: i64
 }
 
-pub fn NewConn.new(move fd: std.os.Fd, move buffered: std.bytes.Bytes) -> NewConn {
-    NewConn { fd, buffered }
+pub fn NewConn.new(move fd: std.os.Fd, move buffered: std.bytes.Bytes, owner: i64) -> NewConn {
+    NewConn { fd, buffered, owner }
 }
+
+pub fn NewConn.owner(c: NewConn) -> i64 { c.owner }
 
 pub fn NewConn.close(move c: NewConn) needs { std.sys.Net } {
-    let NewConn { fd, buffered: _ } = move c
+    let NewConn { fd, buffered: _, owner: _ } = move c
     std.sys.Net.close_quiet(move fd)
 }
 
@@ -100,7 +104,7 @@ priv fn is_open(t: Table, slot: u64) -> bool { t.fds[slot] is .Some(_) }
 priv fn adopt(mut t: Table, mut poller: std.sys.Poller, move c: NewConn)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
 {
-    let NewConn { fd, buffered } = move c
+    let NewConn { fd, buffered, owner: _ } = move c
     let slot = t.free.pop() ?? t.conns.len()
     let watched = try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: slot }, std.sys.Interest.of(.Readable))
     if watched is .Err(_) {

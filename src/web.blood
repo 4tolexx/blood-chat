@@ -1,43 +1,121 @@
-/// The HTTP side: ordinary routes, and the WebSocket upgrade that hands its socket to the hub.
+/// The HTTP side: accounts, and the WebSocket upgrade that hands its socket to the hub.
 namespace blood_chat.web
 
 priv const ROUTE_HEALTH: u32 = 0
 priv const ROUTE_WS: u32 = 1
+priv const ROUTE_REGISTER: u32 = 2
+priv const ROUTE_LOGIN: u32 = 3
+priv const ROUTE_LOGOUT: u32 = 4
+priv const ROUTE_ME: u32 = 5
+
+priv const COOKIE: str = "session"
+priv const MAX_BODY: u64 = 4096
+priv const MAX_TRACKED_NAMES: u64 = 10_000
+
+/// Where the app is served, which decides whose requests are trusted.
+pub struct Site {
+    priv origins: Vec<str>
+    /// Cookies are marked `Secure`, so browsers send them over HTTPS only.
+    priv secure: bool
+}
+
+pub fn Site.new(origin: Option<str>, port: u16) -> Site {
+    match origin {
+        .Some(o) => Site { origins: [o.clone()], secure: o.starts_with("https://") }
+        .None => Site { origins: ["http://127.0.0.1:$port", "http://localhost:$port"], secure: false }
+    }
+}
+
+/// Browsers always send `Origin` on a WebSocket and on a cross-site POST, so a wrong one is another
+/// site using someone's cookie. No `Origin` means a client that isn't a browser.
+pub fn Site.trusts(s: Site, origin: Option<str>) -> bool {
+    let .Some(o) = origin else { return true }
+    s.origins.contains(o)
+}
+
+/// State that outlives one request. Only the HTTP thread uses it.
+pub struct Gate {
+    /// Every password hash costs real CPU on the HTTP thread, so together they have a ceiling.
+    priv hashing: ratelimit.Limiter
+    priv signups: ratelimit.Limiter
+    /// Guesses against one account.
+    priv logins: ratelimit.KeyedLimiter<str>
+    /// Who each upgrading connection belongs to, until its socket is handed over. A connection
+    /// slot is reused only with a new generation, so an abandoned entry is replaced, never matched.
+    priv upgrading: Map<u32, (http.ConnId, i64)>
+}
+
+pub fn Gate.new() -> Gate fails { ratelimit.Error } {
+    let per_name = ratelimit.KeyedConfig { rate: ratelimit.Rate.per_minute(5), burst: 5, max_keys: MAX_TRACKED_NAMES }
+    Gate {
+        hashing: ratelimit.Limiter.new(ratelimit.Config.per_second(20, 40)),
+        signups: ratelimit.Limiter.new(ratelimit.Config.per_second(1, 20)),
+        logins: ratelimit.KeyedLimiter.new<str>(per_name)?,
+        upgrading: Map.new(),
+    }
+}
+
+pub fn Gate.admit(mut g: Gate, id: http.ConnId, user: i64) { g.upgrading.insert(id.slot, (id, user)) }
+
+/// The user admitted on exactly this connection. Answers once.
+pub fn Gate.claim(mut g: Gate, id: http.ConnId) -> Option<i64> {
+    let .Some((admitted, user)) = g.upgrading.remove(id.slot) else { return .None }
+    if admitted == id { .Some(user) } else { .None }
+}
 
 /// `inbox` leads to the hub thread and `bell` wakes it.
-pub layer Web(inbox: std.sync.Channel<blood_chat.hub.NewConn>, bell: std.sys.Waker): http.StreamApp needs { std.sys.Net } {
+pub layer Web(
+    inbox: std.sync.Channel<blood_chat.hub.NewConn>,
+    bell: std.sys.Waker,
+    site: Site,
+    gate: std.sync.Shared<std.sync.Mutex<Gate>>,
+): http.StreamApp needs { sql.Db, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        let body = http.RoutePolicy { max_body: .Some(MAX_BODY) }
         b.add(.Get, "/healthz", ROUTE_HEALTH)?
         b.add(.Get, "/ws", ROUTE_WS, http.RoutePolicy { route_kind: .Upgrade })?
+        b.add(.Post, "/register", ROUTE_REGISTER, body)?
+        b.add(.Post, "/login", ROUTE_LOGIN, body)?
+        b.add(.Post, "/logout", ROUTE_LOGOUT, body)?
+        b.add(.Get, "/me", ROUTE_ME)?
     }
 
     fn check_head(req: http.Request) -> http.HeadVerdict { http.HeadVerdict.for_head(req.head) }
 
-    fn handle(_id: http.ConnId, mut req: http.Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
-        if http.unmatched_response(req) is .Some(res) {
-            http.write_response(mut tx, res.clone(), date, close, .Full)
-            return .Respond
+    fn handle(id: http.ConnId, mut req: http.Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
+        let answer = try { respond(site, gate, req)? } catch {
+            std.os.Errno { code } => server_fault("random source: errno $code")
+            err => server_fault("database: ${std.text.show(err)}")
         }
-        if req.route_id() == ROUTE_WS {
-            if upgrade_refusal(req) is .Some(res) {
+        match answer {
+            .Reply(res) => {
                 http.write_response(mut tx, res.clone(), date, close, .Full)
-                return .Respond
+                .Respond
             }
-            let key = req.header("Sec-WebSocket-Key") ?? ""
-            if http.write_websocket_upgrade(mut tx, key, "", date) { return .UpgradeDetach }
-            http.write_response(mut tx, http.Response.text(400, "bad Sec-WebSocket-Key\n"), date, close, .Full)
-            return .Respond
+            .Upgrade(user) => {
+                let key = req.header("Sec-WebSocket-Key") ?? ""
+                if !http.write_websocket_upgrade(mut tx, key, "", date) {
+                    http.write_response(mut tx, refuse(400, "bad_key", "bad Sec-WebSocket-Key"), date, close, .Full)
+                    return .Respond
+                }
+                std.sync.Shared.with_mutex(gate) { mut g => g.admit(id, user) }
+                .UpgradeDetach
+            }
         }
-        http.write_response(mut tx, http.Response.ok("ok\n"), date, close, .Full)
-        .Respond
     }
 
     fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) { () }
 
     /// Runs once the 101 response is fully sent and the HTTP side has let go of the socket.
     fn on_upgrade_detach(move detached: http.DetachedConn) {
+        let id = detached.id()
+        let admitted = std.sync.Shared.with_mutex(gate) { mut g => g.claim(id) }
         let (fd, buffered) = detached.into_fd()
-        match move inbox.try_send(blood_chat.hub.NewConn.new(move fd, move buffered)) {
+        let .Some(user) = admitted else {
+            std.sys.Net.close_quiet(move fd)
+            return
+        }
+        match move inbox.try_send(blood_chat.hub.NewConn.new(move fd, move buffered, user)) {
             .Ok(_) => bell.wake()
             .Err(refused) => match move refused {
                 .Full(c) => blood_chat.hub.NewConn.close(move c)
@@ -47,12 +125,110 @@ pub layer Web(inbox: std.sync.Channel<blood_chat.hub.NewConn>, bell: std.sys.Wak
     }
 }
 
+@derive(std.Json)
+priv struct AccountForm {
+    username: str
+    password: str
+}
+
+@derive(std.Json)
+priv struct UserView {
+    id: i64
+    username: str
+}
+
+priv enum Answer {
+    Reply(http.Response)
+    /// Turn the connection into a WebSocket belonging to this user.
+    Upgrade(i64)
+}
+
+/// Logs what went wrong, and tells the client only that something did.
+priv fn server_fault(what: str) -> Answer needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("error: $what")
+    .Reply(refuse(500, "server_error", "something went wrong"))
+}
+
+priv fn respond(site: Site, gate: std.sync.Shared<std.sync.Mutex<Gate>>, req: http.Request) -> Answer
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno }
+{
+    if http.unmatched_response(req) is .Some(res) { return .Reply(res.clone()) }
+    let route = req.route_id()
+    if route == ROUTE_HEALTH { return .Reply(http.Response.ok("ok\n")) }
+    if route == ROUTE_WS && upgrade_refusal(req) is .Some(res) { return .Reply(res.clone()) }
+    if route != ROUTE_ME && !site.trusts(req.header("Origin")) {
+        return .Reply(refuse(403, "bad_origin", "this request came from another site"))
+    }
+    if route == ROUTE_REGISTER || route == ROUTE_LOGIN { return .Reply(open_account(site, gate, req, route)?) }
+
+    let token = http.Cookie.get(req.header("Cookie") ?? "", COOKIE) ?? ""
+    if route == ROUTE_LOGOUT {
+        blood_chat.auth.logout(token)?
+        return .Reply(set_cookie(http.Response.no_content(), site, "", 0))
+    }
+    let .Some(user) = blood_chat.auth.who(token)? else {
+        return .Reply(refuse(401, "not_logged_in", "log in first"))
+    }
+    if route == ROUTE_WS { return .Upgrade(user.id) }
+    .Reply(private(http.Response.json(200, UserView { id: user.id, username: user.username.clone() })))
+}
+
+/// Registers or logs in, and answers with the session cookie.
+priv fn open_account(site: Site, gate: std.sync.Shared<std.sync.Mutex<Gate>>, req: http.Request, route: u32) -> http.Response
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno }
+{
+    // A form on another site can't send this type without the browser asking us first.
+    let kind = (req.header("Content-Type") ?? "").trim()
+    if !std.text.eq_ignore_ascii_case(kind.split(";")[0].trim(), "application/json") {
+        return refuse(415, "not_json", "send application/json")
+    }
+    let text = std.bytes.to_str(req.body_bytes()) ?? ""
+    let form = std.json.decode<AccountForm>(text) ?? return refuse(400, "bad_request", "send a username and a password")
+    let registering = route == ROUTE_REGISTER
+    let now = std.sys.Clock.now()
+    let name = blood_chat.auth.clean_username(form.username) ?? ""
+    let allowed = std.sync.Shared.with_mutex(gate) { mut g => g.allows(registering, name, now) }
+    if !allowed {
+        return refuse(429, "too_many_attempts", "wait a minute and try again").with_header("Retry-After", "60")
+    }
+    let opened = try {
+        if registering { blood_chat.auth.register(form.username, form.password)? } else { blood_chat.auth.login(form.username, form.password)? }
+    } catch {
+        blood_chat.auth.Refusal.BadUsername => return refuse(422, "bad_username", "use 3 to 32 letters, digits or underscores")
+        blood_chat.auth.Refusal.BadPassword => return refuse(422, "bad_password", "use 8 to 256 characters")
+        blood_chat.auth.Refusal.UsernameTaken => return refuse(409, "username_taken", "that name is taken")
+        blood_chat.auth.Refusal.WrongLogin => return refuse(401, "wrong_login", "wrong username or password")
+        _ => ?
+    }
+    let view = UserView { id: opened.user.id, username: opened.user.username.clone() }
+    set_cookie(http.Response.json(if registering { 201 } else { 200 }, view), site, opened.token, blood_chat.auth.SESSION_SECONDS)
+}
+
+/// Whether one more register or login may go ahead.
+pub fn Gate.allows(mut g: Gate, registering: bool, name: str, now_ns: u64) -> bool {
+    // The shared ceiling comes first, which also bounds how fast new names can be tracked.
+    if !g.hashing.allow(now_ns) { return false }
+    if registering { return g.signups.allow(now_ns) }
+    g.logins.allow(name, now_ns) ?? false
+}
+
+priv fn set_cookie(move res: http.Response, site: Site, value: str, max_age: u64) -> http.Response {
+    let options = http.CookieOptions { secure: site.secure, max_age: .Some(max_age) }
+    // Our values are hex or empty, so formatting can't refuse them.
+    private(move res).with_header("Set-Cookie", http.Cookie.format(COOKIE, value, options) ?? "")
+}
+
+/// Keeps answers about one person out of shared caches.
+priv fn private(move res: http.Response) -> http.Response { res.with_header("Cache-Control", "no-store") }
+
+priv fn refuse(status: u16, code: str, message: str) -> http.Response { http.Response.error_json(status, code, message) }
+
 /// Why this request can't become a WebSocket, or `.None` when it can.
 priv fn upgrade_refusal(req: http.Request) -> Option<http.Response> {
     let wants = std.text.eq_ignore_ascii_case((req.header("Upgrade") ?? "").trim(), "websocket")
     let version = (req.header("Sec-WebSocket-Version") ?? "").trim()
     if wants && version == "13" { return .None }
-    .Some(http.Response.text(426, "this address speaks WebSocket version 13\n")
+    .Some(refuse(426, "upgrade_required", "this address speaks WebSocket version 13")
         .with_header("Upgrade", "websocket")
         .with_header("Sec-WebSocket-Version", "13"))
 }

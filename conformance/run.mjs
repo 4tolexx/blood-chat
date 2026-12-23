@@ -1,5 +1,6 @@
-// Black-box WebSocket checks against a running server. Needs Node 22 and no packages.
+// Black-box checks against a running server. Needs Node 22 and no packages.
 //   node conformance/run.mjs ws://127.0.0.1:3000/ws
+// It creates accounts, so point the server at a throwaway DATABASE.
 // Invalid frames go over a plain TCP socket, because a WebSocket client refuses to send them.
 import net from "node:net";
 import assert from "node:assert/strict";
@@ -82,9 +83,34 @@ class Raw {
   }
 }
 
+const base = `http://${url.host}`;
+const PASSWORD = "correct horse";
+const newName = () => `t_${randomBytes(8).toString("hex")}`;
+/** A JSON POST. `body` may be a string to send as it is. */
+const post = (path, body = {}, headers = {}) => fetch(base + path, {
+  method: "POST",
+  headers: { "Content-Type": "application/json", ...headers },
+  body: typeof body === "string" ? body : JSON.stringify(body),
+});
+const me = (cookie) => fetch(`${base}/me`, { headers: cookie ? { Cookie: cookie } : {} });
+const cookieOf = (r) => r.headers.get("set-cookie").split(";")[0];
+async function refused(response, status, code) {
+  const r = await response;
+  assert.equal(r.status, status);
+  assert.equal(r.headers.get("set-cookie"), null, "a refusal must not set a cookie");
+  assert.equal((await r.json()).code, code);
+  return r;
+}
+async function signUp(username = newName()) {
+  const r = await post("/register", { username, password: PASSWORD });
+  assert.equal(r.status, 201);
+  return { username, cookie: cookieOf(r), response: r };
+}
+
+let session; // Cookie of the account the WebSocket checks use.
 const KEY = "dGhlIHNhbXBsZSBub25jZQ==";
 const request = (headers = {}, path = url.pathname) => {
-  const h = { Host: url.host, Upgrade: "websocket", Connection: "Upgrade", "Sec-WebSocket-Key": KEY, "Sec-WebSocket-Version": "13", ...headers };
+  const h = { Host: url.host, Upgrade: "websocket", Connection: "Upgrade", "Sec-WebSocket-Key": KEY, "Sec-WebSocket-Version": "13", Cookie: session, ...headers };
   return `GET ${path} HTTP/1.1\r\n` + Object.entries(h).filter(([, v]) => v !== null).map(([k, v]) => `${k}: ${v}\r\n`).join("") + "\r\n";
 };
 async function open(extra = "") {
@@ -96,6 +122,68 @@ async function open(extra = "") {
 }
 
 const tests = {
+  async "register, look up, log out"() {
+    const { username, cookie, response } = await signUp();
+    const set = response.headers.get("set-cookie");
+    assert.match(set, /^session=[0-9a-f]{64};/); assert.match(set, /HttpOnly/i); assert.match(set, /SameSite=Lax/i);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    const user = await response.json();
+    assert.equal(user.username, username);
+    assert.deepEqual(await (await me(cookie)).json(), user);
+    const out = await post("/logout", "", { Cookie: cookie });
+    assert.equal(out.status, 204); assert.match(out.headers.get("set-cookie"), /^session=;.*Max-Age=0/i);
+    await refused(me(cookie), 401, "not_logged_in");
+  },
+  async "log in again, whatever the case of the name"() {
+    const { username, cookie } = await signUp();
+    const r = await post("/login", { username: username.toUpperCase(), password: PASSWORD });
+    assert.equal(r.status, 200);
+    assert.notEqual(cookieOf(r), cookie);
+    assert.equal((await (await me(cookieOf(r))).json()).username, username);
+    assert.equal((await me(cookie)).status, 200, "the first session still works");
+  },
+  async "bad accounts are refused with a reason"() {
+    const { username } = await signUp();
+    await refused(post("/register", { username: username.toUpperCase(), password: PASSWORD }), 409, "username_taken");
+    await refused(post("/register", { username: "a b", password: PASSWORD }), 422, "bad_username");
+    await refused(post("/register", { username: newName(), password: "short" }), 422, "bad_password");
+    await refused(post("/login", { username, password: "wrong horse" }), 401, "wrong_login");
+    await refused(post("/login", { username: newName(), password: PASSWORD }), 401, "wrong_login");
+    for (const body of ["", "{", "[]", "{}", '{"username":"ada"}', '{"username":1,"password":2}']) {
+      await refused(post("/login", body), 400, "bad_request");
+    }
+    await refused(post("/login", {}, { "Content-Type": "text/plain" }), 415, "not_json");
+    assert.equal((await post("/login", "x".repeat(5000))).status, 413);
+    await refused(me(), 401, "not_logged_in");
+    await refused(me("session=" + "0".repeat(64)), 401, "not_logged_in");
+  },
+  async "another site can't act for a user"() {
+    const Origin = "http://evil.example";
+    const { username, cookie } = await signUp();
+    await refused(post("/login", { username, password: PASSWORD }, { Origin }), 403, "bad_origin");
+    await refused(post("/register", { username: newName(), password: PASSWORD }, { Origin }), 403, "bad_origin");
+    await refused(post("/logout", "", { Origin, Cookie: cookie }), 403, "bad_origin");
+    assert.equal((await me(cookie)).status, 200);
+  },
+  async "guessing one account's password is slowed down"() {
+    const { username } = await signUp();
+    for (let i = 0; i < 5; i++) await refused(post("/login", { username, password: "wrong horse" }), 401, "wrong_login");
+    const r = await refused(post("/login", { username, password: PASSWORD }), 429, "too_many_attempts");
+    assert.ok(Number(r.headers.get("retry-after")) > 0);
+  },
+  async "a WebSocket needs a session and the right origin"() {
+    const { cookie } = await signUp();
+    await post("/logout", "", { Cookie: cookie });
+    const cases = [
+      [{ Cookie: null }, 401], [{ Cookie: "session=nonsense" }, 401], [{ Cookie: cookie }, 401],
+      [{ Origin: "http://evil.example" }, 403], [{ Origin: "null" }, 403], [{ Origin: base }, 101],
+    ];
+    for (const [headers, status] of cases) {
+      const c = new Raw(); c.send(request(headers));
+      assert.match(await c.head(), new RegExp(`^HTTP/1\\.1 ${status} `), JSON.stringify(headers));
+      c.sock.destroy();
+    }
+  },
   async "handshake returns the RFC 6455 accept key"() {
     const c = new Raw(); c.send(request());
     const want = createHash("sha1").update(KEY + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").digest("base64");
@@ -115,7 +203,7 @@ const tests = {
     }
   },
   async "echo with a real WebSocket client, then a clean close"() {
-    const ws = new WebSocket(url);
+    const ws = new WebSocket(url, { headers: { Cookie: session } });
     await new Promise((ok, no) => { ws.onopen = ok; ws.onerror = no; });
     for (const text of ["hello", "", "héllo 👋", "x".repeat(MAX)]) {
       const got = new Promise((r) => { ws.onmessage = (e) => r(e.data); });
@@ -207,6 +295,7 @@ const tests = {
   },
 };
 
+session = (await signUp()).cookie;
 let failed = 0;
 for (const [name, run] of Object.entries(tests)) {
   const t = performance.now();

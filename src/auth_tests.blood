@@ -1,0 +1,85 @@
+namespace blood_chat.auth
+
+priv fn refused(move r: Result<Session, Refusal>) -> Option<Refusal> { r.err() }
+
+/// `register`, with server faults turned into a failed test.
+priv fn try_register(name: str, password: str) -> Result<Session, Refusal>
+    needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno }
+{
+    try { .Ok(register(name, password)?) } catch { Refusal.BadUsername => .Err(.BadUsername), Refusal.BadPassword => .Err(.BadPassword), Refusal.UsernameTaken => .Err(.UsernameTaken), Refusal.WrongLogin => .Err(.WrongLogin), _ => ? }
+}
+
+priv fn try_login(name: str, password: str) -> Result<Session, Refusal>
+    needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno }
+{
+    try { .Ok(login(name, password)?) } catch { Refusal.BadUsername => .Err(.BadUsername), Refusal.BadPassword => .Err(.BadPassword), Refusal.UsernameTaken => .Err(.UsernameTaken), Refusal.WrongLogin => .Err(.WrongLogin), _ => ? }
+}
+
+test "usernames are lowercased and limited to safe characters" {
+    assert clean_username("Ada_1") == .Some("ada_1")
+    for bad in ["", "ab", "a b", "ada!", "adé", "a\0b", "x23456789012345678901234567890123"] {
+        assert clean_username(bad) is .None
+    }
+}
+
+test "register, log in, look up, log out" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        blood_chat.store.migrate()?
+        let first = register("Ada", "correct horse")?
+        assert first.user.username == "ada"
+        assert who(first.token)? == .Some(first.user.clone())
+
+        let second = login("ADA", "correct horse")?
+        assert second.user == first.user
+        assert second.token != first.token
+
+        logout(first.token)?
+        assert who(first.token)? is .None
+        assert who(second.token)? is .Some(_)
+    }
+}
+
+test "a wrong password and an unknown name are refused alike" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        blood_chat.store.migrate()?
+        let _ = register("ada", "correct horse")?
+        assert refused(try_login("ada", "wrong horse")?) == .Some(.WrongLogin)
+        assert refused(try_login("nobody", "correct horse")?) == .Some(.WrongLogin)
+        assert refused(try_login("ada", "")?) == .Some(.WrongLogin)
+        assert refused(try_login("not a name!", "correct horse")?) == .Some(.WrongLogin)
+    }
+}
+
+test "names are unique whatever their case, and passwords have a length" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        blood_chat.store.migrate()?
+        let _ = register("ada", "correct horse")?
+        assert refused(try_register("ADA", "another one")?) == .Some(.UsernameTaken)
+        assert refused(try_register("ben", "short")?) == .Some(.BadPassword)
+        assert refused(try_register("b", "long enough")?) == .Some(.BadUsername)
+    }
+}
+
+test "sessions expire, and expired ones are deleted at the next login" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        blood_chat.store.migrate()?
+        let old = register("ada", "correct horse")?
+        std.sys.Clock.TestControl.advance(std.time.seconds(SESSION_SECONDS.to_i64() - 1))
+        assert who(old.token)? is .Some(_)
+        std.sys.Clock.TestControl.advance(std.time.seconds(1))
+        assert who(old.token)? is .None
+        let _ = login("ada", "correct horse")?
+        assert sql.scalar<i64>("SELECT count(*) FROM sessions", [])? == 1
+    }
+}
+
+test "the database holds neither the password nor the token" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        blood_chat.store.migrate()?
+        let s = register("ada", "correct horse")?
+        let token = s.token
+        assert sql.scalar<i64>("SELECT count(*) FROM users WHERE instr(password_hash, 'correct horse') > 0", [])? == 0
+        assert sql"SELECT count(*) FROM sessions WHERE token_hash = $token".scalar<i64>()? == 0
+        assert sql.scalar<i64>("SELECT count(*) FROM users WHERE length(password_hash) = 32 AND length(salt) = 16", [])? == 1
+    }
+}
