@@ -1,0 +1,44 @@
+namespace blood_chat.hub
+
+test "a hub that fails closes its inbox, so the HTTP side can stop" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let inbox = std.sync.Channel.new<NewConn>(1)
+        defer inbox.close_drain { move c => NewConn.close(move c) }
+        let poller = std.sys.Poll.open()?
+        std.sys.Poll.close(mut poller)?
+        assert (try run(move poller, inbox)) is .Err(_)
+        assert inbox.is_closed()
+    }
+}
+
+test "a hub told to stop closes the sockets still waiting in its inbox" {
+    provide { std.sys.Poll.Live, std.sys.Net.Live, std.sys.Clock.Live } {
+        let listener = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let addr = std.sys.SocketAddr.v4(std.sys.Ipv4Addr.from_bits(http.LOOPBACK), std.sys.Net.local_port(listener)?)
+        let peer = std.sys.Net.connect(addr, .None)?
+        defer std.sys.Net.close_quiet(move peer)
+        let served = std.sys.Net.accept(listener)?
+
+        let inbox = std.sync.Channel.new<NewConn>(1)
+        defer inbox.close_drain { move c => NewConn.close(move c) }
+        match move inbox.try_send(NewConn.new(move served, std.bytes.Bytes.new())) {
+            .Ok(_) => {}
+            .Err(refused) => match move refused {
+                .Full(c) => NewConn.close(move c)
+                .Closed(c) => NewConn.close(move c)
+            }
+        }
+        inbox.close()
+        let poller = std.sys.Poll.open()?
+        let bell = poller.waker(std.sys.WAKE_TOKEN)?
+        defer std.sys.Waker.release(move bell)
+        bell.wake()
+        run(move poller, inbox)?
+
+        // The peer sees a Close frame with code 1001, then the end of the stream.
+        let got = std.bytes.Bytes.new()
+        while std.sys.Net.recv_upto(peer, mut got, 64)? > 0 {}
+        assert got.view_of() == [0x88, 0x02, 0x03, 0xe9]
+    }
+}

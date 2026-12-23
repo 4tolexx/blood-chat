@@ -1,0 +1,58 @@
+/// The HTTP side: ordinary routes, and the WebSocket upgrade that hands its socket to the hub.
+namespace blood_chat.web
+
+priv const ROUTE_HEALTH: u32 = 0
+priv const ROUTE_WS: u32 = 1
+
+/// `inbox` leads to the hub thread and `bell` wakes it.
+pub layer Web(inbox: std.sync.Channel<blood_chat.hub.NewConn>, bell: std.sys.Waker): http.StreamApp needs { std.sys.Net } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/healthz", ROUTE_HEALTH)?
+        b.add(.Get, "/ws", ROUTE_WS, http.RoutePolicy { route_kind: .Upgrade })?
+    }
+
+    fn check_head(req: http.Request) -> http.HeadVerdict { http.HeadVerdict.for_head(req.head) }
+
+    fn handle(_id: http.ConnId, mut req: http.Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
+        if http.unmatched_response(req) is .Some(res) {
+            http.write_response(mut tx, res.clone(), date, close, .Full)
+            return .Respond
+        }
+        if req.route_id() == ROUTE_WS {
+            if upgrade_refusal(req) is .Some(res) {
+                http.write_response(mut tx, res.clone(), date, close, .Full)
+                return .Respond
+            }
+            let key = req.header("Sec-WebSocket-Key") ?? ""
+            if http.write_websocket_upgrade(mut tx, key, "", date) { return .UpgradeDetach }
+            http.write_response(mut tx, http.Response.text(400, "bad Sec-WebSocket-Key\n"), date, close, .Full)
+            return .Respond
+        }
+        http.write_response(mut tx, http.Response.ok("ok\n"), date, close, .Full)
+        .Respond
+    }
+
+    fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) { () }
+
+    /// Runs once the 101 response is fully sent and the HTTP side has let go of the socket.
+    fn on_upgrade_detach(move detached: http.DetachedConn) {
+        let (fd, buffered) = detached.into_fd()
+        match move inbox.try_send(blood_chat.hub.NewConn.new(move fd, move buffered)) {
+            .Ok(_) => bell.wake()
+            .Err(refused) => match move refused {
+                .Full(c) => blood_chat.hub.NewConn.close(move c)
+                .Closed(c) => blood_chat.hub.NewConn.close(move c)
+            }
+        }
+    }
+}
+
+/// Why this request can't become a WebSocket, or `.None` when it can.
+priv fn upgrade_refusal(req: http.Request) -> Option<http.Response> {
+    let wants = std.text.eq_ignore_ascii_case((req.header("Upgrade") ?? "").trim(), "websocket")
+    let version = (req.header("Sec-WebSocket-Version") ?? "").trim()
+    if wants && version == "13" { return .None }
+    .Some(http.Response.text(426, "this address speaks WebSocket version 13\n")
+        .with_header("Upgrade", "websocket")
+        .with_header("Sec-WebSocket-Version", "13"))
+}

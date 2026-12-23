@@ -1,0 +1,114 @@
+/// Turns the bytes of one WebSocket connection into complete messages. Pure: no sockets, no clock.
+/// `http.ws_decode_frame` checks a single frame; the rules that span frames live here.
+namespace blood_chat.ws
+
+/// The largest frame, and the largest message once its fragments are joined.
+pub const MAX_MESSAGE: u64 = 16_384
+
+pub const CLOSE_NORMAL: u16 = 1000
+pub const CLOSE_GOING_AWAY: u16 = 1001
+pub const CLOSE_PROTOCOL: u16 = 1002
+pub const CLOSE_UNSUPPORTED: u16 = 1003
+pub const CLOSE_BAD_UTF8: u16 = 1007
+pub const CLOSE_TOO_BIG: u16 = 1009
+
+@derive(Eq, Show)
+pub enum Event {
+    /// A complete text message, already checked as UTF-8.
+    Text { body: str }
+    /// The peer wants this payload back in a Pong.
+    Ping { payload: Vec<u8> }
+    Pong
+    /// The peer is closing. Answer with the same code.
+    PeerClosed { code: u16 }
+    /// The peer broke the rules. Close with this code.
+    Broken { code: u16 }
+}
+
+pub struct Framer {
+    priv rx: std.bytes.Bytes
+    priv partial: std.bytes.Bytes
+    priv in_message: bool = false
+    priv done: bool = false
+}
+
+pub fn Framer.new() -> Framer {
+    Framer { rx: std.bytes.Bytes.new(), partial: std.bytes.Bytes.new() }
+}
+
+pub fn Framer.feed(mut f: Framer, bytes: [u8]) {
+    if !f.done { f.rx.push_bytes(bytes) }
+}
+
+/// The next complete event, or `.None` until more bytes arrive. After `PeerClosed` or `Broken`
+/// the conversation is over and this always answers `.None`.
+pub fn Framer.next(mut f: Framer) -> Option<Event> {
+    loop {
+        if f.done { return .None }
+        // Refuse an unmasked frame from its header, instead of buffering a payload we won't use.
+        if f.rx.len() >= 2 && (f.rx.view_of()[1] & 0x80) == 0 { return f.broken(CLOSE_PROTOCOL) }
+        match move http.ws_decode_frame(f.rx.view_of(), MAX_MESSAGE) {
+            .Incomplete => return .None
+            .TooLarge { .. } => return f.broken(CLOSE_TOO_BIG)
+            .Malformed => {
+                let code = if is_whole_text_header(f.rx.view_of()) { CLOSE_BAD_UTF8 } else { CLOSE_PROTOCOL }
+                return f.broken(code)
+            }
+            .Frame { frame, consumed } => {
+                f.rx.consume(consumed)
+                // Give the buffer back between messages, so idle connections stay small.
+                if f.rx.len() == 0 { f.rx = std.bytes.Bytes.new() }
+                if f.accept(move frame) is .Some(ev) { return .Some(ev.clone()) }
+            }
+        }
+    }
+}
+
+/// Applies one valid frame. `.None` means it was a fragment and the message goes on.
+priv fn Framer.accept(mut f: Framer, move frame: http.WsFrame) -> Option<Event> {
+    let op = frame.opcode
+    if op == http.WS_OPCODE_PING { return .Some(.Ping(move frame.payload)) }
+    if op == http.WS_OPCODE_PONG { return .Some(.Pong) }
+    if op == http.WS_OPCODE_CLOSE {
+        f.finish()
+        return .Some(.PeerClosed(close_code(frame.payload.view_of())))
+    }
+    if op == http.WS_OPCODE_BINARY { return f.broken(CLOSE_UNSUPPORTED) }
+    let continues = op == http.WS_OPCODE_CONTINUATION
+    if continues != f.in_message { return f.broken(CLOSE_PROTOCOL) }
+    if f.partial.len() + frame.payload.len() > MAX_MESSAGE { return f.broken(CLOSE_TOO_BIG) }
+    f.partial.push_bytes(frame.payload.view_of())
+    f.in_message = !frame.fin
+    if f.in_message { return .None }
+    let whole = std.mem.replace(mut f.partial, std.bytes.Bytes.new())
+    match (try whole.to_str()) {
+        .Ok(body) => .Some(.Text(body.clone()))
+        .Err(_) => f.broken(CLOSE_BAD_UTF8)
+    }
+}
+
+priv fn Framer.broken(mut f: Framer, code: u16) -> Option<Event> {
+    f.finish()
+    .Some(.Broken(code))
+}
+
+priv fn Framer.finish(mut f: Framer) {
+    f.done = true
+    f.rx = std.bytes.Bytes.new()
+    f.partial = std.bytes.Bytes.new()
+}
+
+/// The peer's close code; an empty close counts as normal. The decoder already refused bad codes.
+priv fn close_code(payload: [u8]) -> u16 {
+    if payload.len() < 2 { return CLOSE_NORMAL }
+    (payload[0].to_u16() << 8) | payload[1].to_u16()
+}
+
+/// The decoder answers `Malformed` both for a bad header and for bad UTF-8 in an unfragmented text
+/// frame. When the header is a well-formed one for such a frame, the text was at fault.
+priv fn is_whole_text_header(rx: [u8]) -> bool {
+    if rx.len() < 4 || rx[0] != 0x81 { return false }
+    let len7 = rx[1] & 0x7f
+    if len7 == 126 { return ((rx[2].to_u64() << 8) | rx[3].to_u64()) >= 126 }
+    len7 < 126
+}

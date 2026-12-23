@@ -1,0 +1,10 @@
+namespace blood_chat
+
+test "the port defaults to 3000 and must be a real port" {
+    assert parse_port(.None)? == 3000
+    assert parse_port(.Some("0"))? == 0
+    assert parse_port(.Some("65535"))? == 65_535
+    for bad in ["", "65536", "-1", "http"] {
+        assert (try parse_port(.Some(bad.clone()))) is .Err(_)
+    }
+}

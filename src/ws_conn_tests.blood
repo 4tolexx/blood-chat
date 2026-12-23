@@ -1,0 +1,156 @@
+namespace blood_chat.ws
+
+priv const KEY: [u8; 4] = [0x37, 0xfa, 0x21, 0x3d]
+
+/// Adds one masked client frame to `wire`.
+priv fn client(mut wire: std.bytes.Bytes, fin: bool, opcode: u8, payload: [u8]) {
+    http.ws_encode_frame_into(mut wire, fin, opcode, payload, .Some(KEY))
+}
+
+priv fn drain(mut f: Framer) -> Vec<Event> {
+    let out: Vec<Event> = []
+    while f.next() is .Some(ev) { out.push(ev.clone()) }
+    out
+}
+
+/// Every event `wire` produces when it arrives in one piece.
+priv fn events_of(wire: [u8]) -> Vec<Event> {
+    let f = Framer.new()
+    f.feed(wire)
+    drain(mut f)
+}
+
+priv fn repeated(byte: u8, n: u64) -> Vec<u8> {
+    let v: Vec<u8> = Vec.with_capacity(n)
+    for _ in 0..n { v.push(byte) }
+    v
+}
+
+/// Text, a ping between two fragments that split a character, a pong, then a close.
+priv fn busy_wire() -> std.bytes.Bytes {
+    let e_acute = std.bytes.of_str("é")
+    let w = std.bytes.Bytes.new()
+    client(mut w, true, http.WS_OPCODE_TEXT, b"hello")
+    client(mut w, false, http.WS_OPCODE_TEXT, e_acute.view_of()[0..1])
+    client(mut w, true, http.WS_OPCODE_PING, b"hb")
+    client(mut w, true, http.WS_OPCODE_CONTINUATION, e_acute.view_of()[1..2])
+    client(mut w, true, http.WS_OPCODE_TEXT, repeated('x', 300).view_of())
+    client(mut w, true, http.WS_OPCODE_PONG, b"")
+    client(mut w, true, http.WS_OPCODE_CLOSE, [0x03, 0xe8])
+    w
+}
+
+priv fn busy_events() -> Vec<Event> {
+    [
+        .Text("hello"),
+        .Ping(std.bytes.of_str("hb")),
+        .Text("é"),
+        .Text(std.bytes.to_str(repeated('x', 300).view_of()) ?? ""),
+        .Pong,
+        .PeerClosed(CLOSE_NORMAL),
+    ]
+}
+
+test "a whole conversation in one read" {
+    assert events_of(busy_wire().view_of()) == busy_events()
+}
+
+test "the same events when the input is split at any byte" {
+    let wire = busy_wire()
+    let want = busy_events()
+    for cut in 0..wire.len() + 1 {
+        let f = Framer.new()
+        f.feed(wire.view_of()[0..cut])
+        let got = drain(mut f)
+        f.feed(wire.view_of()[cut..wire.len()])
+        got.append_move(drain(mut f))
+        assert got == want
+    }
+}
+
+test "the same events one byte at a time" {
+    let wire = busy_wire()
+    let f = Framer.new()
+    let got: Vec<Event> = []
+    for i in 0..wire.len() {
+        f.feed(wire.view_of()[i..i + 1])
+        got.append_move(drain(mut f))
+    }
+    assert got == busy_events()
+}
+
+test "random fragments join into the original message" {
+    verify.property(seed: 1, trials: 200) { mut t =>
+        let n = t.uint_span(0, 600)
+        let body = repeated('a', n)
+        let wire = std.bytes.Bytes.new()
+        let at: u64 = 0
+        let first = true
+        while true {
+            let take = t.uint_span(0, n - at)
+            let fin = at + take == n
+            let op = if first { http.WS_OPCODE_TEXT } else { http.WS_OPCODE_CONTINUATION }
+            client(mut wire, fin, op, body.view_of()[at..at + take])
+            at += take
+            first = false
+            if fin { break }
+        }
+        let want: Vec<Event> = [.Text(std.bytes.to_str(body.view_of()) ?? "")]
+        events_of(wire.view_of()) == want
+    }
+}
+
+test "an unmasked frame is refused from its header alone" {
+    assert events_of([0x81, 0x05]) == [.Broken(CLOSE_PROTOCOL)]
+}
+
+test "binary messages are refused" {
+    let w = std.bytes.Bytes.new()
+    client(mut w, true, http.WS_OPCODE_BINARY, b"x")
+    assert events_of(w.view_of()) == [.Broken(CLOSE_UNSUPPORTED)]
+}
+
+test "a continuation with nothing to continue is refused" {
+    let w = std.bytes.Bytes.new()
+    client(mut w, true, http.WS_OPCODE_CONTINUATION, b"x")
+    assert events_of(w.view_of()) == [.Broken(CLOSE_PROTOCOL)]
+}
+
+test "a new message inside an unfinished one is refused" {
+    let w = std.bytes.Bytes.new()
+    client(mut w, false, http.WS_OPCODE_TEXT, b"a")
+    client(mut w, true, http.WS_OPCODE_TEXT, b"b")
+    assert events_of(w.view_of()) == [.Broken(CLOSE_PROTOCOL)]
+}
+
+test "invalid UTF-8 is refused in one frame and across fragments" {
+    let one = std.bytes.Bytes.new()
+    client(mut one, true, http.WS_OPCODE_TEXT, [0xff])
+    assert events_of(one.view_of()) == [.Broken(CLOSE_BAD_UTF8)]
+    let two = std.bytes.Bytes.new()
+    client(mut two, false, http.WS_OPCODE_TEXT, [0xc3])
+    client(mut two, true, http.WS_OPCODE_CONTINUATION, b"x")
+    assert events_of(two.view_of()) == [.Broken(CLOSE_BAD_UTF8)]
+}
+
+test "the size cap holds for one frame and for joined fragments" {
+    let exact = std.bytes.Bytes.new()
+    client(mut exact, true, http.WS_OPCODE_TEXT, repeated('a', MAX_MESSAGE).view_of())
+    assert events_of(exact.view_of()).len() == 1
+    assert events_of(exact.view_of())[0] is .Text(_)
+
+    // 16385 bytes declared: refused before any of them arrive.
+    assert events_of([0x81, 0xfe, 0x40, 0x01]) == [.Broken(CLOSE_TOO_BIG)]
+
+    let joined = std.bytes.Bytes.new()
+    client(mut joined, false, http.WS_OPCODE_TEXT, repeated('a', MAX_MESSAGE).view_of())
+    client(mut joined, true, http.WS_OPCODE_CONTINUATION, b"a")
+    assert events_of(joined.view_of()) == [.Broken(CLOSE_TOO_BIG)]
+}
+
+test "a close without a code counts as normal, and nothing follows it" {
+    let w = std.bytes.Bytes.new()
+    client(mut w, true, http.WS_OPCODE_CLOSE, b"")
+    client(mut w, true, http.WS_OPCODE_TEXT, b"late")
+    assert events_of(w.view_of()) == [.PeerClosed(CLOSE_NORMAL)]
+}
