@@ -9,6 +9,8 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+if (typeof WebSocket === "undefined") { console.error(`This needs Node 22 or later. This is Node ${process.version}.`); process.exit(2); }
+
 const root = join(import.meta.dirname, "..");
 const work = mkdtempSync(join(tmpdir(), "blood-chat-browser-"));
 const shots = process.env.SHOTS;
@@ -45,6 +47,7 @@ async function stopServer(signal) {
 // Chrome, over its debugging protocol.
 
 const chrome = spawn(process.env.CHROME ?? "google-chrome", ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${join(work, "chrome")}`, "--no-first-run", "--disable-gpu", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+process.on("exit", () => chrome.kill());
 const endpoint = await new Promise((done, fail) => {
   let text = "";
   chrome.stderr.on("data", (d) => { text += d; const m = /ws:\/\/\S+/.exec(text); if (m) done(m[0]); });
@@ -308,6 +311,37 @@ const checks = [
     await ada.ready();
     await ada.until("the conversations", "document.querySelectorAll('#talks li').length === 2");
     assert.equal(await ada.count(".count"), 0);
+  }],
+  ["a tab never carries on as someone else who logged in, and keeps what it couldn't send", async () => {
+    const shared = await profile(), watcher = await Tab.open(await profile());
+    await watcher.account("eve", PASSWORD, true);
+    await watcher.ready();
+    const first = await Tab.open(shared), second = await Tab.open(shared);
+    await first.account("fay", PASSWORD, true);
+    await first.ready();
+    await first.eval("location.hash = 'eve'");
+    await first.until("the conversation", "document.getElementById('peer').textContent === 'eve'");
+    // The first tab loses the server, and Gus logs in in the second before it is back.
+    await stopServer("SIGKILL");
+    await first.until("the notice", "document.getElementById('status').textContent.startsWith('Not connected')");
+    await first.call("Network.enable");
+    await first.call("Network.emulateNetworkConditions", { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    await first.say("Fay wrote this.");
+    await startServer();
+    await second.account("gus", PASSWORD, true);
+    await second.ready();
+    await first.call("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    await first.until("the door", "!document.getElementById('door').hidden", 40000);
+    assert.equal(await first.text("#account-error"), "You were logged out before a message was sent. Log in as fay in this tab to send it.");
+    await watcher.until("a connection again", "document.getElementById('status').textContent === ''", 40000);
+    assert.equal(await watcher.count("#talks li"), 0, "the message went out under another name");
+    // Logging in over Gus's session ends it, in his tab too.
+    await first.account("fay", PASSWORD);
+    await first.ready();
+    await watcher.until("the message", "document.querySelector('#talks strong')?.textContent === 'fay' && document.querySelector('#talks .last').textContent === 'Fay wrote this.'");
+    await second.until("the door", "!document.getElementById('door').hidden");
+    for (const t of [first, second, watcher]) { assert.deepEqual(t.problems, []); await call("Target.closeTarget", { targetId: t.targetId }); tabs.delete(t.session); }
+    await ada.ready();
   }],
   ["someone whose last tab closes is shown offline", async () => {
     await ada.click("#talks a[href='#ben']");

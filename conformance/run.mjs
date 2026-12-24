@@ -6,6 +6,7 @@ import net from "node:net";
 import assert from "node:assert/strict";
 import { randomBytes, createHash } from "node:crypto";
 
+if (typeof WebSocket === "undefined") { console.error(`This needs Node 22 or later. This is Node ${process.version}.`); process.exit(2); }
 const url = new URL(process.argv[2] ?? "ws://127.0.0.1:3000/ws");
 const TEXT = 1, BINARY = 2, CONT = 0, CLOSE = 8, PING = 9, PONG = 10;
 const MAX = 16384;
@@ -206,6 +207,18 @@ const tests = {
     assert.notEqual(cookieOf(r), cookie);
     assert.equal((await (await me(cookieOf(r))).json()).username, username);
     assert.equal((await me(cookie)).status, 200, "the first session still works");
+  },
+  async "logging in over a session ends it, and its connections, but a failed login doesn't"() {
+    const { username, cookie } = await signUp(), other = await signUp();
+    const c = await open("", cookie);
+    await refused(post("/login", { username, password: "wrong horse" }, { Cookie: cookie }), 401, "wrong_login");
+    assert.equal((await me(cookie)).status, 200);
+    const r = await post("/login", { username: other.username, password: PASSWORD }, { Cookie: cookie });
+    assert.equal(r.status, 200);
+    await c.closed(4001);
+    await refused(me(cookie), 401, "not_logged_in");
+    assert.equal((await (await me(cookieOf(r))).json()).username, other.username);
+    assert.equal((await me(other.cookie)).status, 200, "their session elsewhere goes on");
   },
   async "bad accounts are refused with a reason"() {
     const { username } = await signUp();

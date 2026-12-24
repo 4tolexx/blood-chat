@@ -13,6 +13,9 @@ cleanup() {
 }
 trap cleanup EXIT
 
+# An old Node fails half way, and says so less clearly.
+node -e 'process.exit(typeof WebSocket === "undefined" ? 1 : 0)' || { echo "This needs Node 22 or later, not $(node --version). With nvm: nvm use" >&2; exit 2; }
+
 blood check
 blood build
 (blood test && blood lint src/*.blood) >"$work/unit" 2>&1 & unit=$!

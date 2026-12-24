@@ -46,6 +46,20 @@ priv const TALKS: str = """
     CREATE UNIQUE INDEX talks_by_pair ON talks(user_id, peer_id);
     """
 
+/// What a stored message counts for beyond its text: its row and its index entries, roughly.
+priv const MESSAGE_COST: i64 = 200
+
+/// How much each person has sent, for those who have. 200 is `MESSAGE_COST`. A table of its own, because
+/// filling a new column of `users` makes Blood's SQLite read all the sums again for each user.
+priv const SPACE: str = """
+    CREATE TABLE space (
+        user_id INTEGER PRIMARY KEY REFERENCES users(id),
+        bytes INTEGER NOT NULL
+    );
+    INSERT INTO space(user_id, bytes)
+        SELECT sender_id, sum(length(CAST(body AS BLOB)) + 200) FROM messages GROUP BY sender_id;
+    """
+
 @derive(sql.Row, Eq, Show)
 pub struct User {
     pub id: i64
@@ -65,6 +79,7 @@ pub fn migrate() needs { sql.Db } fails { sql.Error } {
         sql.Migration { version: 1, name: "accounts", up: ACCOUNTS },
         sql.Migration { version: 2, name: "messages", up: MESSAGES },
         sql.Migration { version: 3, name: "talks", up: TALKS },
+        sql.Migration { version: 4, name: "space", up: SPACE },
     ])?
 }
 
@@ -129,6 +144,8 @@ pub enum Saved {
     /// have both written, and holds the last id its sender had read from the other.
     Stored { id: i64, recipient_id: i64, sender: str, created_at: i64, fresh: bool, met: Option<i64> }
     NoSuchUser
+    /// The sender has used up the space one person may take.
+    Full
 }
 
 @derive(sql.Row, Eq, Show)
@@ -178,22 +195,22 @@ pub struct Batch {
 }
 
 /// Stores a whole turn in one transaction, so a busy one waits for the disk once. Either all of it is
-/// stored when this returns, or it fails and none is.
-pub fn save(drafts: Vec<Draft>, readings: Vec<Reading>, now_ms: i64) -> Batch needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+/// stored when this returns, or it fails and none is. `most` is what one person's messages may take.
+pub fn save(drafts: Vec<Draft>, readings: Vec<Reading>, now_ms: i64, most: i64) -> Batch needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
     // An ack promises the message is stored, so the commit has to reach the disk itself. Set each
     // time, because Blood silently replaces a damaged connection with one that has the default.
     sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
     sql.tx_write({ mut t =>
         provide { sql.InTx(t.id()) } {
             let batch = Batch { sent: Vec.with_capacity(drafts.len()), read: Vec.with_capacity(readings.len()) }
-            for d in drafts { batch.sent.push(save_message(d, now_ms)?) }
+            for d in drafts { batch.sent.push(save_message(d, now_ms, most)?) }
             for r in readings { batch.read.push(save_reading(r)?) }
             batch
         }
     })?
 }
 
-priv fn save_message(d: Draft, now_ms: i64) -> Saved needs { sql.Db } fails { sql.Error } {
+priv fn save_message(d: Draft, now_ms: i64, most: i64) -> Saved needs { sql.Db } fails { sql.Error } {
     let sender_id = d.sender_id
     let to = d.to
     let route = sql"SELECT s.username AS sender, r.id AS recipient_id FROM users s JOIN users r ON r.username = $to WHERE s.id = $sender_id".query_opt<Route>()?
@@ -201,13 +218,28 @@ priv fn save_message(d: Draft, now_ms: i64) -> Saved needs { sql.Db } fails { sq
     let recipient_id = r.recipient_id
     let client_id = d.client_id
     let body = d.body
+    let used = sql"SELECT bytes FROM space WHERE user_id = $sender_id".scalar_opt<i64>()?
+    let bytes = (used ?? 0) + body.len().to_i64() + MESSAGE_COST
+    // A resend of something already stored still gets its ack.
+    if bytes > most { return first_sent(sender_id, client_id, r.sender)? ?? .Full }
     let added = sql"INSERT INTO messages(sender_id, recipient_id, client_id, body, created_at) VALUES($sender_id, $recipient_id, $client_id, $body, $now_ms) ON CONFLICT(sender_id, client_id) DO NOTHING RETURNING id".scalar_opt<i64>()?
     if added is .Some(id) {
+        if used.is_some() {
+            let _ = sql"UPDATE space SET bytes = $bytes WHERE user_id = $sender_id".exec()?
+        } else {
+            let _ = sql"INSERT INTO space(user_id, bytes) VALUES($sender_id, $bytes)".exec()?
+        }
         let met = note_writing(sender_id, recipient_id)?
         return .Stored { id, recipient_id, sender: r.sender, created_at: now_ms, fresh: true, met }
     }
-    let first = sql"SELECT id, recipient_id, created_at FROM messages WHERE sender_id = $sender_id AND client_id = $client_id".query_one<Original>()?
-    .Stored { id: first.id, recipient_id: first.recipient_id, sender: r.sender, created_at: first.created_at, fresh: false, met: .None }
+    first_sent(sender_id, client_id, r.sender)? ?? fail .NotFound
+}
+
+/// The message this sender already stored under `client_id`, as the answer to sending it again.
+priv fn first_sent(sender_id: i64, client_id: str, sender: str) -> Option<Saved> needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT id, recipient_id, created_at FROM messages WHERE sender_id = $sender_id AND client_id = $client_id".query_opt<Original>()?
+    let .Some(first) = found else { return .None }
+    .Some(.Stored { id: first.id, recipient_id: first.recipient_id, sender: sender.clone(), created_at: first.created_at, fresh: false, met: .None })
 }
 
 @derive(sql.Row, Copy)
@@ -287,6 +319,8 @@ pub struct Page {
     pub messages: Vec<Message>
     /// The user's conversations as they stand, read only together with the last messages.
     pub peers: Vec<Peer>
+    /// Everyone the user has written to, also read only then.
+    pub wrote: Vec<i64>
 }
 
 /// How things stand between a user and someone they have written to or read.
@@ -305,8 +339,12 @@ pub struct Peer {
 /// was the end, and up to `max_peers` conversations come with them.
 pub fn page_after(user_id: i64, after_id: i64, limit: i64, max_peers: i64) -> Page needs { sql.Db } fails { sql.Error } {
     let messages = messages_after(user_id, after_id, limit)?
-    let peers: Vec<Peer> = if messages.len() < limit.to_u64() { peers_of(user_id, max_peers)? } else { [] }
-    Page { username: username(user_id)?, messages, peers }
+    let username = username(user_id)?
+    if messages.len() >= limit.to_u64() { return Page { username, messages, peers: [], wrote: [] } }
+    let talks = sql"SELECT peer_id, wrote, last_read_id FROM talks INDEXED BY talks_by_pair WHERE user_id = $user_id".query_as<OwnTalk>()?
+    let wrote: Vec<i64> = []
+    for t in talks { if t.wrote { wrote.push(t.peer_id) } }
+    Page { username, messages, peers: peers_of(user_id, move talks, max_peers)?, wrote }
 }
 
 @derive(sql.Row, Copy)
@@ -317,8 +355,7 @@ priv struct OwnTalk {
 }
 
 /// The conversations with the newest reading first, so that a limit leaves out the quietest ones.
-priv fn peers_of(user_id: i64, limit: i64) -> Vec<Peer> needs { sql.Db } fails { sql.Error } {
-    let rows = sql"SELECT peer_id, wrote, last_read_id FROM talks INDEXED BY talks_by_pair WHERE user_id = $user_id".query_as<OwnTalk>()?
+priv fn peers_of(user_id: i64, move rows: Vec<OwnTalk>, limit: i64) -> Vec<Peer> needs { sql.Db } fails { sql.Error } {
     rows.sort_by { a, b => b.last_read_id.cmp(a.last_read_id) }
     rows.truncate(limit.to_u64())
     let out: Vec<Peer> = Vec.with_capacity(rows.len())

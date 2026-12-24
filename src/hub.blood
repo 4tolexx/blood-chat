@@ -15,8 +15,10 @@ priv const PAGE_ROWS: i64 = 100
 /// A page ends early once this many bytes are ready, so one fits in a connection's send buffer.
 priv const PAGE_BYTES: u64 = 65_536
 /// Conversations whose status follows the last page. With the longest names they take about 160 KB, so
-/// that with a full page they still fit in a connection's send buffer.
+/// that with a full page they still fit in a connection's send buffer. Later changes have no such limit.
 priv const MAX_PEERS: i64 = 500
+/// What one person's messages may take in the database: about 3 million short ones.
+priv const MAX_STORED: i64 = 1_000_000_000
 
 @derive(Copy)
 priv struct Seat {
@@ -31,14 +33,16 @@ priv struct Seat {
 /// Someone who is online: at least one of their connections is `present`.
 priv struct Person {
     username: str
-    /// Who may see their status, and whose they may see: those with whom both have written.
-    peers: Map<str, i64>
+    /// Everyone they have written to. Two people share their status when each is in the other's.
+    wrote: Set<i64>
 }
 
 pub struct Hub {
     priv seats: Map<blood_chat.hub.ConnId, Seat>
     priv users: Map<i64, Vec<blood_chat.hub.ConnId>>
     priv online: Map<i64, Person>
+    /// The ids of those who are online, by username.
+    priv names: Map<str, i64>
     priv page_rows: i64
 }
 
@@ -59,7 +63,7 @@ pub struct Sync {
     pub after_id: i64
 }
 
-pub fn Hub.new(page_rows: i64) -> Hub { Hub { seats: Map.new(), users: Map.new(), online: Map.new(), page_rows } }
+pub fn Hub.new(page_rows: i64) -> Hub { Hub { seats: Map.new(), users: Map.new(), online: Map.new(), names: Map.new(), page_rows } }
 
 /// How many messages to read for one page: one more than it holds, to see whether that was all.
 pub fn Hub.rows_to_read(h: Hub) -> i64 { h.page_rows + 1 }
@@ -130,6 +134,7 @@ pub fn Hub.saved(mut h: Hub, work: Work, saved: Option<blood_chat.store.Batch>, 
         }
         match batch.sent[i] {
             .NoSuchUser => out.push(only(conn, blood_chat.protocol.refusal(blood_chat.protocol.NO_SUCH_USER, d.client_id)))
+            .Full => out.push(only(conn, blood_chat.protocol.refusal(blood_chat.protocol.STORAGE_FULL, d.client_id)))
             .Stored { id, recipient_id, sender, created_at, fresh, met } => {
                 out.push(only(conn, .Ack { client_id: d.client_id.clone(), id, created_at }))
                 if fresh {
@@ -168,18 +173,27 @@ pub fn Hub.saved(mut h: Hub, work: Work, saved: Option<blood_chat.store.Batch>, 
 /// Two people have now both written, so each learns how things stand with the other. `read` is the last
 /// id the newly arrived writer had read from the one who wrote first, who can't have read anything yet.
 priv fn Hub.meet(mut h: Hub, a: i64, a_name: str, b: i64, b_name: str, read: i64, mut out: Vec<blood_chat.hub.Send>) {
-    h.befriend(a, b, b_name)
-    h.befriend(b, a, a_name)
+    h.note_wrote(a, b)
+    h.note_wrote(b, a)
     if h.online.contains(a) { h.tell([b], .Presence { user: a_name.clone(), online: true }, mut out) }
     if h.online.contains(b) { h.tell([a], .Presence { user: b_name.clone(), online: true }, mut out) }
     if read > 0 { h.tell([b], .Read { reader: a_name.clone(), sender: b_name.clone(), up_to: read }, mut out) }
 }
 
-priv fn Hub.befriend(mut h: Hub, user_id: i64, peer_id: i64, peer: str) {
+priv fn Hub.note_wrote(mut h: Hub, user_id: i64, peer_id: i64) {
     // Someone offline gets the whole list when they arrive.
     let .Some(p) = h.online.remove(user_id) else { return }
-    p.peers.insert(peer.clone(), peer_id)
+    p.wrote.insert(peer_id)
     h.online.insert(user_id, move p)
+}
+
+/// Those online who share their status with this user, who has written to `wrote`.
+priv fn Hub.sharing(h: Hub, user_id: i64, wrote: Set<i64>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for id in wrote.items_view() {
+        if h.online.get_view(id) is .Some(p) && p.wrote.contains(user_id) { out.push(id) }
+    }
+    out
 }
 
 /// One message for every live connection of these people.
@@ -191,7 +205,9 @@ priv fn Hub.tell(h: Hub, users: [i64], move news: blood_chat.protocol.Reply, mut
 
 priv fn Hub.typing(h: Hub, user_id: i64, to: str, mut out: Vec<blood_chat.hub.Send>) {
     let .Some(me) = h.online.get_view(user_id) else { return }
-    let .Some(peer_id) = me.peers.lookup(to) else { return }
+    let .Some(peer_id) = h.names.lookup(to) else { return }
+    let .Some(peer) = h.online.get_view(peer_id) else { return }
+    if !me.wrote.contains(peer_id) || !peer.wrote.contains(user_id) { return }
     h.tell([peer_id], .Typing { sender: me.username.clone() }, mut out)
 }
 
@@ -221,7 +237,7 @@ pub fn Hub.synced(mut h: Hub, sync: Sync, move page: Option<blood_chat.store.Pag
         out.push(only(sync.conn, blood_chat.protocol.refusal(blood_chat.protocol.TRY_AGAIN, "")))
         return
     }
-    let blood_chat.store.Page { username, messages, peers } = move found
+    let blood_chat.store.Page { username, messages, peers, wrote } = move found
     let last_id = sync.after_id
     let sent: u64 = 0
     let bytes: u64 = 0
@@ -238,7 +254,7 @@ pub fn Hub.synced(mut h: Hub, sync: Sync, move page: Option<blood_chat.store.Pag
     let more = sent < total
     if !more {
         h.send_status(sync.conn, username, peers, mut out)
-        h.arrive(sync.user_id, move username, move peers, mut out)
+        h.arrive(sync.user_id, move username, wrote, mut out)
     }
     h.set_live(sync.conn, !more)
     out.push(only(sync.conn, .SyncDone { last_id, more }))
@@ -256,15 +272,14 @@ priv fn Hub.send_status(h: Hub, conn: blood_chat.hub.ConnId, me: str, peers: Vec
 }
 
 /// The first of a user's connections to catch up puts them online.
-priv fn Hub.arrive(mut h: Hub, user_id: i64, move username: str, move peers: Vec<blood_chat.store.Peer>, mut out: Vec<blood_chat.hub.Send>) {
+priv fn Hub.arrive(mut h: Hub, user_id: i64, move username: str, written_to: Vec<i64>, mut out: Vec<blood_chat.hub.Send>) {
     if h.online.contains(user_id) { return }
-    let known: Map<str, i64> = Map.new()
-    for p in move peers {
-        let blood_chat.store.Peer { id, username: name, mutual, .. } = move p
-        if mutual { known.insert(move name, id) }
-    }
-    h.tell(known.values_view(), .Presence { user: username.clone(), online: true }, mut out)
-    h.online.insert(user_id, Person { username, peers: known })
+    let wrote: Set<i64> = Set.with_capacity(written_to.len())
+    for id in written_to { wrote.insert(id) }
+    let friends = h.sharing(user_id, wrote)
+    h.tell(friends, .Presence { user: username.clone(), online: true }, mut out)
+    h.names.insert(username.clone(), user_id)
+    h.online.insert(user_id, Person { username, wrote })
 }
 
 priv fn Hub.set_live(mut h: Hub, conn: blood_chat.hub.ConnId, live: bool) {
@@ -292,7 +307,9 @@ priv fn Hub.leave(mut h: Hub, conn: blood_chat.hub.ConnId, mut out: Vec<blood_ch
     if rest.len() > 0 { h.users.insert(user_id, move rest) }
     if present { return }
     let .Some(p) = h.online.remove(user_id) else { return }
-    h.tell(p.peers.values_view(), .Presence { user: p.username, online: false }, mut out)
+    h.names.remove(p.username)
+    let friends = h.sharing(user_id, p.wrote)
+    h.tell(friends, .Presence { user: p.username, online: false }, mut out)
 }
 
 priv fn only(conn: blood_chat.hub.ConnId, reply: blood_chat.protocol.Reply) -> blood_chat.hub.Send {
@@ -314,7 +331,7 @@ priv fn run_turn(mut h: Hub, events: Vec<blood_chat.hub.Event>) -> Vec<blood_cha
     let work = h.take(events)
     let out: Vec<blood_chat.hub.Send> = std.mem.replace(mut work.out, [])
     if work.drafts.len() + work.readings.len() > 0 {
-        let saved = or_log("saving", try blood_chat.store.save(work.drafts, work.readings, std.time.wall_ns() / 1_000_000))
+        let saved = or_log("saving", try blood_chat.store.save(work.drafts, work.readings, std.time.wall_ns() / 1_000_000, MAX_STORED))
         h.saved(work, saved, mut out)
     }
     for s in work.syncs {

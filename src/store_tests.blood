@@ -6,6 +6,9 @@ priv fn three_users() needs { sql.Db } fails { sql.Error } {
     for name in ["ada", "ben", "cy"] { let _ = add_user(name, [1], [2], 0)? }
 }
 
+/// More than any of these tests stores.
+priv const LOTS: i64 = 1_000_000
+
 priv fn draft(sender_id: i64, client_id: str, to: str, body: str) -> Draft {
     Draft { sender_id, client_id: client_id.clone(), to: to.clone(), body: body.clone() }
 }
@@ -19,12 +22,12 @@ priv fn ids(messages: Vec<Message>) -> Vec<i64> {
 test "a resend answers the first message, and an unknown recipient stores nothing" {
     provide { sql.sqlite.Memory } {
         three_users()?
-        let first = save([draft(1, "a", "ben", "hi"), draft(1, "b", "nobody", "hi"), draft(1, "a", "cy", "changed")], [], 10)?.sent
+        let first = save([draft(1, "a", "ben", "hi"), draft(1, "b", "nobody", "hi"), draft(1, "a", "cy", "changed")], [], 10, LOTS)?.sent
         assert first[0] == .Stored { id: 1, recipient_id: 2, sender: "ada", created_at: 10, fresh: true, met: .None }
         assert first[1] == .NoSuchUser
         assert first[2] == .Stored { id: 1, recipient_id: 2, sender: "ada", created_at: 10, fresh: false, met: .None }
         // Another sender may use the same client id.
-        assert save([draft(2, "a", "ada", "yo")], [], 20)?.sent[0] is .Stored { fresh: true, .. }
+        assert save([draft(2, "a", "ada", "yo")], [], 20, LOTS)?.sent[0] is .Stored { fresh: true, .. }
         assert messages_after(1, 0, 10)?.len() == 2
     }
 }
@@ -33,10 +36,10 @@ test "a batch that fails part way stores nothing at all" {
     provide { sql.sqlite.Memory } {
         three_users()?
         sql.exec_script("CREATE TRIGGER no_boom BEFORE INSERT ON messages WHEN NEW.body = 'boom' BEGIN SELECT RAISE(ABORT, 'boom'); END")?
-        assert (try save([draft(1, "a", "ben", "hi"), draft(1, "b", "ben", "boom")], [], 10)) is .Err(_)
+        assert (try save([draft(1, "a", "ben", "hi"), draft(1, "b", "ben", "boom")], [], 10, LOTS)) is .Err(_)
         assert messages_after(1, 0, 10)?.len() == 0
         // The connection is still usable, and the resend is stored.
-        assert save([draft(1, "a", "ben", "hi")], [], 11)?.sent[0] is .Stored { fresh: true, .. }
+        assert save([draft(1, "a", "ben", "hi")], [], 11, LOTS)?.sent[0] is .Stored { fresh: true, .. }
     }
 }
 
@@ -46,7 +49,7 @@ test "history holds what a user sent and received, in order, once, and nobody el
         let _ = save([
             draft(1, "a", "ben", "1"), draft(2, "a", "ada", "2"), draft(2, "b", "cy", "3"),
             draft(1, "b", "ada", "4"), draft(3, "a", "ada", "5"), draft(1, "c", "cy", "6"),
-        ], [], 10)?
+        ], [], 10, LOTS)?
         assert ids(messages_after(1, 0, 10)?) == [1, 2, 4, 5, 6]
         assert ids(messages_after(1, 2, 2)?) == [4, 5]
         assert ids(messages_after(3, 0, 10)?) == [3, 5, 6]
@@ -59,7 +62,7 @@ test "messages are saved at full durability, even on a connection that lost the 
         three_users()?
         sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
         assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 1
-        let _ = save([draft(1, "a", "ben", "hi")], [], 10)?
+        let _ = save([draft(1, "a", "ben", "hi")], [], 10, LOTS)?
         assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
     }
 }
@@ -69,8 +72,8 @@ priv fn reading(user_id: i64, sender: str, up_to: i64) -> Reading { Reading { us
 test "a read position only moves forward, and only to a message that person really sent" {
     provide { sql.sqlite.Memory } {
         three_users()?
-        let _ = save([draft(1, "a", "ben", "1"), draft(1, "b", "ben", "2"), draft(1, "c", "cy", "3"), draft(2, "a", "ben", "4")], [], 10)?
-        let got = save([], [reading(2, "ada", 2), reading(2, "ada", 1), reading(2, "ada", 3), reading(2, "cy", 2), reading(2, "ada", 99), reading(1, "ada", 1), reading(2, "ben", 4)], 11)?.read
+        let _ = save([draft(1, "a", "ben", "1"), draft(1, "b", "ben", "2"), draft(1, "c", "cy", "3"), draft(2, "a", "ben", "4")], [], 10, LOTS)?
+        let got = save([], [reading(2, "ada", 2), reading(2, "ada", 1), reading(2, "ada", 3), reading(2, "cy", 2), reading(2, "ada", 99), reading(1, "ada", 1), reading(2, "ben", 4)], 11, LOTS)?.read
         assert got[0] == .Stored { sender_id: 1, reader: "ben", up_to: 2, fresh: true, mutual: false }
         assert got[1] == .Stored { sender_id: 1, reader: "ben", up_to: 2, fresh: false, mutual: false }
         for i in 2..got.len() { assert got[i] == .NoSuchMessage }
@@ -80,11 +83,11 @@ test "a read position only moves forward, and only to a message that person real
 test "two people meet when the second one writes, and only then" {
     provide { sql.sqlite.Memory } {
         three_users()?
-        let sent = save([draft(1, "a", "ben", "1"), draft(1, "b", "ben", "2"), draft(1, "c", "ada", "a note")], [reading(2, "ada", 1)], 10)?.sent
+        let sent = save([draft(1, "a", "ben", "1"), draft(1, "b", "ben", "2"), draft(1, "c", "ada", "a note")], [reading(2, "ada", 1)], 10, LOTS)?.sent
         for s in sent { assert s is .Stored { met: .None, .. } }
         assert page_after(2, 0, 10, 10)?.peers == [Peer { id: 1, username: "ada", mutual: false, read: 1, read_by_peer: 0 }]
 
-        let back = save([draft(2, "a", "ada", "3"), draft(2, "b", "ada", "4"), draft(2, "a", "ada", "3")], [], 11)?.sent
+        let back = save([draft(2, "a", "ada", "3"), draft(2, "b", "ada", "4"), draft(2, "a", "ada", "3")], [], 11, LOTS)?.sent
         assert back[0] is .Stored { met: .Some(1), .. }
         assert back[1] is .Stored { met: .None, .. }
         assert back[2] is .Stored { met: .None, .. }
@@ -95,10 +98,13 @@ test "two people meet when the second one writes, and only then" {
 test "conversations come with the last page only, and a limit keeps the ones read latest" {
     provide { sql.sqlite.Memory } {
         three_users()?
-        let _ = save([draft(1, "a", "ben", "1"), draft(3, "a", "ben", "2"), draft(2, "a", "ada", "3")], [reading(2, "ada", 1), reading(2, "cy", 2)], 10)?
+        let _ = save([draft(1, "a", "ben", "1"), draft(3, "a", "ben", "2"), draft(2, "a", "ada", "3")], [reading(2, "ada", 1), reading(2, "cy", 2)], 10, LOTS)?
         assert page_after(2, 0, 3, 10)?.peers.len() == 0
         assert page_after(2, 0, 4, 10)?.peers.len() == 2
-        assert page_after(2, 0, 4, 1)?.peers[0].username == "cy"
+        let page = page_after(2, 0, 4, 1)?
+        assert page.peers.len() == 1 && page.peers[0].username == "cy"
+        // Whoever Ben wrote to is always listed whole: it decides who learns that he is online.
+        assert page.wrote == [1]
     }
 }
 
@@ -111,5 +117,31 @@ test "conversations from before status existed are found again" {
         let peers = page_after(1, 0, 10, 10)?.peers
         assert peers.len() == 2
         for p in peers { assert p.mutual == (p.username == "ben") && p.read == 0 }
+    }
+}
+
+test "a person's messages stop at their share of the space, and a resend is still answered" {
+    provide { sql.sqlite.Memory } {
+        three_users()?
+        let most = 2 * (MESSAGE_COST + 2)
+        let sent = save([draft(1, "a", "ben", "hi"), draft(1, "a", "ben", "hi"), draft(1, "b", "ben", "é"), draft(1, "c", "ben", "x"), draft(1, "b", "ben", "é"), draft(2, "a", "ada", "yo")], [], 10, most)?.sent
+        assert sent[0] is .Stored { fresh: true, .. }
+        assert sent[1] is .Stored { fresh: false, .. }
+        let .Stored { id: first, .. } = sent[2] else { return assert false }
+        assert sent[3] == .Full
+        assert sent[4] is .Stored { id, fresh: false, .. } && id == first
+        assert sent[5] is .Stored { fresh: true, .. }
+        assert messages_after(1, 0, 10)?.len() == 3
+    }
+}
+
+test "messages from before the limit count towards it" {
+    provide { sql.sqlite.Memory } {
+        let _ = sql.migrate([sql.Migration { version: 1, name: "accounts", up: ACCOUNTS }, sql.Migration { version: 2, name: "messages", up: MESSAGES }, sql.Migration { version: 3, name: "talks", up: TALKS }])?
+        for name in ["ada", "ben"] { let _ = add_user(name, [1], [2], 0)? }
+        sql.exec_script("INSERT INTO messages(sender_id, recipient_id, client_id, body, created_at) VALUES (1,2,'a','é',0),(1,2,'b','xyz',0)")?
+        migrate()?
+        assert sql.scalar<i64>("SELECT bytes FROM space WHERE user_id = 1", [])? == 2 * MESSAGE_COST + 5
+        assert sql.scalar<i64>("SELECT count(*) FROM space", [])? == 1
     }
 }

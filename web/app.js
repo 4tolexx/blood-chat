@@ -26,7 +26,9 @@ const PROBLEMS = {
 
 // Accounts.
 
-function showDoor() {
+/** `unsent` counts the messages that a session ended too early for. */
+function showDoor(unsent = 0) {
+  const name = chat?.me;
   chat?.stop();
   chat = open = null;
   drafts.clear();
@@ -37,6 +39,12 @@ function showDoor() {
   $("body").value = "";
   $("app").hidden = true;
   $("door").hidden = false;
+  if (name) {
+    // Whoever was just logged in has an account.
+    $("account").reset();
+    setRegistering(false);
+  }
+  $("account-error").textContent = unsent ? `You were logged out before ${unsent === 1 ? "a message was" : `${unsent} messages were`} sent. Log in as ${name} in this tab to send ${unsent === 1 ? "it" : "them"}.` : "";
   $("username").focus();
 }
 
@@ -241,6 +249,7 @@ function bubble(m) {
 
 function note(m, ends, read) {
   if (m.failed === "no_such_user") return `Not sent. Nobody here is called ${m.to}.`;
+  if (m.failed === "storage_full") return "Not sent. You have used all your space on this server.";
   if (m.failed) return "Not sent. The server refused this message.";
   if (!m.id) return ends ? "Sending…" : "";
   if (read) return `${clock.format(m.at)} · Read`;

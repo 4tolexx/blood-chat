@@ -216,19 +216,18 @@ priv fn respond(
     if route != ROUTE_ME && !site.trusts(req.header("Origin")) {
         return .Reply(refuse(403, "bad_origin", "this request came from another site"))
     }
-    if route == ROUTE_REGISTER || route == ROUTE_LOGIN { return .Reply(open_account(site, gate, req, route)?) }
-
     let token = http.Cookie.get(req.header("Cookie") ?? "", COOKIE) ?? ""
     let known = blood_chat.auth.who(token)?
+    if route == ROUTE_REGISTER || route == ROUTE_LOGIN {
+        let res = open_account(site, gate, req, route)?
+        // The new cookie replaces the old one, so nobody could log that session out any more. Its tabs
+        // have to go too, or they would come back as the person who has just logged in.
+        if res.status < 300 && known is .Some(_) { let _ = end_session(gate, inbox, bell, token)? }
+        return .Reply(move res)
+    }
     if route == ROUTE_LOGOUT {
-        if known is .Some(_) {
-            let group = blood_chat.auth.session_group(token)
-            gate.with_mutex { mut g => g.withdraw(group) }
-            // Before the session goes, so a hub too busy to hear about it leaves the user able to retry.
-            if !post(inbox, bell, blood_chat.hub.Mail.close(group, CLOSE_SESSION_OVER)) {
-                return .Reply(refuse(503, "busy", "try again in a moment"))
-            }
-            blood_chat.auth.logout(token)?
+        if known is .Some(_) && !end_session(gate, inbox, bell, token)? {
+            return .Reply(refuse(503, "busy", "try again in a moment"))
         }
         return .Reply(set_cookie(http.Response.no_content(), site, "", 0))
     }
@@ -237,6 +236,19 @@ priv fn respond(
     }
     if route == ROUTE_WS { return .Upgrade { user_id: user.id, group: blood_chat.auth.session_group(token), expires_at: user.expires_at } }
     .Reply(private(http.Response.json(200, UserView { id: user.id, username: user.username })))
+}
+
+/// Ends a session and its connections. Answers false, with nothing changed for good, when the hub is
+/// too busy to hear about it.
+priv fn end_session(gate: Shared<Mutex<Gate>>, inbox: std.sync.Channel<blood_chat.hub.Mail>, bell: std.sys.Waker, token: str) -> bool
+    needs { sql.Db, std.sys.Net } fails { sql.Error }
+{
+    let group = blood_chat.auth.session_group(token)
+    gate.with_mutex { mut g => g.withdraw(group) }
+    // Before the session goes, so that its owner can try again.
+    if !post(inbox, bell, blood_chat.hub.Mail.close(group, CLOSE_SESSION_OVER)) { return false }
+    blood_chat.auth.logout(token)?
+    true
 }
 
 /// Registers or logs in, and answers with the session cookie.
@@ -286,7 +298,8 @@ pub fn Gate.allows(mut g: Gate, registering: bool, name: str, address: str, now_
 
 /// Who to count a request against. This server listens on the loopback address only, so anyone from
 /// elsewhere comes through a proxy, which adds their address at the end of `X-Forwarded-For`. What
-/// stands before it is the client's own claim. One IPv6 customer has a whole /64 of addresses.
+/// stands before it is the client's own claim. One IPv6 customer has a whole /64 of addresses. Some
+/// proxies write an IPv4 address as an IPv6 one, `::ffff:203.0.113.9`, where that would be everybody.
 pub fn client_address(forwarded: Option<str>) -> str {
     let hops = (forwarded ?? "").split(",")
     let last = hops[hops.len() - 1].trim()
@@ -295,6 +308,9 @@ pub fn client_address(forwarded: Option<str>) -> str {
         .V4(_) => ip.text()
         .V6(v6) => {
             let octets = v6.octets()
+            if octets[0..12] == [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xff, 0xff] {
+                return "${octets[12]}.${octets[13]}.${octets[14]}.${octets[15]}"
+            }
             for i in 8..16 { octets[i] = 0 }
             std.sys.Ipv6Addr.from_octets(octets).text()
         }

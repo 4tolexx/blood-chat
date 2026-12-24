@@ -60,6 +60,7 @@ sqlite3 /var/lib/blood-chat/chat.db ".backup 'chat-backup.db'"
 | What | Limit |
 |---|---|
 | Message | 4 KiB |
+| Everything one person has sent | 1 GB, about 3 million short messages |
 | Connections of one person | 20 |
 | Frames from one connection | 500 at once, then 20 a second. More are read later, not lost |
 | Logins to one name | 5 a minute from one address, 30 from all |

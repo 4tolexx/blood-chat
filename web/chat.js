@@ -1,5 +1,6 @@
 // The connection and the conversations, as PROTOCOL.md describes them. Knows nothing about the page.
 
+const OUTBOX = "outbox:";
 const REPLY_MS = 10_000;
 const MAX_WAIT_MS = 30_000;
 const RETRY_MS = 1_500;
@@ -11,7 +12,10 @@ const TYPING_EVERY_MS = 3_000;
 const TYPING_SHOWN_MS = 5_000;
 
 export class Chat {
-  /** `changed` runs after anything a person could see has changed, `ended` when the session is over. */
+  /**
+   * `changed` runs after anything a person could see has changed. `ended` runs when the session is over
+   * and gets the number of messages still unsent, which wait in this tab until `me` logs in here again.
+   */
   constructor(me, { changed, ended }) {
     this.me = me;
     this.changed = changed;
@@ -39,6 +43,8 @@ export class Chat {
     this.lastId = 0;
     this.failures = 0;
     this.stopped = false;
+    // What an earlier person in this tab left unsent is not for this one to find.
+    clear(sessionStorage, (key) => key.startsWith(OUTBOX) && key !== this.outboxKey());
     for (const { clientId, to, body } of load(sessionStorage, this.outboxKey()) ?? []) this.queue(clientId, to, body);
     this.heardAt = 0;
     this.heartbeat = setInterval(() => { if (this.live && Date.now() - this.heardAt > QUIET_MS) this.wake(); }, QUIET_MS / 4);
@@ -88,7 +94,7 @@ export class Chat {
   /** Leaves nothing about this person's conversations in the browser. */
   forget() {
     this.stop();
-    sessionStorage.removeItem(this.outboxKey());
+    clear(sessionStorage, (key) => key.startsWith(OUTBOX));
   }
 
   stop() {
@@ -103,15 +109,14 @@ export class Chat {
   async connect() {
     clearTimeout(this.reconnect);
     if (this.socket || this.checking || this.stopped) return;
-    if (this.failures) {
-      // A browser doesn't say why a WebSocket was refused, so ask whether we are still logged in.
-      this.checking = true;
-      const status = await fetch("/me").then((r) => r.status, () => 0);
-      this.checking = false;
-      if (this.stopped) return;
-      if (status === 401) return this.end();
-      if (status !== 200) return this.retry();
-    }
+    // The browser sends whatever session it has now, and another tab may have logged in as someone
+    // else since. It also doesn't say why it refused a WebSocket. So ask first who we are.
+    this.checking = true;
+    const { status, name } = await whoAmI();
+    this.checking = false;
+    if (this.stopped) return;
+    if (status === 401 || (name && name !== this.me)) return this.end();
+    if (!name) return this.retry();
     const socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
     this.socket = socket;
     this.expectReply();
@@ -155,8 +160,10 @@ export class Chat {
   }
 
   end() {
-    this.forget();
-    this.ended();
+    const unsent = this.outbox.size;
+    if (unsent) this.stop();
+    else this.forget();
+    this.ended(unsent);
   }
 
   /** A connection can be dead without the browser noticing, so silence after a request ends it. */
@@ -297,13 +304,25 @@ export class Chat {
     talk.splice(i, 0, m);
   }
 
-  outboxKey() { return `outbox:${this.me}`; }
+  outboxKey() { return OUTBOX + this.me; }
   saveOutbox() {
     save(sessionStorage, this.outboxKey(), [...this.outbox.values()].map(({ clientId, to, body }) => ({ clientId, to, body })));
   }
 }
 
+/** Who the server says we are. `name` is missing unless someone is logged in, and `status` 0 without an answer. */
+async function whoAmI() {
+  try {
+    const r = await fetch("/me", { signal: AbortSignal.timeout(REPLY_MS) });
+    return { status: r.status, name: r.ok ? (await r.json()).username : undefined };
+  } catch { return { status: 0 }; }
+}
+
 // Storage can be full, switched off or damaged. The chat works without it.
+function clear(storage, matches) {
+  try { for (const key of Object.keys(storage)) if (matches(key)) storage.removeItem(key); } catch { /* see above */ }
+}
+
 function load(storage, key) {
   try { return JSON.parse(storage.getItem(key)); } catch { return null; }
 }

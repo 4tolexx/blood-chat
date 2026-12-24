@@ -232,7 +232,7 @@ priv fn turn(mut r: Real, events: Vec<blood_chat.hub.Event>, db_fails: bool) {
             read: if r.read && !ada { 1 } else { 0 },
             read_by_peer: if r.read && ada { 1 } else { 0 },
         }
-        let page = blood_chat.store.Page { username: if ada { "ada" } else { "ben" }, messages: [], peers: [peer] }
+        let page = blood_chat.store.Page { username: if ada { "ada" } else { "ben" }, messages: [], peers: [peer], wrote: if ada { [2] } else if r.replied { [1] } else { [] } }
         r.hub.synced(s, if db_fails { .None } else { .Some(page) }, mut out)
     }
     for s in out {

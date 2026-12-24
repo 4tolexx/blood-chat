@@ -8,7 +8,7 @@ test "a user's last connection to close leaves nothing behind" {
     let _ = h.take([.Closed { conn: phone }])
     assert h.users.lookup(7) == .Some([laptop])
     let _ = h.take([.Closed { conn: laptop }, .Closed { conn: laptop }])
-    assert h.users.len() == 0 && h.seats.len() == 0 && h.online.len() == 0
+    assert h.users.len() == 0 && h.seats.len() == 0 && h.online.len() == 0 && h.names.len() == 0
 }
 
 test "a page stops early when its messages are large, and asks for more" {
@@ -18,8 +18,27 @@ test "a page stops early when its messages are large, and asks for more" {
     let rows: Vec<blood_chat.store.Message> = []
     for id in 1..=40 { rows.push(blood_chat.store.Message { id: id.to_i64(), sender: "ada", recipient: "ben", body: "x".repeat(4096), created_at: 0 }) }
     let out: Vec<blood_chat.hub.Send> = []
-    h.synced(Sync { conn, user_id: 7, after_id: 0 }, .Some(blood_chat.store.Page { username: "ben", messages: rows, peers: [] }), mut out)
+    h.synced(Sync { conn, user_id: 7, after_id: 0 }, .Some(blood_chat.store.Page { username: "ben", messages: rows, peers: [], wrote: [] }), mut out)
     assert out.len() == 17
     assert out[16].text == "{\"type\":\"sync_done\",\"last_id\":16,\"more\":true}"
     assert !h.is_live(conn)
+}
+
+/// Catches up, with a history too long for its page to mention any conversation.
+priv fn arrives(mut h: Hub, slot: u64, user_id: i64, username: str, wrote: Vec<i64>) -> Vec<blood_chat.hub.Send> {
+    let conn = blood_chat.hub.ConnId { slot, serial: slot }
+    let _ = h.take([.Opened { conn, owner: user_id }])
+    let out: Vec<blood_chat.hub.Send> = []
+    h.synced(Sync { conn, user_id, after_id: 0 }, .Some(blood_chat.store.Page { username: username.clone(), messages: [], peers: [], wrote: wrote.clone() }), mut out)
+    out
+}
+
+test "a change of presence reaches everyone who shares it, listed at the start or not" {
+    let h = Hub.new(PAGE_ROWS)
+    let _ = arrives(mut h, 1, 1, "ada", [2, 3])
+    let _ = arrives(mut h, 3, 3, "cy", [])
+    let ben = arrives(mut h, 2, 2, "ben", [1])
+    assert ben[0] == blood_chat.hub.Send { to: [blood_chat.hub.ConnId { slot: 1, serial: 1 }], text: "{\"type\":\"presence\",\"user\":\"ben\",\"online\":true}" }
+    let gone = h.take([.Closed { conn: blood_chat.hub.ConnId { slot: 1, serial: 1 } }]).out
+    assert gone == [blood_chat.hub.Send { to: [blood_chat.hub.ConnId { slot: 2, serial: 2 }], text: "{\"type\":\"presence\",\"user\":\"ada\",\"online\":false}" }]
 }

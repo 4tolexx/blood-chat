@@ -14,6 +14,8 @@ Bodies are JSON and need `Content-Type: application/json`.
 | `GET /me` | none | 200, `{"id","username"}` |
 
 - The session is a cookie named `session`. It lasts 30 days.
+- Logging in or registering with the cookie of a running session ends that session, as `POST /logout` does. So a browser holds one session at a time.
+- A client that reconnects with a stored cookie should ask `GET /me` first whether it is still the same person: another tab may have changed the cookie.
 - A username is 3 to 32 letters, digits or underscores. Case is ignored, and the server always answers in lowercase.
 - A password is 8 to 256 bytes.
 - Failures are `{"code","message"}`: 400 `bad_request`, 401 `wrong_login` or `not_logged_in`, 403 `bad_origin`, 409 `username_taken`, 415 `not_json`, 422 `bad_username` or `bad_password`, 429 `too_many_attempts` with `Retry-After` in seconds, 500 `server_error`, 503 `busy`.
@@ -72,7 +74,7 @@ Status passes only between two people who have **both written to each other**. U
 
 **Typing.** Send `typing{to}` when the person starts to write, and again every 3 seconds while they go on. It is never answered or stored. On `typing{from}`, show that `from` is writing for 5 seconds, or until a `message` from them arrives.
 
-**Catching up.** Just before a `sync_done` where `more` is false, the server sends the status as it stands: your own read positions, and for everyone you share status with, theirs and their `presence`. A position that is not mentioned is 0. After that, changes arrive as they happen. This covers up to 500 conversations, those with the newest read messages first.
+**Catching up.** Just before a `sync_done` where `more` is false, the server sends the status as it stands: your own read positions, and for everyone you share status with, theirs and their `presence`. A position that is not mentioned is 0. After that, changes arrive as they happen. The first list covers up to 500 conversations, those with the newest read messages first. Later changes reach everyone they concern.
 
 When your connection ends, you no longer know who is online.
 
@@ -86,6 +88,7 @@ An `error` never closes the connection. `client_id` is present when the error is
 | `bad_client_id` | `client_id` is empty or too long |
 | `bad_body` | `body` is empty or too long |
 | `no_such_user` | Nobody has the username in `to` |
+| `storage_full` | The sender's messages take up all the space one person may have. Sending again doesn't help |
 | `no_such_message` | `up_to` is not a message that `from` sent to you |
 | `try_again` | The server could not store or read just now. Send the same request again, a `send` with the same `client_id` |
 | `slow_down` | A second `sync` arrived before the first was answered |
@@ -94,6 +97,7 @@ An `error` never closes the connection. `client_id` is present when the error is
 
 - **Silence.** The server sends a WebSocket ping after 30 seconds without a word, and drops the connection after 60. WebSocket libraries answer pings by themselves. Most of them don't show pings to the client, so a client that has heard nothing for a minute should send a `sync` to see whether its connection still works.
 - **Speed.** One connection may send 500 frames at once and 20 a second in the long run. The server reads anything beyond that later. Nothing is lost, but answers take longer.
+- **Storage.** The messages one person has sent may take 1 GB, each counted as its text and 200 bytes more. After that a `send` gets `storage_full`. A resend of a stored message still gets its `ack`.
 - **Connections.** One person may have 20 at a time. More are closed with 1013.
 
 ### Closing
