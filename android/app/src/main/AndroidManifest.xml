@@ -5,6 +5,7 @@
 
     <!-- Nothing is backed up: the server has the messages, and the recovery key opens the account. -->
     <application
+        android:name=".BloodChat"
         android:allowBackup="false"
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:fullBackupContent="false"

@@ -1,4 +1,67 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- The words of the web page, unless they speak of a page or a browser. -->
 <resources>
     <string name="app_name">Blood chat</string>
+    <string name="motto">Red goes out. Blue comes back.</string>
+
+    <string name="username">Username</string>
+    <string name="password">Password</string>
+    <string name="new_password">New password</string>
+    <string name="recovery_key">Recovery key</string>
+    <string name="show">Show</string>
+    <string name="hide">Hide</string>
+    <string name="log_in">Log in</string>
+    <string name="create_account">Create account</string>
+    <string name="set_new_password">Set new password</string>
+    <string name="new_here">New here?</string>
+    <string name="have_account">Already have an account?</string>
+    <string name="remembered">Remembered it?</string>
+    <string name="create_an_account">Create an account</string>
+    <string name="forgot">Forgot your password?</string>
+    <string name="hint_register">Use 3 to 32 letters, digits or underscores for the name, and at least 8 characters for the password.</string>
+    <string name="hint_recover">Use at least 8 characters for the new password.</string>
+
+    <string name="wrong_login">That username and password don’t match.</string>
+    <string name="username_taken">That username is taken. Choose another.</string>
+    <string name="bad_username">Use 3 to 32 letters, digits or underscores for the username.</string>
+    <string name="short_password">Use at least 8 characters for the password.</string>
+    <string name="bad_recovery_key">A recovery key has 8 groups of 4 letters and digits. Check that you have all of it.</string>
+    <string name="wrong_recovery">That username and recovery key don’t match.</string>
+    <string name="too_many_attempts">Too many attempts. Wait a minute, then try again.</string>
+    <string name="offline">Can’t reach the server. Check your connection and try again.</string>
+    <string name="logged_out">You are logged out. Log in again.</string>
+    <string name="bad_server">The server’s answer doesn’t fit your account, so we stopped to keep your keys safe. Nothing was changed. Try again later.</string>
+    <string name="server_error">Something went wrong on the server. Try again.</string>
+    <string name="app_error">Something went wrong in this app. Try again.</string>
+
+    <string name="your_recovery_key">Your recovery key</string>
+    <string name="recovery_why">If you forget your password, this key is the only way back into your account. Write it down or put it in your password manager. You won’t see it again.</string>
+    <string name="recovery_hidden">Hidden. Make sure nobody is looking over your shoulder.</string>
+    <string name="show_key">Show the key</string>
+    <string name="hide_key">Hide the key</string>
+    <string name="copy_key">Copy the key</string>
+    <string name="copied">Copied</string>
+    <string name="save_file">Save as a file</string>
+    <string name="saved_file">Saved</string>
+    <string name="not_saved_file">Couldn’t save the file. Write the key down instead.</string>
+    <string name="copy_warning">Other apps may be able to read what you copy.</string>
+    <string name="last_group">Type its last 4 characters, to show that you have it</string>
+    <string name="wrong_group">Those aren’t the last 4 characters of the key above.</string>
+    <string name="have_saved">I have saved it</string>
+    <string name="cancel">Cancel</string>
+    <string name="key_file_name">blood-chat-recovery-key.txt</string>
+    <string name="key_file">Blood chat recovery key for %1$s\n\n%2$s\n\nIt opens your account without your password. Keep it where only you can find it.\n</string>
+
+    <string name="your_account">Your account</string>
+    <string name="current_password">Current password</string>
+    <string name="change_password">Change password</string>
+    <string name="save_new_password">Save new password</string>
+    <string name="new_recovery_key">Make a new recovery key</string>
+    <string name="new_recovery_why">Lost your recovery key? Make a new one with your current password. The old one stops working.</string>
+    <string name="make_key">Make the key</string>
+    <string name="wrong_current">That isn’t your current password.</string>
+    <string name="password_changed">Your password is changed. You are logged out everywhere else.</string>
+    <string name="recovery_changed">Your new recovery key works from now on.</string>
+    <string name="log_out">Log out</string>
+    <string name="log_out_failed">Couldn’t log out. Try again.</string>
 </resources>

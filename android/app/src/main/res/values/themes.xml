@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Only what is seen before the first screen is drawn. The rest is in ui/Theme.kt. -->
 <resources>
-    <style name="Theme.BloodChat" parent="android:Theme.Material.Light.NoActionBar" />
+    <style name="Theme.BloodChat" parent="android:Theme.Material.Light.NoActionBar">
+        <item name="android:windowBackground">@color/ground</item>
+    </style>
 </resources>
