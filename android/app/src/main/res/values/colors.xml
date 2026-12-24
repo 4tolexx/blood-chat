@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- For the icon only. The screens take theirs from ui/Theme.kt. -->
+<resources>
+    <color name="artery">#c8102e</color>
+    <color name="vein">#2f3e9e</color>
+    <color name="icon_ground">#ffffff</color>
+</resources>

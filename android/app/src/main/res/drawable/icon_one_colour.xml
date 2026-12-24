@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- web/icon.svg, in one colour, for people who tint their icons. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <group
+        android:scaleX="2"
+        android:scaleY="2"
+        android:translateX="25"
+        android:translateY="22">
+        <path
+            android:pathData="M5,10h13a6,6 0,0 1,6 6"
+            android:strokeWidth="7"
+            android:strokeColor="#fff"
+            android:strokeLineCap="round" />
+        <path
+            android:pathData="M24,16a6,6 0,0 1,-6 6H5"
+            android:strokeWidth="7"
+            android:strokeColor="#fff"
+            android:strokeLineCap="round" />
+    </group>
+</vector>
