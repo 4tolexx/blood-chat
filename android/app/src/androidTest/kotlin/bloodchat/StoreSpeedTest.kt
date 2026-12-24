@@ -44,6 +44,6 @@ class StoreSpeedTest {
                     assertTrue("$plan", plan.any { "messages_conversation_id" in it } && plan.none { Regex("SCAN (TABLE )?(messages|m|u|l)\\b").containsMatchIn(it) })
                 }
             }
-        } finally { store.close(); RoomStore.open(context, "nobody").forgetAllButOutbox() }
+        } finally { store.close(); RoomStore.open(context, "nobody").forget(outboxToo = true) }
     }
 }

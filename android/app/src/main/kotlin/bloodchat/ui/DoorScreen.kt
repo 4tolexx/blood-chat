@@ -32,7 +32,7 @@ import bloodchat.R
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun DoorScreen(model: DoorModel) {
+fun DoorScreen(model: DoorModel, notice: String? = null) {
     val shown = model.shown
     if (shown != null) return RecoveryKeyScreen(shown)
     val p = LocalPalette.current
@@ -64,7 +64,7 @@ fun DoorScreen(model: DoorModel) {
                 if (model.doing != Doing.LogIn) {
                     Text(stringResource(if (model.doing == Doing.Register) R.string.hint_register else R.string.hint_recover), Modifier.padding(top = 10.dp), color = p.quiet, style = type.small)
                 }
-                Problem(model.error?.let { stringResource(it) }, Modifier.padding(top = 14.dp))
+                Problem(model.error?.let { stringResource(it) } ?: notice?.takeIf { model.doing == Doing.LogIn }, Modifier.padding(top = 14.dp))
                 Spacer(Modifier.height(22.dp))
                 Solid(
                     stringResource(when (model.doing) { Doing.LogIn -> R.string.log_in; Doing.Register -> R.string.create_account; Doing.Recover -> R.string.set_new_password }),

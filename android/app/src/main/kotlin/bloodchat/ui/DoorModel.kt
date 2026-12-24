@@ -12,6 +12,7 @@ import androidx.lifecycle.viewModelScope
 import bloodchat.App
 import bloodchat.R
 import bloodchat.Refused
+import bloodchat.Session
 import bloodchat.cleanName
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -85,6 +86,7 @@ class DoorModel(private val app: App) : Asking() {
             Doing.Recover -> app.account.recover(name, recoveryKey.written, password, show)
         }
         if (user != null) {
+            this.name.clearText()
             this.password.clearText()
             recoveryKey.clearText()
             doing = Doing.LogIn
@@ -96,7 +98,7 @@ class DoorModel(private val app: App) : Asking() {
 enum class Changing { Nothing, Password, Recovery }
 
 /** Changing the ways in, and leaving. */
-class AccountModel(private val app: App) : Asking() {
+class AccountModel(private val app: App, private val session: Session) : Asking() {
     var changing by mutableStateOf(Changing.Nothing)
         private set
     val current = TextFieldState()
@@ -126,8 +128,14 @@ class AccountModel(private val app: App) : Asking() {
         }
     }
 
-    fun logOut() = ask({ if (it is Refused) R.string.log_out_failed else problem(it) }) {
-        app.account.logOut()
-        app.look()
+    /** Some messages aren't sent yet, and would be lost. */
+    var doubting by mutableStateOf(false)
+        private set
+
+    fun logOut(sure: Boolean = false) = ask({ if (it is Refused) R.string.log_out_failed else problem(it) }) {
+        doubting = !sure && session.store.outbox().isNotEmpty()
+        if (!doubting) app.logOut()
     }
+
+    fun stay() { doubting = false }
 }

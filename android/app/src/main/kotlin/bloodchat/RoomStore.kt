@@ -64,7 +64,7 @@ class RoomStore private constructor(private val context: Context, private val me
 
     /** The newest `limit` messages with `peer`, oldest first, and after them everything unsent. */
     fun lines(peer: String, limit: Int): Flow<List<Line>> = looking({ talks.newest(peer, limit) }) { stored, waiting ->
-        stored.asReversed().map { Line.Stored(it.id, it.body, it.at, it.mine) } +
+        stored.asReversed().map { Line.Stored(it.id, it.body, it.at, it.mine, it.clientId) } +
             waiting.filter { it.peer == peer }.map { Line.Waiting(it.clientId, it.body, it.at, it.failed) }
     }
 
@@ -72,13 +72,13 @@ class RoomStore private constructor(private val context: Context, private val me
 
     fun close() { messages.close(); outbox.close() }
 
-    /** Closes the store and deletes the messages. What wasn't sent waits for the same person. */
-    suspend fun forgetAllButOutbox() {
-        val waits = unsent.all().isNotEmpty()
+    /** Takes a refused message away. */
+    suspend fun remove(clientId: String) = unsent.removeRefused(clientId)
+
+    /** Closes the store and deletes the messages. What wasn't sent can wait for the same person. */
+    suspend fun forget(outboxToo: Boolean) {
         close()
-        withContext(Dispatchers.IO) {
-            context.deleteAll { it.startsWith(MESSAGES) || (!waits && it.startsWith(OUTBOX)) }
-        }
+        withContext(Dispatchers.IO) { context.deleteAll { it.startsWith(MESSAGES) || (outboxToo && it.startsWith(OUTBOX)) } }
     }
 
     companion object {
@@ -92,6 +92,8 @@ class RoomStore private constructor(private val context: Context, private val me
             store.talks.forgetLanded()
             return store
         }
+
+        suspend fun deleteMessages(context: Context) = withContext(Dispatchers.IO) { context.deleteAll { it.startsWith(MESSAGES) } }
 
         private fun Context.deleteAll(which: (String) -> Boolean) {
             val folder: File = getDatabasePath("any").parentFile ?: return

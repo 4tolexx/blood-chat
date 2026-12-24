@@ -4,14 +4,35 @@ import android.app.Application
 import android.content.Context
 import androidx.test.platform.app.InstrumentationRegistry
 import androidx.test.runner.AndroidJUnitRunner
+import java.io.IOException
+import java.net.InetAddress
+import java.net.Socket
+import java.util.concurrent.CopyOnWriteArrayList
+import javax.net.SocketFactory
 import kotlin.random.Random
+import kotlinx.coroutines.runBlocking
 import okhttp3.OkHttpClient
 
-/** The app as it is, but each request comes from another address, because the server limits what one may do. */
+/** Each request comes from another address, because the server limits what one may do. */
+fun OkHttpClient.fromAnywhere(): OkHttpClient = newBuilder().addInterceptor {
+    it.proceed(it.request().newBuilder().header("X-Forwarded-For", "10." + List(3) { Random.nextInt(256) }.joinToString(".")).build())
+}.build()
+
+/** The app's network, which can be gone. `adb reverse` works without one, so turning off the phone's doesn't help. */
+object Network : SocketFactory() {
+    private val open = CopyOnWriteArrayList<Socket>()
+    @Volatile var down = false
+        set(value) { field = value; if (value) { open.forEach { it.close() }; open.clear() } }
+
+    override fun createSocket(): Socket { if (down) throw IOException("no network"); return Socket().also { open += it } }
+    override fun createSocket(host: String, port: Int): Socket = throw UnsupportedOperationException()
+    override fun createSocket(host: String, port: Int, from: InetAddress, fromPort: Int): Socket = throw UnsupportedOperationException()
+    override fun createSocket(host: InetAddress, port: Int): Socket = throw UnsupportedOperationException()
+    override fun createSocket(host: InetAddress, port: Int, from: InetAddress, fromPort: Int): Socket = throw UnsupportedOperationException()
+}
+
 class TestApplication : BloodChat() {
-    override fun client(): OkHttpClient = super.client().newBuilder().addInterceptor {
-        it.proceed(it.request().newBuilder().header("X-Forwarded-For", "10." + List(3) { Random.nextInt(256) }.joinToString(".")).build())
-    }.build()
+    override fun client(): OkHttpClient = super.client().newBuilder().socketFactory(Network).build().fromAnywhere()
 }
 
 class TestRunner : AndroidJUnitRunner() {
@@ -20,5 +41,8 @@ class TestRunner : AndroidJUnitRunner() {
 }
 
 val app: App get() = (InstrumentationRegistry.getInstrumentation().targetContext.applicationContext as BloodChat).app
+
+/** The phone as it comes out of the box. */
+fun startFresh() = runBlocking { Network.down = false; app.vault.erase(); app.look() }
 
 fun someName() = "t" + List(16) { "abcdefghijklmnopqrstuvwxyz0123456789".random() }.joinToString("")

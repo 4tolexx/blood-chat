@@ -64,4 +64,45 @@
     <string name="recovery_changed">Your new recovery key works from now on.</string>
     <string name="log_out">Log out</string>
     <string name="log_out_failed">Couldn’t log out. Try again.</string>
+    <string name="lose_unsent">Some messages haven’t been sent yet. Log out and lose them?</string>
+    <plurals name="ended_unsent">
+        <item quantity="one">You were logged out before a message was sent. Log in as %2$s on this phone to send it.</item>
+        <item quantity="other">You were logged out before %1$d messages were sent. Log in as %2$s on this phone to send them.</item>
+    </plurals>
+    <string name="not_opened">Can’t open your messages on this phone. It may be out of space.</string>
+    <string name="try_again">Try again</string>
+
+    <string name="account">Account</string>
+    <string name="write_to">Write to</string>
+    <string name="their_username">Their username</string>
+    <string name="open">Open</string>
+    <string name="bad_peer">A username is 3 to 32 letters, digits or underscores.</string>
+    <string name="no_talks">No conversations yet. Enter someone’s username above to write to them.</string>
+    <plurals name="unread">
+        <item quantity="one">%1$d unread</item>
+        <item quantity="other">%1$d unread</item>
+    </plurals>
+    <string name="you">You: %1$s</string>
+    <string name="they">%1$s: %2$s</string>
+    <string name="writing">Writing…</string>
+    <string name="online">Online</string>
+    <string name="offline_now">Offline</string>
+    <string name="connecting">Connecting…</string>
+    <string name="getting">Getting your messages…</string>
+    <string name="not_connected">Not connected. Trying again…</string>
+
+    <string name="back">Back</string>
+    <string name="message">Message</string>
+    <string name="send">Send</string>
+    <string name="empty_talk">Nothing here yet. Write the first message to %1$s.</string>
+    <string name="too_long">This is too long to send as one message. Split it up.</string>
+    <string name="not_stored">Couldn’t keep this message on the phone. Free some space, then send it again.</string>
+    <string name="today">Today</string>
+    <string name="yesterday">Yesterday</string>
+    <string name="sending">Sending…</string>
+    <string name="read_at">%1$s · Read</string>
+    <string name="not_sent_nobody">Not sent. Nobody here is called %1$s.</string>
+    <string name="not_sent_space">Not sent. You have used all your space on this server.</string>
+    <string name="not_sent">Not sent. The server refused this message.</string>
+    <string name="remove">Remove</string>
 </resources>

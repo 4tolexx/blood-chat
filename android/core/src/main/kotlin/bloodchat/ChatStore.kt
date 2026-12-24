@@ -47,6 +47,7 @@ sealed interface Line {
     val at: Long
     val mine: Boolean
 
-    data class Stored(val id: Long, override val body: String, override val at: Long, override val mine: Boolean) : Line
+    /** `clientId` is there when this screen may have shown the message as `Waiting` before. */
+    data class Stored(val id: Long, override val body: String, override val at: Long, override val mine: Boolean, val clientId: String? = null) : Line
     data class Waiting(val clientId: String, override val body: String, override val at: Long, val failed: String?) : Line { override val mine get() = true }
 }

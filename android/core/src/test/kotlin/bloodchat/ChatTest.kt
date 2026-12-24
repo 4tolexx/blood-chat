@@ -310,6 +310,21 @@ class ChatTest {
         assertEquals(0, p.ended)
     }
 
+    @Test fun `another network means a new connection at once`() = phone { p ->
+        p.live(); p.chat.send("ben", "hello"); p.after(0)
+        p.chat.moved(); p.after(0)
+        assertTrue("the old one leads nowhere", p.wires[0].closed)
+        assertEquals(2, p.wires.size)
+        p.open()
+        assertEquals(listOf("send", "sync"), p.wire.types())
+        // Also in the middle of a long wait, and only when we want a connection at all.
+        repeat(6) { p.lose() }; p.happens(LinkEvent.Closed(null))
+        val before = p.wires.size
+        p.chat.moved(); p.after(0); assertEquals(before + 1, p.wires.size)
+        assertEquals("the old network's failures don't count", 500, p.lose())
+        p.chat.stop(); p.chat.moved(); p.after(60_000); assertEquals(before + 2, p.wires.size)
+    }
+
     @Test fun `waking doesn't wait for the next try`() = phone { p ->
         p.start(); repeat(6) { p.lose() }
         p.happens(LinkEvent.Closed(null)); val before = p.wires.size

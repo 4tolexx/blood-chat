@@ -29,9 +29,13 @@ class Conversation(
 @Entity(tableName = "messages", indices = [Index("conversation_id", "id", "mine")])
 data class StoredMessage(@PrimaryKey val id: Long, @ColumnInfo(name = "conversation_id") val conversation: Long, val mine: Boolean, val body: String, val at: Long)
 
-/** Names of messages that are stored here and may still be in the outbox, because two files can't change at once. */
+/** Messages of ours that are stored here and may still be in the outbox, because two files can't change at once.
+    Until the app is opened again it also tells the screen that they are the ones it showed as unsent. */
 @Entity(tableName = "landed")
-class Landed(@PrimaryKey @ColumnInfo(name = "client_id") val clientId: String)
+class Landed(@PrimaryKey val id: Long, @ColumnInfo(name = "client_id") val clientId: String)
+
+/** A message for the screen. */
+class Newest(val id: Long, val mine: Boolean, val body: String, val at: Long, @ColumnInfo(name = "client_id") val clientId: String?)
 
 /** One row. */
 @Entity(tableName = "state")
@@ -61,7 +65,7 @@ abstract class TalksDao {
 
     @Transaction open suspend fun acked(peer: String, clientId: String, m: StoredMessage) {
         add(listOf(m.copy(conversation = conversation(peer))))
-        add(Landed(clientId))
+        add(Landed(m.id, clientId))
     }
 
     @Query("SELECT client_id FROM landed") abstract suspend fun landed(): List<String>
@@ -78,7 +82,7 @@ abstract class TalksDao {
     @Query(LATEST) abstract suspend fun latestFrom(peer: String): Long?
 
     @Query(TALKS) abstract suspend fun talks(): List<Talk>
-    @Query(LINES) abstract suspend fun newest(peer: String, limit: Int): List<StoredMessage>
+    @Query(LINES) abstract suspend fun newest(peer: String, limit: Int): List<Newest>
 
     companion object {
         const val TALKS = """
@@ -86,7 +90,9 @@ abstract class TalksDao {
                 (SELECT count(*) FROM messages u WHERE u.conversation_id = c.id AND u.id > c.read AND u.mine = 0) AS unread
             FROM conversations c CROSS JOIN messages m
             WHERE m.id = (SELECT max(l.id) FROM messages l WHERE l.conversation_id = c.id)"""
-        const val LINES = "SELECT * FROM messages WHERE conversation_id = (SELECT id FROM conversations WHERE peer = :peer) ORDER BY id DESC LIMIT :limit"
+        const val LINES = """
+            SELECT m.id, m.mine, m.body, m.at, l.client_id FROM messages m LEFT JOIN landed l ON l.id = m.id
+            WHERE m.conversation_id = (SELECT id FROM conversations WHERE peer = :peer) ORDER BY m.id DESC LIMIT :limit"""
         const val LATEST = "SELECT id FROM messages WHERE conversation_id = (SELECT id FROM conversations WHERE peer = :peer) AND mine = 0 ORDER BY id DESC LIMIT 1"
     }
 }
@@ -105,6 +111,7 @@ interface OutboxDao {
     @Query("SELECT * FROM outbox WHERE client_id = :clientId") suspend fun find(clientId: String): Outgoing?
     @Query("UPDATE outbox SET failed = :code WHERE client_id = :clientId") suspend fun refuse(clientId: String, code: String)
     @Query("DELETE FROM outbox WHERE client_id = :clientId") suspend fun remove(clientId: String)
+    @Query("DELETE FROM outbox WHERE client_id = :clientId AND failed IS NOT NULL") suspend fun removeRefused(clientId: String)
 }
 
 @Database(entities = [Outgoing::class], version = 1)

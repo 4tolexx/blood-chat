@@ -101,6 +101,9 @@ class Chat(
     /** Reconnects now if the connection is down, and finds out whether it only looks alive. */
     fun wake() = post { if (running) { if (link == null) connect() else if (connected && !syncing) sync() } }
 
+    /** The phone is on another network. A connection over the old one leads nowhere, so nobody waits for its end. */
+    fun moved() = post { if (running) { drop(); failures = 0; connect() } }
+
     fun stop() = post { halt() }
 
     /** Returns once the message is stored. From then on it will arrive, whatever happens to the app. */

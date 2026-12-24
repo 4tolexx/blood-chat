@@ -31,7 +31,6 @@ import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Before
-import org.junit.Rule
 import org.junit.Test
 import org.junit.runner.RunWith
 
@@ -39,56 +38,10 @@ private const val PASSWORD = "correct horse"
 
 /** Getting in, as a person does it, against the real server. */
 @RunWith(AndroidJUnit4::class)
-class DoorTest {
-    @get:Rule val screen = createEmptyComposeRule()
-    private lateinit var activity: ActivityScenario<MainActivity>
+class DoorTest : ScreenTest() {
     private val name = someName()
 
-    @Before fun open() { app.vault.erase(); app.look(); launch() }
-    @After fun close() { activity.close(); app.vault.erase() }
-
-    private fun launch() { activity = ActivityScenario.launch(MainActivity::class.java); see("Blood chat") }
-
-    private fun there(text: String) = screen.onAllNodes(hasText(text)).fetchSemanticsNodes().isNotEmpty()
-    private fun see(text: String) = await("“$text” is on the screen") { there(text) }
-    private fun gone(text: String) = await("“$text” is gone") { !there(text) }
-
-    /** Waits, and when it was for nothing says what was on the screen instead. */
-    private fun await(what: String, condition: () -> Boolean) = try { screen.waitUntil(what, 15_000, condition) } catch (e: ComposeTimeoutException) {
-        val texts = screen.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.Text)).fetchSemanticsNodes().map { it.config[SemanticsProperties.Text].joinToString("") }
-        throw AssertionError("Waited in vain until $what. On the screen: $texts", e)
-    }
-    private fun field(label: String): SemanticsNodeInteraction = screen.onNode(hasSetTextAction() and hasContentDescription(label))
-    /** Taps the field first, as a person does. Android 16 sometimes loses the request for the keyboard: see "Not
-        verified yet" in NOTES.md. That is logged and doesn't fail the test, which is about something else. */
-    private fun type(label: String, text: String) {
-        field(label).performScrollTo()
-        field(label).performClick()
-        try { screen.waitUntil("the keyboard is open", 3_000) { keyboard() } } catch (_: ComposeTimeoutException) { Log.w("DoorTest", "No keyboard came for “$label”") }
-        field(label).performTextReplacement(text)
-    }
-
-    private fun keyboard(): Boolean {
-        var open = false
-        activity.onActivity { open = ViewCompat.getRootWindowInsets(it.window.decorView)!!.isVisible(WindowInsetsCompat.Type.ime()) }
-        return open
-    }
-    private fun press(text: String) { still(text); screen.onNodeWithText(text).performClick() }
-
-    /** The keyboard moves the page when it comes and goes. A person taps what they see, so wait until it stands still. */
-    private fun still(text: String) {
-        val node = screen.onNodeWithText(text)
-        var last: Rect? = null
-        var same = 0
-        await("“$text” stands still") {
-            node.performScrollTo()
-            val now = node.fetchSemanticsNode().boundsInWindow
-            same = if (now == last && !now.isEmpty) same + 1 else 0
-            last = now
-            Thread.sleep(50)
-            same >= 4
-        }
-    }
+    @Before fun open() { launch(); see("Blood chat") }
 
     private fun keyOnScreen() = screen.onNodeWithTag("recovery key").fetchSemanticsNode().config[SemanticsProperties.ContentDescription].single()
 
@@ -111,7 +64,7 @@ class DoorTest {
         see("Your recovery key")
     }
 
-    private fun signUp(): String { startSignUp(); return shownKey().also { confirm(it); see("Log out") } }
+    private fun signUp(): String { startSignUp(); return shownKey().also { confirm(it); see("Account") } }
 
     private fun logIn(password: String) {
         type("Username", name)
@@ -128,27 +81,27 @@ class DoorTest {
     @Test fun signsUpLogsOutAndLogsIn() {
         signUp()
         see(name)
-        press("Log out")
+        logOut()
         see("New here?")
         assertNull(app.vault.session())
         logIn("not the password")
         see("That username and password don’t match.")
         logIn(PASSWORD)
-        see("Log out")
+        see("Account")
         assertEquals(name, app.vault.username())
     }
 
     @Test fun staysLoggedInAcrossARestart() {
         signUp()
         activity.close()
-        app.look()
-        launch0()
-        see("Log out")
+        runBlocking { app.look() }
+        launch()
+        see("Account")
     }
 
     @Test fun recoversWithTheKeyThatWasShown() {
         val key = signUp()
-        press("Log out")
+        logOut()
         see("New here?")
         press("Forgot your password?")
         type("Username", name)
@@ -158,11 +111,11 @@ class DoorTest {
         val fresh = shownKey()
         assertNotEquals(key, fresh)
         confirm(fresh)
-        see("Log out")
-        press("Log out")
+        see("Account")
+        logOut()
         see("New here?")
         logIn("a new password")
-        see("Log out")
+        see("Account")
     }
 
     @Test fun aWronglyCopiedKeyGoesNoFurther() {
@@ -185,13 +138,13 @@ class DoorTest {
         press("Show the key")
         assertEquals(key, keyOnScreen())
         confirm(key)
-        see("Log out")
+        see("Account")
     }
 
     @Test fun anAppThatEndsWhileTheKeyIsShownLeavesNoAccount() {
         startSignUp()
         activity.close()
-        launch()
+        launch(); see("Blood chat")
         assertNull(app.vault.session())
         // The name is still free, so nothing was made.
         runBlocking { assertNotNull(app.account.signUp(name, PASSWORD) { true }) }
@@ -203,7 +156,7 @@ class DoorTest {
         type("Type its last 4 characters, to show that you have it", key.takeLast(4))
         still("I have saved it")
         screen.onNodeWithText("I have saved it").performTouchInput { click(); click() }
-        see("Log out")
+        see("Account")
         assertEquals(name, app.vault.username())
         gone("That username is taken. Choose another.")
     }
@@ -219,6 +172,7 @@ class DoorTest {
 
     @Test fun changesThePasswordAndTheRecoveryKey() {
         val key = signUp()
+        press("Account")
         press("Change password")
         type("Current password", "not the password")
         type("New password", "a new password")
@@ -246,5 +200,5 @@ class DoorTest {
         }
     }
 
-    private fun launch0() { activity = ActivityScenario.launch(MainActivity::class.java); activity.moveToState(Lifecycle.State.RESUMED) }
+    private fun logOut() { press("Account"); press("Log out") }
 }

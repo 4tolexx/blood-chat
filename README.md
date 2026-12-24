@@ -1,9 +1,9 @@
 # Blood chat
 
-A person-to-person chat server and its web page, written in [Blood](https://github.com/anomalyco/blood). One program, one SQLite file, no other services.
+A person-to-person chat server and its web page, written in [Blood](https://github.com/anomalyco/blood), and an Android app. The server is one program with one SQLite file and needs no other services.
 
 - Accounts, one-to-one messages and saved history
-- The password never leaves the browser. A recovery key replaces a forgotten one
+- The password never leaves the browser or the phone. A recovery key replaces a forgotten one
 - Messages arrive once and in order, also after a lost connection or a crash of the server
 - Online, writing and read, shared only between people who have both written to each other
 - Several devices for one person
@@ -56,6 +56,27 @@ sqlite3 /var/lib/blood-chat/chat.db ".backup 'chat-backup.db'"
 
 **Updates.** Replace the program and `web/`, then restart. The database is brought up to date at startup. There is no way back to an older version except a backup. A database with accounts from before 24 December 2026 can't be brought up to date, because the server never had what the new accounts need. The server refuses to start with one and leaves it as it was.
 
+## The Android app
+
+It does what the page does, on Android 8 and later. Messages stay on the phone and can be read without a connection, and what is written without one is sent later. There are no notifications yet: messages arrive when the app is opened. It is tested in emulators only, not on a real phone.
+
+You need Java 17 or later, Rust with the targets `aarch64-linux-android`, `armv7-linux-androideabi` and `x86_64-linux-android`, and the Android SDK in `~/Android/Sdk` or where `ANDROID_HOME` says, with these packages:
+
+```sh
+sdkmanager "platform-tools" "emulator" "platforms;android-37.2" "ndk;28.2.13676358" "system-images;android-36;google_apis;x86_64"
+```
+
+With `./blood_chat` running, this starts an emulator and opens the app in it:
+
+```sh
+cd android
+./emulator.sh 36                                # without a window; prints its name
+adb -s emulator-5556 reverse tcp:3000 tcp:3000  # the test build looks for the server on localhost:3000
+./gradlew :app:installDebug
+```
+
+A build for other people needs a public address: `./gradlew :app:assembleRelease -Pserver=https://chat.example.com`. It isn't signed.
+
 ## Limits
 
 | What | Limit |
@@ -90,6 +111,8 @@ Only the hub thread touches live connections, so nothing needs a lock. It collec
 | `web/chat.js`, `web/app.js` | The connection and its state; what the page shows |
 | `web/keys.js`, `web/account.js` | What the browser makes of a password and a recovery key; signing up, logging in, recovering |
 | `client-crypto/` | The source of `web/argon2id.wasm`, in Rust, and the script that builds it. Only needed to change it |
+| `android/core/` | The Android app without its screens: keys, accounts, the connection, what is sent and when. Plain Kotlin, so its tests need no phone |
+| `android/app/` | Its screens, its database and the key store |
 | `docs/PLAN.md` | Decisions, measurements and what comes next |
 | `NOTES.md` | What we learned about Blood, and what is not verified |
 
@@ -108,6 +131,14 @@ It runs five kinds:
 - **`browser/run.mjs`** drives the page in Chrome, with two people.
 
 `bench/load.mjs` measures a running server.
+
+The Android app has a check of its own, so that work on the server needs no Android tools:
+
+```sh
+android/check.sh      # about six minutes on a current Android; android/check.sh 26 on the oldest
+```
+
+It starts an emulator if none is running, and installs the app there from scratch. Besides its own tests it runs `android/whole.mjs`, which uses the app from outside like a person: it kills the app five times and the server twice during 100 messages, and then looks for the password, the keys and the cookie in the app's files and in the log.
 
 To add a kind of message: add it to `PROTOCOL.md`, then to the enums in `src/protocol.blood`. The compiler then points at the places in `src/hub.blood` that have to handle it. To change the database, add a migration to `src/store.blood` and never edit an old one. Before relying on a new SQL statement, time it on a large table: Blood's SQLite plans some of them badly, and `NOTES.md` says which.
 

@@ -76,6 +76,7 @@ fun Field(
     holds: ContentType? = null,
     style: TextStyle = LocalType.current.body,
     problem: String? = null,
+    hint: String? = null,
 ) {
     val p = LocalPalette.current
     var revealed by remember { mutableStateOf(false) }
@@ -87,7 +88,7 @@ fun Field(
     }
     val colors = OutlinedTextFieldDefaults.colors(
         focusedContainerColor = p.surface, unfocusedContainerColor = p.surface, disabledContainerColor = p.surface, errorContainerColor = p.surface,
-        focusedBorderColor = p.ink, unfocusedBorderColor = p.line, disabledBorderColor = p.line, errorBorderColor = p.alarm,
+        focusedBorderColor = p.ink, unfocusedBorderColor = p.quiet, disabledBorderColor = p.line, errorBorderColor = p.alarm,
         cursorColor = p.ink, disabledTextColor = p.quiet,
     )
     // Without something to do, the keyboard does what its key says, such as going to the next field.
@@ -104,7 +105,7 @@ fun Field(
         } else {
             OutlinedTextField(
                 state, described, enabled = enabled, textStyle = style, isError = problem != null, shape = Corner, colors = colors,
-                keyboardOptions = options, onKeyboardAction = action, lineLimits = TextFieldLineLimits.SingleLine,
+                placeholder = hint?.let { { Text(it, color = p.quiet) } }, keyboardOptions = options, onKeyboardAction = action, lineLimits = TextFieldLineLimits.SingleLine,
             )
         }
     }
@@ -112,15 +113,16 @@ fun Field(
 
 /** What the screen is for. While it works, it can't be pressed again. */
 @Composable
-fun Solid(text: String, press: () -> Unit, modifier: Modifier = Modifier, busy: Boolean = false, enabled: Boolean = true) {
+fun Solid(text: String, press: () -> Unit, modifier: Modifier = Modifier, busy: Boolean = false, enabled: Boolean = true, wide: Boolean = true) {
     val p = LocalPalette.current
     Button(
         onClick = press,
-        modifier = modifier.fillMaxWidth().heightIn(min = 54.dp),
+        modifier = (if (wide) modifier.fillMaxWidth() else modifier).heightIn(min = 56.dp),
         enabled = enabled && !busy,
         shape = Corner,
         colors = ButtonDefaults.buttonColors(p.ink, p.ground, if (busy) p.ink else p.line, if (busy) p.ground else p.quiet),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 12.dp),
+        // As high as a field beside it, whatever the size of the type.
+        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
     ) {
         if (busy) CircularProgressIndicator(Modifier.size(22.dp).testTag("busy"), color = p.ground, strokeWidth = 2.5.dp)
         else Text(text, style = LocalType.current.head)

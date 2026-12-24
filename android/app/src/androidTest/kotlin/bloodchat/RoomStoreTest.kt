@@ -93,14 +93,28 @@ class RoomStoreTest : StoreContract() {
     @Test fun loggingOutKeepsOnlyWhatWasNotSent() = runBlocking {
         val store = open()
         store.arrived(listOf(theirs(3)), 3); store.queue(waiting("a"))
-        store.forgetAllButOutbox()
+        store.forget(outboxToo = false)
         assertFalse("${files()}", files().any { it.name.startsWith("messages-") })
         val again = open()
         assertEquals(listOf(waiting("a")), again.outbox())
         assertEquals(0, again.syncedTo())
-        again.acked("a", 4, 40)
-        again.forgetAllButOutbox()
-        assertEquals("nothing waits, so nothing stays", emptyList<String>(), files().map { it.name })
+        again.forget(outboxToo = true)
+        assertEquals("nothing stays", emptyList<String>(), files().map { it.name })
+    }
+
+    @Test fun onlyARefusedMessageCanBeTakenAway() = runBlocking {
+        val store = open()
+        store.queue(waiting("a")); store.queue(waiting("b"))
+        store.refused("a", "no_such_user")
+        store.remove("a"); store.remove("b")
+        assertEquals(listOf(waiting("b")), unsent(store, "ben"))
+    }
+
+    @Test fun aSentMessageIsStillTheOneThatWaited() = runBlocking {
+        val store = open()
+        store.queue(waiting("a")); store.acked("a", 7, 70)
+        assertEquals(listOf(Line.Stored(7, "text of a", 70, true, "a")), lines(store, "ben"))
+        assertEquals("not after opening again", null, (lines(open(), "ben").single() as Line.Stored).clientId)
     }
 
     @Test fun talksAreSortedByTheirLastMessage() = runBlocking {
