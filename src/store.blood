@@ -60,36 +60,170 @@ priv const SPACE: str = """
         SELECT sender_id, sum(length(CAST(body AS BLOB)) + 200) FROM messages GROUP BY sender_id;
     """
 
+/// Passwords that never reach the server. A password from before can't be turned into one of these, so a
+/// database that has accounts is refused: the CHECK fails, and with it the whole migration.
+priv const KEYS: str = """
+    CREATE TABLE accounts_from_before_are_not_supported (n INTEGER CHECK (n = 0));
+    INSERT INTO accounts_from_before_are_not_supported SELECT count(*) FROM users;
+    DROP TABLE accounts_from_before_are_not_supported;
+    ALTER TABLE users DROP COLUMN password_hash;
+    ALTER TABLE users DROP COLUMN salt;
+    ALTER TABLE users ADD COLUMN key_version INTEGER NOT NULL DEFAULT 1;
+    CREATE TABLE passwords (
+        user_id INTEGER PRIMARY KEY REFERENCES users(id),
+        salt BLOB NOT NULL,
+        memory_kib INTEGER NOT NULL,
+        passes INTEGER NOT NULL,
+        secret_hash BLOB NOT NULL,
+        sealed_key BLOB NOT NULL
+    );
+    CREATE TABLE recovery_keys (
+        user_id INTEGER PRIMARY KEY REFERENCES users(id),
+        secret_hash BLOB NOT NULL,
+        sealed_key BLOB NOT NULL
+    );
+    CREATE TABLE server_secrets (
+        name TEXT PRIMARY KEY,
+        value BLOB NOT NULL
+    );
+    CREATE INDEX sessions_by_user ON sessions(user_id);
+    """
+
 @derive(sql.Row, Eq, Show)
 pub struct User {
     pub id: i64
     pub username: str
 }
 
-@derive(sql.Row)
-pub struct Credentials {
-    pub id: i64
-    pub password_hash: Vec<u8>
+/// What a password leaves with us. `sealed_key` is the account key, encrypted with a key that only the
+/// password gives. The hash is of the secret the password gives for logging in.
+@derive(Eq)
+pub struct Password {
     pub salt: Vec<u8>
+    pub memory_kib: i64
+    pub passes: i64
+    pub secret_hash: Vec<u8>
+    pub sealed_key: Vec<u8>
 }
 
-/// Brings the database up to date. Run once, before serving.
-pub fn migrate() needs { sql.Db } fails { sql.Error } {
-    let _ = sql.migrate([
+/// The same for a recovery key, which is random and needs no salt.
+@derive(Eq)
+pub struct Recovery {
+    pub secret_hash: Vec<u8>
+    pub sealed_key: Vec<u8>
+}
+
+@derive(sql.Row, Eq)
+pub struct PasswordRow {
+    pub user_id: i64
+    pub key_version: i64
+    pub salt: Vec<u8>
+    pub memory_kib: i64
+    pub passes: i64
+    pub secret_hash: Vec<u8>
+    pub sealed_key: Vec<u8>
+}
+
+@derive(sql.Row, Eq)
+pub struct RecoveryRow {
+    pub user_id: i64
+    pub key_version: i64
+    pub secret_hash: Vec<u8>
+    pub sealed_key: Vec<u8>
+}
+
+priv fn migrations() -> Vec<sql.Migration> {
+    [
         sql.Migration { version: 1, name: "accounts", up: ACCOUNTS },
         sql.Migration { version: 2, name: "messages", up: MESSAGES },
         sql.Migration { version: 3, name: "talks", up: TALKS },
         sql.Migration { version: 4, name: "space", up: SPACE },
-    ])?
+        sql.Migration { version: 5, name: "keys", up: KEYS },
+    ]
 }
 
-/// Adds a user and answers their id. Fails `UniqueViolation` when the name is taken.
-pub fn add_user(username: str, password_hash: Vec<u8>, salt: Vec<u8>, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
-    sql"INSERT INTO users(username, password_hash, salt, created_at) VALUES($username, $password_hash, $salt, $now_ms) RETURNING id".scalar<i64>()?
+/// Brings the database up to date. Run once, before serving.
+pub fn migrate() needs { sql.Db } fails { sql.Error } {
+    let all = migrations()
+    let _ = sql.migrate(all)?
 }
 
-pub fn credentials(username: str) -> Option<Credentials> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, password_hash, salt FROM users WHERE username = $username".query_opt<Credentials>()?
+/// The server's own secret called `name`. The first time, it becomes `fresh`.
+pub fn server_secret(name: str, fresh: Vec<u8>) -> Vec<u8> needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO server_secrets(name, value) VALUES($name, $fresh) ON CONFLICT(name) DO NOTHING".exec()?
+    sql"SELECT value FROM server_secrets WHERE name = $name".scalar<Vec<u8>>()?
+}
+
+/// Adds an account and answers its id. Fails `UniqueViolation` when the name is taken.
+pub fn add_account(username: str, password: Password, recovery: Recovery, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } {
+            let id = sql"INSERT INTO users(username, created_at) VALUES($username, $now_ms) RETURNING id".scalar<i64>()?
+            put_password(id, password)?
+            put_recovery(id, recovery)?
+            id
+        }
+    })?
+}
+
+pub fn has_user(username: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id FROM users WHERE username = $username".scalar_opt<i64>()? is .Some(_)
+}
+
+pub fn password_of(username: str) -> Option<PasswordRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT p.user_id, u.key_version, p.salt, p.memory_kib, p.passes, p.secret_hash, p.sealed_key FROM users u JOIN passwords p ON p.user_id = u.id WHERE u.username = $username".query_opt<PasswordRow>()?
+}
+
+pub fn recovery_of(username: str) -> Option<RecoveryRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT r.user_id, u.key_version, r.secret_hash, r.sealed_key FROM users u JOIN recovery_keys r ON r.user_id = u.id WHERE u.username = $username".query_opt<RecoveryRow>()?
+}
+
+/// Replaces the password, and ends every session but the one behind `keep`.
+pub fn change_password(user_id: i64, password: Password, keep: Vec<u8>) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } {
+            put_password(user_id, password)?
+            for s in sessions_of(user_id)? { if s.token_hash != keep { remove_session_row(s.id)? } }
+        }
+    })?
+}
+
+/// Replaces the password and the recovery key together, and ends every session.
+pub fn recover(user_id: i64, password: Password, recovery: Recovery) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } {
+            put_password(user_id, password)?
+            put_recovery(user_id, recovery)?
+            for s in sessions_of(user_id)? { remove_session_row(s.id)? }
+        }
+    })?
+}
+
+priv fn put_password(user_id: i64, p: Password) needs { sql.Db } fails { sql.Error } {
+    let salt = p.salt
+    let memory_kib = p.memory_kib
+    let passes = p.passes
+    let secret_hash = p.secret_hash
+    let sealed_key = p.sealed_key
+    let _ = sql"DELETE FROM passwords WHERE user_id = $user_id".exec()?
+    let _ = sql"INSERT INTO passwords(user_id, salt, memory_kib, passes, secret_hash, sealed_key) VALUES($user_id, $salt, $memory_kib, $passes, $secret_hash, $sealed_key)".exec()?
+}
+
+pub fn put_recovery(user_id: i64, r: Recovery) needs { sql.Db } fails { sql.Error } {
+    let secret_hash = r.secret_hash
+    let sealed_key = r.sealed_key
+    let _ = sql"DELETE FROM recovery_keys WHERE user_id = $user_id".exec()?
+    let _ = sql"INSERT INTO recovery_keys(user_id, secret_hash, sealed_key) VALUES($user_id, $secret_hash, $sealed_key)".exec()?
+}
+
+@derive(sql.Row)
+pub struct OwnSession {
+    pub id: i64
+    pub token_hash: Vec<u8>
+}
+
+pub fn sessions_of(user_id: i64) -> Vec<OwnSession> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT rowid AS id, token_hash FROM sessions INDEXED BY sessions_by_user WHERE user_id = $user_id".query_as<OwnSession>()?
 }
 
 pub fn add_session(token_hash: Vec<u8>, user_id: i64, expires_at: i64) needs { sql.Db } fails { sql.Error } {

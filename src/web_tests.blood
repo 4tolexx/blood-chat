@@ -54,29 +54,28 @@ test "logging out withdraws a connection that is still being handed over" {
 test "one address guessing at an account doesn't lock its owner out, but many together are slowed" {
     let gate = Gate.new()?
     let start = 100 * SECOND
-    for _ in 0..5 { assert gate.allows(false, "ada", "6.6.6.6", start) }
-    assert !gate.allows(false, "ada", "6.6.6.6", start)
-    assert gate.allows(false, "ben", "6.6.6.6", start)
-    assert gate.allows(false, "ada", "10.0.0.1", start)
-    assert gate.allows(false, "ada", "6.6.6.6", start + 60 * SECOND)
+    for _ in 0..5 { assert gate.allows(.Guess, "ada", "6.6.6.6", start) }
+    assert !gate.allows(.Guess, "ada", "6.6.6.6", start)
+    assert gate.allows(.Guess, "ben", "6.6.6.6", start)
+    assert gate.allows(.Guess, "ada", "10.0.0.1", start)
+    assert gate.allows(.Guess, "ada", "6.6.6.6", start + 60 * SECOND)
     let through: u64 = 0
-    for i in 0..100 { if gate.allows(false, "cy", "10.1.0.$i", start + (100 + i) * SECOND / 10) { through += 1 } }
+    for i in 0..100 { if gate.allows(.Guess, "cy", "10.1.0.$i", start + (100 + i) * SECOND / 10) { through += 1 } }
     assert through >= 30 && through < 40
 }
 
-test "one address can't use up the signups or the hashing that everyone shares" {
+test "one address can't keep others from signing up or logging in" {
     let gate = Gate.new()?
     let start = 100 * SECOND
-    for _ in 0..10 { assert gate.allows(true, "x", "6.6.6.6", start) }
-    for _ in 0..1000 { assert !gate.allows(true, "x", "6.6.6.6", start) }
-    assert gate.allows(true, "x", "10.0.0.1", start)
-    for i in 0..1000 { assert !gate.allows(false, "user$i", "6.6.6.6", start) }
+    for _ in 0..10 { assert gate.allows(.Signup, "x", "6.6.6.6", start) }
+    for _ in 0..1000 { assert !gate.allows(.Signup, "x", "6.6.6.6", start) }
+    assert gate.allows(.Signup, "x", "10.0.0.1", start)
+    for i in 0..1000 { assert !gate.allows(.Guess, "user$i", "6.6.6.6", start) }
     assert gate.guesses.len() == 0
-    assert gate.allows(false, "ada", "10.0.0.1", start)
-    // Everyone together still has a ceiling: 40 at once, of which 12 are gone.
-    let rest: u64 = 0
-    for i in 0..100 { if gate.allows(false, "user$i", "10.2.0.$i", start) { rest += 1 } }
-    assert rest == 28
+    assert gate.allows(.Guess, "ada", "10.0.0.1", start)
+    // Only looking counts for the address too.
+    assert !gate.allows(.Look, "", "6.6.6.6", start)
+    assert gate.allows(.Look, "", "10.0.0.1", start)
 }
 
 test "a client is known by the address its proxy saw, never by its own claim" {

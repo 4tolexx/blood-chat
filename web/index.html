@@ -19,13 +19,16 @@
     <form id="account" method="post" action="/login">
       <label for="username">Username</label>
       <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required>
-      <label for="password">Password</label>
+      <label for="recovery-key" class="recovering" hidden>Recovery key</label>
+      <input id="recovery-key" class="recovering" autocomplete="off" autocapitalize="characters" spellcheck="false" hidden>
+      <label for="password" id="password-label">Password</label>
       <input id="password" name="password" type="password" autocomplete="current-password" required aria-describedby="hint">
-      <p id="hint" hidden>Use 3 to 32 letters, digits or underscores for the name, and at least 8 characters for the password.</p>
+      <p id="hint" hidden></p>
       <p id="account-error" class="error" role="alert"></p>
       <button id="enter">Log in</button>
     </form>
     <p id="other-way"><span id="question">New here?</span> <button id="switch" type="button" class="plain">Create an account</button></p>
+    <p id="forgot-way"><button id="forgot" type="button" class="plain">Forgot your password?</button></p>
   </div>
 </main>
 
@@ -34,6 +37,7 @@
   <nav id="people" aria-label="Conversations">
     <header>
       <h1 id="me"></h1>
+      <button id="settings-open" type="button" class="plain">Account</button>
       <button id="logout" type="button" class="plain">Log out</button>
     </header>
     <form id="find">
@@ -66,6 +70,36 @@
     </form>
   </main>
 </div>
+
+<dialog id="settings" aria-labelledby="settings-title">
+  <form id="change">
+    <h2 id="settings-title">Your account</h2>
+    <label for="old-password">Current password</label>
+    <input id="old-password" type="password" autocomplete="current-password" required>
+    <label for="new-password">New password</label>
+    <input id="new-password" type="password" autocomplete="new-password">
+    <button id="change-password">Change password</button>
+    <p class="quiet">Lost your recovery key? Make a new one with your current password. The old one stops working.</p>
+    <button id="change-recovery">Make a new recovery key</button>
+    <p id="settings-error" class="error" role="alert"></p>
+    <p id="settings-done" role="status"></p>
+    <button id="settings-close" type="button" class="plain">Close</button>
+  </form>
+</dialog>
+
+<dialog id="recovery" aria-labelledby="recovery-title">
+  <form id="saved">
+    <h2 id="recovery-title">Your recovery key</h2>
+    <p>If you forget your password, this key is the only way back into your account. Write it down or put it in your password manager. You won’t see it again.</p>
+    <p id="recovery-text"></p>
+    <button id="copy" type="button" class="plain">Copy the key</button>
+    <label for="last-group">Type its last 4 characters, to show that you have it</label>
+    <input id="last-group" autocomplete="off" autocapitalize="characters" spellcheck="false" required>
+    <p id="recovery-error" class="error" role="alert"></p>
+    <button id="recovery-done">I have saved it</button>
+    <button id="recovery-cancel" type="button" class="plain">Cancel</button>
+  </form>
+</dialog>
 
 <noscript>Blood chat needs JavaScript to send and receive messages.</noscript>
 </body>

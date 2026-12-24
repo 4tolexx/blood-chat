@@ -1,9 +1,25 @@
 namespace blood_chat.store
 
+priv fn password(n: u8) -> Password { Password { salt: [n], memory_kib: 1, passes: 1, secret_hash: [n], sealed_key: [n] } }
+priv fn recovery(n: u8) -> Recovery { Recovery { secret_hash: [n], sealed_key: [n] } }
+
 /// Three users, ids 1 to 3.
 priv fn three_users() needs { sql.Db } fails { sql.Error } {
     migrate()?
-    for name in ["ada", "ben", "cy"] { let _ = add_user(name, [1], [2], 0)? }
+    for name in ["ada", "ben", "cy"] { let _ = add_account(name, password(1), recovery(2), 0)? }
+}
+
+/// A database as it was after `version`, with users as they were then.
+priv fn from_before(version: u64, names: Vec<str>) needs { sql.Db } fails { sql.Error } {
+    let all = migrations()
+    let _ = sql.migrate(all.view_of()[..version])?
+    for name in names { let _ = sql"INSERT INTO users(username, password_hash, salt, created_at) VALUES($name, x'01', x'02', 0)".exec()? }
+}
+
+/// Brings such a database up to `version`.
+priv fn up_to(version: u64) needs { sql.Db } fails { sql.Error } {
+    let all = migrations()
+    let _ = sql.migrate(all.view_of()[..version])?
 }
 
 /// More than any of these tests stores.
@@ -110,10 +126,9 @@ test "conversations come with the last page only, and a limit keeps the ones rea
 
 test "conversations from before status existed are found again" {
     provide { sql.sqlite.Memory } {
-        let _ = sql.migrate([sql.Migration { version: 1, name: "accounts", up: ACCOUNTS }, sql.Migration { version: 2, name: "messages", up: MESSAGES }])?
-        for name in ["ada", "ben", "cy"] { let _ = add_user(name, [1], [2], 0)? }
+        from_before(2, ["ada", "ben", "cy"])?
         sql.exec_script("INSERT INTO messages(sender_id, recipient_id, client_id, body, created_at) VALUES (1,2,'a','x',0),(1,2,'b','x',0),(2,1,'a','x',0),(1,3,'c','x',0),(1,1,'d','x',0)")?
-        migrate()?
+        up_to(4)?
         let peers = page_after(1, 0, 10, 10)?.peers
         assert peers.len() == 2
         for p in peers { assert p.mutual == (p.username == "ben") && p.read == 0 }
@@ -137,11 +152,51 @@ test "a person's messages stop at their share of the space, and a resend is stil
 
 test "messages from before the limit count towards it" {
     provide { sql.sqlite.Memory } {
-        let _ = sql.migrate([sql.Migration { version: 1, name: "accounts", up: ACCOUNTS }, sql.Migration { version: 2, name: "messages", up: MESSAGES }, sql.Migration { version: 3, name: "talks", up: TALKS }])?
-        for name in ["ada", "ben"] { let _ = add_user(name, [1], [2], 0)? }
+        from_before(3, ["ada", "ben"])?
         sql.exec_script("INSERT INTO messages(sender_id, recipient_id, client_id, body, created_at) VALUES (1,2,'a','é',0),(1,2,'b','xyz',0)")?
-        migrate()?
+        up_to(4)?
         assert sql.scalar<i64>("SELECT bytes FROM space WHERE user_id = 1", [])? == 2 * MESSAGE_COST + 5
         assert sql.scalar<i64>("SELECT count(*) FROM space", [])? == 1
+    }
+}
+
+test "a database with accounts from before is refused, and left as it was" {
+    provide { sql.sqlite.Memory } {
+        from_before(4, ["ada"])?
+        assert (try migrate()) is .Err(_)
+        assert sql.scalar<i64>("SELECT count(*) FROM users WHERE password_hash = x'01' AND salt = x'02'", [])? == 1
+        assert sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE name IN ('passwords', 'accounts_from_before_are_not_supported')", [])? == 0
+    }
+}
+
+test "an account is stored whole or not at all" {
+    provide { sql.sqlite.Memory } {
+        three_users()?
+        assert (try add_account("ada", password(7), recovery(8), 0)) is .Err(sql.Error.UniqueViolation)
+        sql.exec_script("CREATE TRIGGER no_seven BEFORE INSERT ON recovery_keys WHEN NEW.secret_hash = x'07' BEGIN SELECT RAISE(ABORT, 'seven'); END")?
+        assert (try add_account("dan", password(7), recovery(7), 0)) is .Err(_)
+        assert !has_user("dan")?
+        assert sql.scalar<i64>("SELECT count(*) FROM passwords", [])? == 3
+        // Recovering replaces both ways in, or neither.
+        assert (try recover(1, password(7), recovery(7))) is .Err(_)
+        assert (password_of("ada")? ?? return assert false).secret_hash == [1]
+    }
+}
+
+test "changing the password keeps one session, recovering keeps none, and nobody else's are touched" {
+    provide { sql.sqlite.Memory } {
+        three_users()?
+        for t in [1u8, 2, 3] { add_session([t], 1, 1000)? }
+        add_session([9], 2, 1000)?
+        change_password(1, password(5), [2])?
+        let left = sessions_of(1)?
+        assert left.len() == 1 && left[0].token_hash == [2]
+        assert (password_of("ada")? ?? return assert false).sealed_key == [5]
+        assert (recovery_of("ada")? ?? return assert false).sealed_key == [2]
+        recover(1, password(6), recovery(7))?
+        assert sessions_of(1)?.len() == 0 && sessions_of(2)?.len() == 1
+        assert (password_of("ada")? ?? return assert false).sealed_key == [6]
+        assert (recovery_of("ada")? ?? return assert false).sealed_key == [7]
+        assert (password_of("ben")? ?? return assert false).sealed_key == [1]
     }
 }

@@ -1,19 +1,23 @@
-/// Accounts and sessions. Passwords are kept as Argon2id hashes, and session tokens as SHA-256
-/// hashes, so a stolen database holds neither.
+/// Accounts and sessions. The browser turns a password into two things: a secret for logging in, and a
+/// key that opens the account key. We see the first and keep its hash, and never see the second.
+/// PROTOCOL.md has the recipe. A stolen database holds no password, no secret and no session token.
 namespace blood_chat.auth
 
-pub const MIN_PASSWORD: u64 = 8
-/// Long enough for any passphrase, short enough that hashing one can't be used to stall us.
-pub const MAX_PASSWORD: u64 = 256
 priv const MIN_USERNAME: u64 = 3
 priv const MAX_USERNAME: u64 = 32
 
-/// The OWASP baseline for Argon2id: 19 MiB, two passes, one lane.
-priv const ARGON_MEM_KIB: u32 = 19_456
-priv const ARGON_PASSES: u32 = 2
-priv const ARGON_LANES: u32 = 1
+/// The Argon2id settings a new password has to use, at least and at most. A client refuses less, too.
+/// More than the most would only keep its owner from logging in on a small device.
+pub const MEMORY_KIB: i64 = 65_536
+pub const PASSES: i64 = 3
+priv const MAX_MEMORY_KIB: i64 = 1_048_576
+priv const MAX_PASSES: i64 = 16
+
 priv const SALT_LEN: u64 = 16
+priv const SECRET_LEN: u64 = 32
 priv const HASH_LEN: u64 = 32
+/// A 12-byte nonce, the 32-byte account key and a 16-byte tag.
+priv const SEALED_LEN: u64 = 60
 priv const TOKEN_LEN: u64 = 32
 
 pub const SESSION_SECONDS: u64 = 2_592_000 // 30 days
@@ -22,10 +26,44 @@ pub const SESSION_SECONDS: u64 = 2_592_000 // 30 days
 @derive(Copy, Eq, Show)
 pub enum Refusal {
     BadUsername
-    BadPassword
+    /// A salt, secret, sealed key or setting that no correct client sends.
+    BadKeys
     UsernameTaken
     /// Deliberately silent about whether the name or the password was wrong.
     WrongLogin
+    /// The same about a name and a recovery key.
+    WrongRecovery
+}
+
+/// A new password as a client sends it. Bytes are in hex.
+@derive(std.Json)
+pub struct NewPassword {
+    pub salt: str
+    pub memory_kib: i64
+    pub passes: i64
+    pub secret: str
+    pub sealed_key: str
+}
+
+@derive(std.Json)
+pub struct NewRecovery {
+    pub secret: str
+    pub sealed_key: str
+}
+
+/// What a client needs before it can turn a password into the login secret.
+@derive(std.Json, Eq, Show)
+pub struct Settings {
+    pub salt: str
+    pub memory_kib: i64
+    pub passes: i64
+}
+
+/// The account key, encrypted for whoever just proved to know the password or the recovery key.
+@derive(std.Json, Eq, Show)
+pub struct SealedKey {
+    pub key_version: i64
+    pub sealed_key: str
 }
 
 pub struct Session {
@@ -47,34 +85,75 @@ pub fn clean_username(raw: str) -> Option<str> {
     (try out.to_str()).ok()
 }
 
-pub fn register(username: str, password: str) -> Session
+/// Fails when `username` can't be registered.
+pub fn check_free(username: str) needs { sql.Db } fails { Refusal, sql.Error } {
+    let .Some(name) = clean_username(username) else { fail .BadUsername }
+    if blood_chat.store.has_user(name)? { fail .UsernameTaken }
+}
+
+/// How to turn a password for `username` into its login secret. A name nobody has gets a salt too, and
+/// the same one each time, so the answer doesn't tell who has an account.
+pub fn settings(username: str) -> Settings needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let name = clean_username(username) ?? username.clone()
+    let key = blood_chat.store.server_secret("made-up salts", std.sys.Random.bytes(HASH_LEN)?)?
+    let mac = std.crypto.HmacSha256.new(key)
+    mac.update(name)
+    let made_up = mac.finish()
+    if blood_chat.store.password_of(name)? is .Some(p) {
+        return Settings { salt: std.enc.hex_str(p.salt), memory_kib: p.memory_kib, passes: p.passes }
+    }
+    Settings { salt: std.enc.hex_str(made_up[..SALT_LEN]), memory_kib: MEMORY_KIB, passes: PASSES }
+}
+
+pub fn register(username: str, password: NewPassword, recovery: NewRecovery) -> Session
     needs { sql.Db, std.sys.Random, std.sys.Clock } fails { Refusal, sql.Error, std.os.Errno }
 {
     let .Some(name) = clean_username(username) else { fail .BadUsername }
-    if password.len() < MIN_PASSWORD || password.len() > MAX_PASSWORD { fail .BadPassword }
-    let salt = std.sys.Random.bytes(SALT_LEN)?
-    let hash = hash_password(password, salt.view_of())
-    let id = blood_chat.store.add_user(name, hash, salt, now_ms()) catch {
+    let id = blood_chat.store.add_account(name, password.checked()?, recovery.checked()?, now_ms()) catch {
         sql.Error.UniqueViolation => fail Refusal.UsernameTaken
         _ => ?
     }
     open_session(blood_chat.store.User { id, username: name })?
 }
 
-pub fn login(username: str, password: str) -> Session
+pub fn login(username: str, secret: str) -> (Session, SealedKey)
     needs { sql.Db, std.sys.Random, std.sys.Clock } fails { Refusal, sql.Error, std.os.Errno }
 {
-    if password.len() > MAX_PASSWORD { fail .WrongLogin }
     let name = clean_username(username) ?? ""
-    let found = blood_chat.store.credentials(name)?
-    // An unknown name costs the same work, so timing doesn't reveal which names exist.
-    let nobody = blood_chat.store.Credentials { id: 0, password_hash: Vec.filled(HASH_LEN, 0), salt: Vec.filled(SALT_LEN, 0) }
-    let known = found.is_some()
-    let who = found ?? nobody
-    let hash = hash_password(password, who.salt.view_of())
-    let matches = std.crypto.ct_eq(hash.view_of(), who.password_hash.view_of())
-    if !(matches && known) { fail .WrongLogin }
-    open_session(blood_chat.store.User { id: who.id, username: name })?
+    let (user_id, key) = check_password(name, secret)?
+    (open_session(blood_chat.store.User { id: user_id, username: name })?, key)
+}
+
+/// The account behind a name and a password's login secret, or `WrongLogin`.
+pub fn check_password(name: str, secret: str) -> (i64, SealedKey) needs { sql.Db } fails { Refusal, sql.Error } {
+    let .Some(p) = blood_chat.store.password_of(name)? else { fail .WrongLogin }
+    if !matches(secret, p.secret_hash) { fail .WrongLogin }
+    (p.user_id, SealedKey { key_version: p.key_version, sealed_key: std.enc.hex_str(p.sealed_key) })
+}
+
+/// The account behind a name and a recovery key's secret, or `WrongRecovery`.
+pub fn check_recovery(username: str, secret: str) -> (blood_chat.store.User, SealedKey) needs { sql.Db } fails { Refusal, sql.Error } {
+    let name = clean_username(username) ?? ""
+    let .Some(r) = blood_chat.store.recovery_of(name)? else { fail .WrongRecovery }
+    if !matches(secret, r.secret_hash) { fail .WrongRecovery }
+    (blood_chat.store.User { id: r.user_id, username: name }, SealedKey { key_version: r.key_version, sealed_key: std.enc.hex_str(r.sealed_key) })
+}
+
+/// Replaces the password and ends the other sessions. `token` is the one that asked.
+pub fn change_password(user_id: i64, password: NewPassword, token: str) needs { sql.Db } fails { Refusal, sql.Error } {
+    blood_chat.store.change_password(user_id, password.checked()?, token_hash(token))?
+}
+
+pub fn change_recovery(user_id: i64, recovery: NewRecovery) needs { sql.Db } fails { Refusal, sql.Error } {
+    blood_chat.store.put_recovery(user_id, recovery.checked()?)?
+}
+
+/// Replaces the password and the recovery key, ends every session, and opens a new one.
+pub fn recover(move user: blood_chat.store.User, password: NewPassword, recovery: NewRecovery) -> Session
+    needs { sql.Db, std.sys.Random, std.sys.Clock } fails { Refusal, sql.Error, std.os.Errno }
+{
+    blood_chat.store.recover(user.id, password.checked()?, recovery.checked()?)?
+    open_session(move user)?
 }
 
 /// The user behind a session token, or `.None` when it is unknown or expired.
@@ -83,15 +162,58 @@ pub fn who(token: str) -> Option<blood_chat.store.SessionUser> needs { sql.Db, s
 }
 
 /// A number for the session behind `token`, to find the connections it opened.
-pub fn session_group(token: str) -> u64 {
-    let h = token_hash(token)
+pub fn session_group(token: str) -> u64 { group_of(token_hash(token)) }
+
+/// The same numbers for all of a user's sessions, except the one behind `but`.
+pub fn session_groups(user_id: i64, but: str) -> Vec<u64> needs { sql.Db } fails { sql.Error } {
+    let own = session_group(but)
+    let out: Vec<u64> = []
+    for s in blood_chat.store.sessions_of(user_id)? {
+        let group = group_of(s.token_hash)
+        if group != own { out.push(group) }
+    }
+    out
+}
+
+priv fn group_of(token_hash: [u8]) -> u64 {
     let group: u64 = 0
-    for i in 0..8 { group = (group << 8) | h[i].to_u64() }
+    for i in 0..8 { group = (group << 8) | token_hash[i].to_u64() }
     group
 }
 
 pub fn logout(token: str) needs { sql.Db } fails { sql.Error } {
     blood_chat.store.remove_session(token_hash(token))?
+}
+
+pub fn NewPassword.checked(p: NewPassword) -> blood_chat.store.Password fails { Refusal } {
+    if p.memory_kib < MEMORY_KIB || p.memory_kib > MAX_MEMORY_KIB || p.passes < PASSES || p.passes > MAX_PASSES { fail .BadKeys }
+    blood_chat.store.Password {
+        salt: exactly(SALT_LEN, p.salt)?,
+        memory_kib: p.memory_kib,
+        passes: p.passes,
+        secret_hash: secret_hash(exactly(SECRET_LEN, p.secret)?),
+        sealed_key: exactly(SEALED_LEN, p.sealed_key)?,
+    }
+}
+
+pub fn NewRecovery.checked(r: NewRecovery) -> blood_chat.store.Recovery fails { Refusal } {
+    blood_chat.store.Recovery { secret_hash: secret_hash(exactly(SECRET_LEN, r.secret)?), sealed_key: exactly(SEALED_LEN, r.sealed_key)? }
+}
+
+/// `len` bytes from their hex.
+priv fn exactly(len: u64, hex: str) -> Vec<u8> fails { Refusal } {
+    let bytes = std.enc.hex_decode_vec(hex) ?? fail Refusal.BadKeys
+    if bytes.len() != len { fail .BadKeys }
+    bytes
+}
+
+/// A fast hash is enough: these secrets are as long as a key, and guessing the password behind one costs
+/// Argon2id for every guess.
+priv fn secret_hash(secret: [u8]) -> Vec<u8> { std.slice.to_vec(std.crypto.sha256(secret)) }
+
+priv fn matches(secret: str, hash: Vec<u8>) -> bool {
+    let bytes = std.enc.hex_decode_vec(secret) ?? return false
+    std.crypto.ct_eq(secret_hash(bytes).view_of(), hash.view_of())
 }
 
 priv fn open_session(move user: blood_chat.store.User) -> Session
@@ -102,17 +224,6 @@ priv fn open_session(move user: blood_chat.store.User) -> Session
     blood_chat.store.remove_expired_sessions(now)?
     blood_chat.store.add_session(token_hash(token), user.id, now + SESSION_SECONDS.to_i64() * 1000)?
     Session { user, token }
-}
-
-priv fn hash_password(password: str, salt: [u8]) -> Vec<u8> {
-    match move (try std.crypto.argon2id(password, salt, ARGON_MEM_KIB, ARGON_PASSES, ARGON_LANES, HASH_LEN)) {
-        .Ok(hash) => move hash
-        .Err(_) => {
-            // Only bad parameters fail, and ours are constants. Stop rather than answer a made-up hash.
-            assert false
-            []
-        }
-    }
 }
 
 priv fn token_hash(token: str) -> Vec<u8> { std.slice.to_vec(std.crypto.sha256(token)) }

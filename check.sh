@@ -1,5 +1,6 @@
 #!/bin/sh
-# Runs every check: the unit and model tests, then the protocol and the page against a real server.
+# Runs every check: the unit and model tests, the keys made in the browser, then the protocol and the
+# page against a real server.
 #   ./check.sh
 # Needs Blood, Node 22 and Chrome. It uses databases of its own and never touches chat.db.
 set -eu
@@ -19,6 +20,7 @@ node -e 'process.exit(typeof WebSocket === "undefined" ? 1 : 0)' || { echo "This
 blood check
 blood build
 (blood test && blood lint src/*.blood) >"$work/unit" 2>&1 & unit=$!
+(client-crypto/build.sh --check && node client-crypto/test.mjs) >"$work/keys" 2>&1 & keys=$!
 node browser/run.mjs >"$work/browser" 2>&1 & browser=$!
 PORT=0 DATABASE="$work/chat.db" ./blood_chat >"$work/server" 2>&1 & server=$!
 until grep -q "listening on" "$work/server"; do kill -0 "$server"; sleep 0.1; done
@@ -27,7 +29,8 @@ node conformance/run.mjs "$address/ws" >"$work/conformance" 2>&1 & conformance=$
 
 failed=0
 wait "$unit" || failed=1
+wait "$keys" || failed=1
 wait "$browser" || failed=1
 wait "$conformance" || failed=1
-for part in unit browser conformance server; do echo "== $part"; cat "$work/$part"; done
+for part in unit keys browser conformance server; do echo "== $part"; cat "$work/$part"; done
 exit "$failed"

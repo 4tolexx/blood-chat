@@ -7,6 +7,13 @@ priv const ROUTE_REGISTER: u32 = 2
 priv const ROUTE_LOGIN: u32 = 3
 priv const ROUTE_LOGOUT: u32 = 4
 priv const ROUTE_ME: u32 = 5
+priv const ROUTE_REGISTER_START: u32 = 6
+priv const ROUTE_LOGIN_START: u32 = 7
+priv const ROUTE_RECOVER_START: u32 = 8
+priv const ROUTE_RECOVER: u32 = 9
+priv const ROUTE_UNLOCK: u32 = 10
+priv const ROUTE_PASSWORD: u32 = 11
+priv const ROUTE_RECOVERY: u32 = 12
 /// The page's files have the numbers from here on, in the order of `pages`.
 priv const ROUTE_PAGES: u32 = 100
 
@@ -39,9 +46,7 @@ pub fn Site.trusts(s: Site, origin: Option<str>) -> bool {
 
 /// State that outlives one request. Only the HTTP thread uses it.
 pub struct Gate {
-    /// Every password hash costs real CPU on the HTTP thread, so together they have a ceiling. One
-    /// address can take only a part of it, or it could keep everyone else from logging in.
-    priv hashing: ratelimit.Limiter
+    /// Everything one address asks about accounts.
     priv addresses: ratelimit.KeyedLimiter<str>
     priv signups: ratelimit.KeyedLimiter<str>
     /// Guesses at one account from one address, and from all of them. The second is higher, so that
@@ -65,8 +70,7 @@ pub struct Admission {
 
 pub fn Gate.new() -> Gate fails { ratelimit.Error } {
     Gate {
-        hashing: ratelimit.Limiter.new(ratelimit.Config.per_second(20, 40)),
-        addresses: per_minute(60, 20)?,
+        addresses: per_minute(120, 40)?,
         signups: per_minute(5, 10)?,
         guesses: per_minute(5, 5)?,
         names: per_minute(30, 30)?,
@@ -106,7 +110,14 @@ pub layer Web(
         b.add(.Get, "/healthz", ROUTE_HEALTH)?
         b.add(.Get, "/ws", ROUTE_WS, http.RoutePolicy { route_kind: .Upgrade })?
         b.add(.Post, "/register", ROUTE_REGISTER, body)?
+        b.add(.Post, "/register/start", ROUTE_REGISTER_START, body)?
         b.add(.Post, "/login", ROUTE_LOGIN, body)?
+        b.add(.Post, "/login/start", ROUTE_LOGIN_START, body)?
+        b.add(.Post, "/recover", ROUTE_RECOVER, body)?
+        b.add(.Post, "/recover/start", ROUTE_RECOVER_START, body)?
+        b.add(.Post, "/unlock", ROUTE_UNLOCK, body)?
+        b.add(.Post, "/password", ROUTE_PASSWORD, body)?
+        b.add(.Post, "/recovery", ROUTE_RECOVERY, body)?
         b.add(.Post, "/logout", ROUTE_LOGOUT, body)?
         b.add(.Get, "/me", ROUTE_ME)?
         for i in 0..pages.len() { b.add(.Get, pages[i].path, ROUTE_PAGES + i.to_u32())? }
@@ -156,15 +167,69 @@ pub layer Web(
 }
 
 @derive(std.Json)
-priv struct AccountForm {
+priv struct NameForm { username: str }
+
+@derive(std.Json)
+priv struct RegisterForm {
     username: str
-    password: str
+    password: blood_chat.auth.NewPassword
+    recovery: blood_chat.auth.NewRecovery
+}
+
+/// `secret` is what the password gives for logging in, or what the recovery key gives.
+@derive(std.Json)
+priv struct SecretForm {
+    username: str
+    secret: str
+}
+
+@derive(std.Json)
+priv struct RecoverForm {
+    username: str
+    secret: str
+    password: blood_chat.auth.NewPassword
+    recovery: blood_chat.auth.NewRecovery
+}
+
+/// The rest come from someone logged in, who proves again to know the password.
+@derive(std.Json)
+priv struct UnlockForm { secret: str }
+
+@derive(std.Json)
+priv struct PasswordForm {
+    secret: str
+    password: blood_chat.auth.NewPassword
+}
+
+@derive(std.Json)
+priv struct RecoveryForm {
+    secret: str
+    recovery: blood_chat.auth.NewRecovery
 }
 
 @derive(std.Json)
 priv struct UserView {
     id: i64
     username: str
+}
+
+@derive(std.Json)
+priv struct LoginView {
+    id: i64
+    username: str
+    key_version: i64
+    sealed_key: str
+}
+
+/// Why a request wasn't even looked at.
+@derive(Copy)
+priv enum Turndown {
+    NotJson
+    BadRequest
+    TooOften
+    /// The hub has no room to hear which connections to close, so nothing was changed.
+    Busy
+    NotLoggedIn
 }
 
 priv enum Answer {
@@ -218,18 +283,26 @@ priv fn respond(
     }
     let token = http.Cookie.get(req.header("Cookie") ?? "", COOKIE) ?? ""
     let known = blood_chat.auth.who(token)?
-    if route == ROUTE_REGISTER || route == ROUTE_LOGIN {
-        let res = open_account(site, gate, req, route)?
-        // The new cookie replaces the old one, so nobody could log that session out any more. Its tabs
-        // have to go too, or they would come back as the person who has just logged in.
-        if res.status < 300 && known is .Some(_) { let _ = end_session(gate, inbox, bell, token)? }
-        return .Reply(move res)
-    }
     if route == ROUTE_LOGOUT {
         if known is .Some(_) && !end_session(gate, inbox, bell, token)? {
             return .Reply(refuse(503, "busy", "try again in a moment"))
         }
         return .Reply(set_cookie(http.Response.no_content(), site, "", 0))
+    }
+    if route != ROUTE_WS && route != ROUTE_ME {
+        return .Reply(try { account_request(site, gate, inbox, bell, req, token, known)? } catch {
+            Turndown.NotJson => refuse(415, "not_json", "send application/json")
+            Turndown.BadRequest => refuse(400, "bad_request", "a field is missing or wrong")
+            Turndown.TooOften => refuse(429, "too_many_attempts", "wait a minute and try again").with_header("Retry-After", "60")
+            Turndown.Busy => refuse(503, "busy", "try again in a moment")
+            Turndown.NotLoggedIn => refuse(401, "not_logged_in", "log in first")
+            blood_chat.auth.Refusal.BadUsername => refuse(422, "bad_username", "use 3 to 32 letters, digits or underscores")
+            blood_chat.auth.Refusal.BadKeys => refuse(422, "bad_keys", "a salt, secret, sealed key or setting is not allowed")
+            blood_chat.auth.Refusal.UsernameTaken => refuse(409, "username_taken", "that name is taken")
+            blood_chat.auth.Refusal.WrongLogin => refuse(401, "wrong_login", "wrong username or password")
+            blood_chat.auth.Refusal.WrongRecovery => refuse(401, "wrong_recovery", "wrong username or recovery key")
+            _ => ?
+        })
     }
     let .Some(user) = known else {
         return .Reply(refuse(401, "not_logged_in", "log in first"))
@@ -251,49 +324,137 @@ priv fn end_session(gate: Shared<Mutex<Gate>>, inbox: std.sync.Channel<blood_cha
     true
 }
 
-/// Registers or logs in, and answers with the session cookie.
-priv fn open_account(site: Site, gate: Shared<Mutex<Gate>>, req: http.Request, route: u32) -> http.Response
-    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno }
+/// Everything about accounts that is sent as JSON.
+priv fn account_request(
+    site: Site,
+    gate: Shared<Mutex<Gate>>,
+    inbox: std.sync.Channel<blood_chat.hub.Mail>,
+    bell: std.sys.Waker,
+    req: http.Request,
+    token: str,
+    known: Option<blood_chat.store.SessionUser>,
+) -> http.Response
+    needs { sql.Db, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Turndown, blood_chat.auth.Refusal, sql.Error, std.os.Errno }
 {
     // A form on another site can't send this type without the browser asking us first.
-    let kind = (req.header("Content-Type") ?? "").trim()
-    if !std.text.eq_ignore_ascii_case(kind.split(";")[0].trim(), "application/json") {
-        return refuse(415, "not_json", "send application/json")
-    }
+    let kind = (req.header("Content-Type") ?? "").split(";")[0].trim()
+    if !std.text.eq_ignore_ascii_case(kind, "application/json") { fail .NotJson }
     let text = std.bytes.to_str(req.body_bytes()) ?? ""
-    let form = std.json.decode<AccountForm>(text) ?? return refuse(400, "bad_request", "send a username and a password")
-    let registering = route == ROUTE_REGISTER
-    let now = std.sys.Clock.now()
-    let name = blood_chat.auth.clean_username(form.username) ?? ""
     let address = client_address(req.header("X-Forwarded-For"))
-    let allowed = gate.with_mutex { mut g => g.allows(registering, name, address, now) }
-    if !allowed {
-        return refuse(429, "too_many_attempts", "wait a minute and try again").with_header("Retry-After", "60")
+    let route = req.route_id()
+
+    if route == ROUTE_REGISTER_START {
+        let form = read<NameForm>(text)?
+        admit(gate, .Look, "", address)?
+        blood_chat.auth.check_free(form.username)?
+        return http.Response.no_content()
     }
-    let opened = try {
-        if registering { blood_chat.auth.register(form.username, form.password)? } else { blood_chat.auth.login(form.username, form.password)? }
-    } catch {
-        blood_chat.auth.Refusal.BadUsername => return refuse(422, "bad_username", "use 3 to 32 letters, digits or underscores")
-        blood_chat.auth.Refusal.BadPassword => return refuse(422, "bad_password", "use 8 to 256 characters")
-        blood_chat.auth.Refusal.UsernameTaken => return refuse(409, "username_taken", "that name is taken")
-        blood_chat.auth.Refusal.WrongLogin => return refuse(401, "wrong_login", "wrong username or password")
-        _ => ?
+    if route == ROUTE_LOGIN_START {
+        let form = read<NameForm>(text)?
+        admit(gate, .Look, "", address)?
+        return private(http.Response.json(200, blood_chat.auth.settings(form.username)?))
     }
-    let view = UserView { id: opened.user.id, username: opened.user.username }
-    set_cookie(http.Response.json(if registering { 201 } else { 200 }, view), site, opened.token, blood_chat.auth.SESSION_SECONDS)
+    if route == ROUTE_RECOVER_START {
+        let form = read<SecretForm>(text)?
+        admit(gate, .Guess, form.username, address)?
+        let (_, key) = blood_chat.auth.check_recovery(form.username, form.secret)?
+        return private(http.Response.json(200, key))
+    }
+
+    if route == ROUTE_REGISTER || route == ROUTE_LOGIN || route == ROUTE_RECOVER {
+        let (status, opened, key) = if route == ROUTE_REGISTER {
+            let form = read<RegisterForm>(text)?
+            admit(gate, .Signup, "", address)?
+            (201u16, blood_chat.auth.register(form.username, form.password, form.recovery)?, Option<blood_chat.auth.SealedKey>.None)
+        } else if route == ROUTE_LOGIN {
+            let form = read<SecretForm>(text)?
+            admit(gate, .Guess, form.username, address)?
+            let (session, key) = blood_chat.auth.login(form.username, form.secret)?
+            (200u16, move session, Option<blood_chat.auth.SealedKey>.Some(move key))
+        } else {
+            let form = read<RecoverForm>(text)?
+            admit(gate, .Guess, form.username, address)?
+            let (user, _) = blood_chat.auth.check_recovery(form.username, form.secret)?
+            // Before their connections are closed, so that a mistake changes nothing.
+            let _ = form.password.checked()?
+            let _ = form.recovery.checked()?
+            hang_up(gate, inbox, bell, blood_chat.auth.session_groups(user.id, "")?)?
+            (200u16, blood_chat.auth.recover(move user, form.password, form.recovery)?, Option<blood_chat.auth.SealedKey>.None)
+        }
+        // The new cookie replaces the old one, so nobody could log that session out any more. Its tabs
+        // have to go too, or they would come back as the person who has just logged in.
+        if known is .Some(_) { let _ = end_session(gate, inbox, bell, token)? }
+        let id = opened.user.id
+        let username = opened.user.username.clone()
+        let res = if key is .Some(k) {
+            http.Response.json(status, LoginView { id, username, key_version: k.key_version, sealed_key: k.sealed_key.clone() })
+        } else {
+            http.Response.json(status, UserView { id, username })
+        }
+        return set_cookie(move res, site, opened.token, blood_chat.auth.SESSION_SECONDS)
+    }
+
+    let .Some(user) = known else { fail .NotLoggedIn }
+    // A session alone is not enough for these, or a minute at an unlocked screen would be.
+    if route == ROUTE_UNLOCK {
+        let form = read<UnlockForm>(text)?
+        admit(gate, .Guess, user.username, address)?
+        return private(http.Response.json(200, blood_chat.auth.check_password(user.username, form.secret)?.1))
+    }
+    if route == ROUTE_PASSWORD {
+        let form = read<PasswordForm>(text)?
+        admit(gate, .Guess, user.username, address)?
+        let _ = blood_chat.auth.check_password(user.username, form.secret)?
+        let _ = form.password.checked()?
+        hang_up(gate, inbox, bell, blood_chat.auth.session_groups(user.id, token)?)?
+        blood_chat.auth.change_password(user.id, form.password, token)?
+        return private(http.Response.no_content())
+    }
+    let form = read<RecoveryForm>(text)?
+    admit(gate, .Guess, user.username, address)?
+    let _ = blood_chat.auth.check_password(user.username, form.secret)?
+    blood_chat.auth.change_recovery(user.id, form.recovery)?
+    private(http.Response.no_content())
 }
 
-/// Whether one more register or login may go ahead.
-pub fn Gate.allows(mut g: Gate, registering: bool, name: str, address: str, now_ns: u64) -> bool {
-    // The address comes first, or one client could fill the other tables with made-up names. What
-    // everyone shares comes last, so that a request refused earlier uses none of it.
-    if !(g.addresses.allow(address, now_ns) ?? false) { return false }
-    let within = if registering {
-        g.signups.allow(address, now_ns) ?? false
-    } else {
-        (g.guesses.allow("$name $address", now_ns) ?? false) && (g.names.allow(name, now_ns) ?? false)
+priv fn read<T: std.Json>(text: str) -> T fails { Turndown } { std.json.decode<T>(text) ?? fail Turndown.BadRequest }
+
+/// Closes the connections of sessions that are about to end. This thread also admits new ones, so none
+/// can slip in between. Fails when the hub is too busy to hear about all of them.
+priv fn hang_up(gate: Shared<Mutex<Gate>>, inbox: std.sync.Channel<blood_chat.hub.Mail>, bell: std.sys.Waker, groups: Vec<u64>)
+    needs { std.sys.Net } fails { Turndown }
+{
+    for group in groups {
+        gate.with_mutex { mut g => g.withdraw(group) }
+        if !post(inbox, bell, blood_chat.hub.Mail.close(group, CLOSE_SESSION_OVER)) { fail .Busy }
     }
-    within && g.hashing.allow(now_ns)
+}
+
+/// What a request is counted as.
+@derive(Copy, Eq, Show)
+pub enum Attempt {
+    /// Asks something that anyone may know.
+    Look
+    Signup
+    /// Tries a password or a recovery key.
+    Guess
+}
+
+priv fn admit(gate: Shared<Mutex<Gate>>, attempt: Attempt, name: str, address: str) needs { std.sys.Clock } fails { Turndown } {
+    let clean = blood_chat.auth.clean_username(name) ?? ""
+    let now = std.sys.Clock.now()
+    if !gate.with_mutex({ mut g => g.allows(attempt, clean, address, now) }) { fail .TooOften }
+}
+
+/// Whether one more attempt may go ahead.
+pub fn Gate.allows(mut g: Gate, attempt: Attempt, name: str, address: str, now_ns: u64) -> bool {
+    // The address comes first, or one client could fill the other tables with made-up names.
+    if !(g.addresses.allow(address, now_ns) ?? false) { return false }
+    match attempt {
+        .Look => true
+        .Signup => g.signups.allow(address, now_ns) ?? false
+        .Guess => (g.guesses.allow("$name $address", now_ns) ?? false) && (g.names.allow(name, now_ns) ?? false)
+    }
 }
 
 /// Who to count a request against. This server listens on the loopback address only, so anyone from

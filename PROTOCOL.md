@@ -4,23 +4,62 @@ The contract between any server and any client. Blood is the first server; `conf
 
 ## Accounts, over HTTP
 
-Bodies are JSON and need `Content-Type: application/json`.
+Bodies are JSON and need `Content-Type: application/json`. Bytes are written as lowercase hex.
 
 | Request | Body | Success |
 |---|---|---|
-| `POST /register` | `{"username","password"}` | 201, `{"id","username"}`, sets the cookie |
-| `POST /login` | `{"username","password"}` | 200, `{"id","username"}`, sets the cookie |
+| `POST /register/start` | `{"username"}` | 204: the name is allowed and free right now |
+| `POST /register` | `{"username","password":PASSWORD,"recovery":RECOVERY}` | 201, `{"id","username"}`, sets the cookie |
+| `POST /login/start` | `{"username"}` | 200, `{"salt","memory_kib","passes"}` |
+| `POST /login` | `{"username","secret"}` | 200, `{"id","username","key_version","sealed_key"}`, sets the cookie |
+| `POST /recover/start` | `{"username","secret"}`, the secret of the recovery key | 200, `{"key_version","sealed_key"}` |
+| `POST /recover` | `{"username","secret","password":PASSWORD,"recovery":RECOVERY}`, the secret of the old recovery key | 200, `{"id","username"}`, sets the cookie. Every older session ends |
 | `POST /logout` | none | 204, clears the cookie |
 | `GET /me` | none | 200, `{"id","username"}` |
 
+These also need a session, and the secret of the current password, because a session alone could be someone at an unlocked screen:
+
+| Request | Body | Success |
+|---|---|---|
+| `POST /unlock` | `{"secret"}` | 200, `{"key_version","sealed_key"}` |
+| `POST /password` | `{"secret","password":PASSWORD}` | 204. Every other session ends |
+| `POST /recovery` | `{"secret","recovery":RECOVERY}` | 204. The old recovery key stops working |
+
+`PASSWORD` is `{"salt","memory_kib","passes","secret","sealed_key"}` and `RECOVERY` is `{"secret","sealed_key"}`. "Keys" says how a client makes them.
+
 - The session is a cookie named `session`. It lasts 30 days.
-- Logging in or registering with the cookie of a running session ends that session, as `POST /logout` does. So a browser holds one session at a time.
+- Logging in, registering or recovering with the cookie of a running session ends that session, as `POST /logout` does. So a browser holds one session at a time.
 - A client that reconnects with a stored cookie should ask `GET /me` first whether it is still the same person: another tab may have changed the cookie.
 - A username is 3 to 32 letters, digits or underscores. Case is ignored, and the server always answers in lowercase.
-- A password is 8 to 256 bytes.
-- Failures are `{"code","message"}`: 400 `bad_request`, 401 `wrong_login` or `not_logged_in`, 403 `bad_origin`, 409 `username_taken`, 415 `not_json`, 422 `bad_username` or `bad_password`, 429 `too_many_attempts` with `Retry-After` in seconds, 500 `server_error`, 503 `busy`.
+- `/login/start` answers for a name nobody has too, with a salt that stays the same. `/register` does say whether a name is taken.
+- Failures are `{"code","message"}`: 400 `bad_request`, 401 `wrong_login`, `wrong_recovery` or `not_logged_in`, 403 `bad_origin`, 409 `username_taken`, 415 `not_json`, 422 `bad_username` or `bad_keys`, 429 `too_many_attempts` with `Retry-After` in seconds, 500 `server_error`, 503 `busy`.
+- Requests are limited for each client address, and new accounts more strictly. Every request with a `secret` counts as a guess, and guesses are limited for each name as well. A server behind a proxy takes the address from the end of `X-Forwarded-For`, which the proxy adds. For IPv6 the first 64 bits count.
 
-- Logins and new accounts are limited for each name and each client address. A server behind a proxy takes the address from the end of `X-Forwarded-For`, which the proxy adds. For IPv6 the first 64 bits count.
+### Keys
+
+The password and the recovery key never leave the client, and the server can't check how the client used them. So every client has to follow this exactly. `web/keys.js` does.
+
+1. **Password.** Normalise it as Unicode NFKC, in UTF-8. It should have at least 8 characters, which only the client can check. Argon2id, version 1.3, with a random salt of 16 bytes, 65,536 KiB, 3 passes and 1 lane, gives 32 bytes.
+2. **Recovery key.** 160 random bits as 32 characters of `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, shown in groups of 4 with hyphens. To read one: uppercase, drop spaces and hyphens, read `O` as `0`, and `I` and `L` as `1`. These 32 characters in ASCII are used below. They are random enough to need no Argon2id.
+3. **Two keys from each.** HKDF-SHA-256 with an empty salt gives 32 bytes for each `info`. KIND is `password` or `recovery`.
+   - `blood-chat v1 KIND login` gives the `secret` that goes to the server. The server stores only its SHA-256.
+   - `blood-chat v1 KIND unlock` gives the unlock key, which stays in the client.
+4. **Account key.** 32 random bytes, made once when signing up. `sealed_key` is a random nonce of 12 bytes, the account key encrypted with AES-256-GCM under the unlock key, and the tag of 16 bytes: 60 bytes in all. The additional data is `blood-chat v1 account key|KIND|USERNAME|VERSION`, with the username in lowercase and `key_version` in decimal, which is 1 for a new account.
+
+A client must not trust the server with any of this. It refuses:
+
+- fewer than 65,536 KiB or 3 passes, before it sends a secret, or a hacked server could make the password cheap to guess. A client should also refuse more than 1,048,576 KiB or 16 passes, and the server does.
+- a `sealed_key` that doesn't open.
+- a `key_version` lower than one it has seen for this account.
+
+To check an implementation:
+
+| Input | `secret` |
+|---|---|
+| Password `correct horse`, salt `30313233343536373839616263646566`, 65,536 KiB, 3 passes | `cfe2fbb579d1931c7369234740221aaf4bfe3312c076d6385c7e5dfc482451d0` |
+| Recovery key `0123-4567-89AB-CDEF-GHJK-MNPQ-RSTV-WXYZ` | `12029c312b4042ca8dbd271522d4cb1bd3375ee68f1cc24217c4db43569dc204` |
+
+For the password, Argon2id gives `92599c67f23f1d9dce9b6f0cfb5a9b18ce110336de00799947472465edd9e49a`.
 
 ## Chat, over a WebSocket
 

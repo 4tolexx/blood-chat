@@ -3,11 +3,12 @@
 A person-to-person chat server and its web page, written in [Blood](https://github.com/anomalyco/blood). One program, one SQLite file, no other services.
 
 - Accounts, one-to-one messages and saved history
+- The password never leaves the browser. A recovery key replaces a forgotten one
 - Messages arrive once and in order, also after a lost connection or a crash of the server
 - Online, writing and read, shared only between people who have both written to each other
 - Several devices for one person
 
-**Do not use it for sensitive conversations.** Blood is pre-alpha software and its cryptography, which hashes the passwords here, has not been audited. Messages are not end-to-end encrypted: whoever runs the server can read them.
+**Do not use it for sensitive conversations.** Blood is pre-alpha software and its cryptography has not been audited. Messages are not end-to-end encrypted: whoever runs the server can read them.
 
 ## Try it
 
@@ -53,7 +54,7 @@ sudo cp deploy/Caddyfile /etc/caddy/Caddyfile && sudo systemctl reload caddy
 sqlite3 /var/lib/blood-chat/chat.db ".backup 'chat-backup.db'"
 ```
 
-**Updates.** Replace the program and `web/`, then restart. The database is brought up to date at startup. There is no way back to an older version except a backup.
+**Updates.** Replace the program and `web/`, then restart. The database is brought up to date at startup. There is no way back to an older version except a backup. A database with accounts from before 24 December 2026 can't be brought up to date, because the server never had what the new accounts need. The server refuses to start with one and leaves it as it was.
 
 ## Limits
 
@@ -63,9 +64,9 @@ sqlite3 /var/lib/blood-chat/chat.db ".backup 'chat-backup.db'"
 | Everything one person has sent | 1 GB, about 3 million short messages |
 | Connections of one person | 20 |
 | Frames from one connection | 500 at once, then 20 a second. More are read later, not lost |
-| Logins to one name | 5 a minute from one address, 30 from all |
+| Guesses at one name's password or recovery key | 5 a minute from one address, 30 from all |
 | New accounts from one address | 10 at once, then 5 a minute |
-| Logins and new accounts together | 20 a second, because hashing a password is slow on purpose |
+| Requests about accounts from one address | 40 at once, then 120 a minute. A login takes two |
 | Silent connection | Pinged after 30 seconds, dropped after 60 |
 
 ## How it works
@@ -87,6 +88,8 @@ Only the hub thread touches live connections, so nothing needs a lock. It collec
 | `src/web.blood`, `src/auth.blood` | HTTP, accounts, limits |
 | `src/main.blood` | Settings and startup |
 | `web/chat.js`, `web/app.js` | The connection and its state; what the page shows |
+| `web/keys.js`, `web/account.js` | What the browser makes of a password and a recovery key; signing up, logging in, recovering |
+| `client-crypto/` | The source of `web/argon2id.wasm`, in Rust, and the script that builds it. Only needed to change it |
 | `docs/PLAN.md` | Decisions, measurements and what comes next |
 | `NOTES.md` | What we learned about Blood, and what is not verified |
 
@@ -96,11 +99,12 @@ Only the hub thread touches live connections, so nothing needs a lock. It collec
 ./check.sh            # every check, under a minute. Needs Node 22 and Chrome
 ```
 
-It runs four kinds:
+It runs five kinds:
 
 - **Unit tests** in `src/*_tests.blood`: `blood test`.
 - **Models** in `src/*_model_tests.blood`. They describe the rules for delivery and for status, try every order of events in a small setup, and check that the real hub does the same.
 - **`conformance/run.mjs`** talks to a running server and knows only `PROTOCOL.md`, so it can test a server in any language.
+- **`client-crypto/test.mjs`** checks `web/keys.js` against a second implementation. With the same Rust version, `client-crypto/build.sh --check` also makes sure that `web/argon2id.wasm` is what its source builds.
 - **`browser/run.mjs`** drives the page in Chrome, with two people.
 
 `bench/load.mjs` measures a running server.

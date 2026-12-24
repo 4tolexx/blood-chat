@@ -4,10 +4,11 @@
 // CHROME names another Chrome. SHOTS=dir also saves screenshots there.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fromPassword, fromRecoveryKey, prepare } from "../web/keys.js";
 
 if (typeof WebSocket === "undefined") { console.error(`This needs Node 22 or later. This is Node ${process.version}.`); process.exit(2); }
 
@@ -70,6 +71,7 @@ function call(method, params = {}, sessionId) {
   return new Promise((done, fail) => { waiting.set(++calls, { done, fail }); cdp.send(JSON.stringify({ id: calls, method, params, sessionId })); });
 }
 
+let addresses = 0;
 /** One browser tab. Tabs share a login only when they share a `profile`. */
 class Tab {
   static async open(profile, { width = 1100, height = 720, dark = false, address = "/" } = {}) {
@@ -79,7 +81,9 @@ class Tab {
     t.targetId = targetId;
     t.session = (await call("Target.attachToTarget", { targetId, flatten: true })).sessionId;
     tabs.set(t.session, t);
-    for (const d of ["Page", "Runtime", "Log"]) await t.call(`${d}.enable`);
+    for (const d of ["Page", "Runtime", "Log", "Network"]) await t.call(`${d}.enable`);
+    // Each tab seems to come from another address, or the whole run would share the limits of one.
+    await t.call("Network.setExtraHTTPHeaders", { headers: { "X-Forwarded-For": `10.0.0.${++addresses}` } });
     await t.call("Emulation.setFocusEmulationEnabled", { enabled: true });
     await t.call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
     if (dark) await t.call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
@@ -121,7 +125,34 @@ class Tab {
     await this.type("#password", password);
     await this.click("#enter");
   }
+  /** The recovery key on the screen, once it is confirmed the way a person would. */
+  async saveKey() {
+    await this.until("the recovery key", "document.getElementById('recovery').open");
+    const key = (await this.texts("#recovery-text span")).join("-");
+    recoveryKeys.push(key);
+    await this.type("#last-group", key.slice(-4).toLowerCase());
+    await this.click("#recovery-done");
+    return key;
+  }
+  async signUp(name, password = PASSWORD) {
+    await this.account(name, password, true);
+    const key = await this.saveKey();
+    await this.ready();
+    return key;
+  }
+  /** The account key this browser keeps for `name`, in hex, or null. */
+  accountKey(name) { return this.eval(`import("/keys.js").then((k) => k.kept(${JSON.stringify(name)})).then((k) => k && [...k.key].map((b) => b.toString(16).padStart(2, "0")).join(""))`); }
+  /** Has the page's requests to `path` answered with what `change`, the text of a function, makes of the true answer. */
+  lie(path, change) {
+    return this.eval(`{ const honest = window.honest ??= window.fetch; window.asked = []; window.fetch = async (to, how) => { asked.push(to); const r = await honest(to, how); return to === ${JSON.stringify(path)} && r.ok ? Response.json((${change})(await r.json()), { status: r.status }) : r; }; }`);
+  }
+  error(id, words) { return this.until(`"${words}"`, `document.getElementById('${id}').textContent.includes(${JSON.stringify(words)})`); }
   ready() { return this.until("the history", "!document.getElementById('app').hidden && document.getElementById('status').textContent === ''"); }
+  async close() {
+    assert.deepEqual(this.problems, []);
+    await call("Target.closeTarget", { targetId: this.targetId });
+    tabs.delete(this.session);
+  }
   async shot(name) {
     if (!shots) return;
     const { data } = await this.call("Page.captureScreenshot", { format: "png" });
@@ -132,7 +163,9 @@ const profile = async () => (await call("Target.createBrowserContext")).browserC
 
 // The checks. Each builds on the ones before it, as one story.
 
-const PASSWORD = "correct horse battery";
+const PASSWORD = "correct horse battery", NEW_PASSWORD = "staple of another kind";
+/** Every recovery key and account key of the run, to look for in the database at the end. */
+const recoveryKeys = [], accountKeys = [];
 let ada, ben, adaProfile, benProfile;
 const checks = [
   ["a wrong login says so, and creating an account logs in", async () => {
@@ -143,8 +176,9 @@ const checks = [
     await ada.account("ada", PASSWORD);
     await ada.until("the reason", "document.getElementById('account-error').textContent.includes('match')");
     await ada.eval("document.getElementById('account').reset()");
-    await ada.account("Ada", PASSWORD, true);
-    await ada.ready();
+    await ada.signUp("Ada");
+    accountKeys.push(await ada.accountKey("ada"));
+    assert.match(accountKeys[0], /^[0-9a-f]{64}$/);
     assert.equal(await ada.text("#me"), "ada");
     assert.equal(await ada.eval("document.getElementById('password').value"), "", "the password stayed in the page");
     assert.ok(await ada.visible("#no-talks"));
@@ -158,7 +192,124 @@ const checks = [
     await ben.type("#username", "ben");
     await ben.type("#password", PASSWORD);
     await ben.click("#enter");
+    await ben.saveKey();
     await ben.ready();
+  }],
+  ["no account is made until the person shows that they have the recovery key", async () => {
+    const t = await Tab.open(await profile());
+    await t.account("hal", "short", true);
+    await t.error("account-error", "at least 8");
+    await t.type("#password", " but longer now");
+    await t.click("#enter");
+    await t.until("the recovery key", "document.getElementById('recovery').open");
+    await t.shot("recovery-key");
+    const first = await t.text("#recovery-text");
+    await t.type("#last-group", "UUUU");
+    await t.click("#recovery-done");
+    await t.error("recovery-error", "last 4");
+    await t.click("#recovery-cancel");
+    await t.until("the form again", "!document.getElementById('recovery').open && !document.getElementById('enter').disabled");
+    assert.equal(await t.eval("fetch('/me').then((r) => r.status)"), 401);
+    assert.equal(await t.eval("fetch('/register/start', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{\"username\":\"hal\"}' }).then((r) => r.status)"), 204, "the name was taken all the same");
+    assert.equal(await t.text("#recovery-text"), "", "the key stayed in the page");
+    await t.click("#enter");
+    await t.until("another key", "document.getElementById('recovery').open");
+    assert.notEqual(await t.text("#recovery-text"), first);
+    await t.saveKey();
+    await t.ready();
+    await t.close();
+  }],
+  ["changing the password needs the old one, and logs out everywhere else", async () => {
+    const [here, there] = [await Tab.open(await profile()), await Tab.open(await profile())];
+    await here.signUp("ida");
+    accountKeys.push(await here.accountKey("ida"));
+    await there.account("ida", PASSWORD);
+    await there.ready();
+    assert.equal(await there.accountKey("ida"), accountKeys.at(-1), "another browser opened another key");
+    await here.click("#settings-open");
+    await here.type("#old-password", "not my password");
+    await here.type("#new-password", NEW_PASSWORD);
+    await here.click("#change-password");
+    await here.error("settings-error", "isn’t your current password");
+    await here.eval("document.getElementById('old-password').value = ''");
+    await here.type("#old-password", PASSWORD);
+    await here.click("#change-password");
+    await here.error("settings-done", "Your password is changed");
+    await here.shot("settings");
+    assert.equal(await here.eval("document.getElementById('old-password').value + document.getElementById('new-password').value"), "");
+    await there.until("the door", "!document.getElementById('door').hidden");
+    await here.click("#settings-close");
+    await here.ready();
+    await there.account("ida", NEW_PASSWORD);
+    await there.ready();
+    assert.equal(await there.accountKey("ida"), accountKeys.at(-1), "the account key changed with the password");
+    await here.close(); await there.close();
+  }],
+  ["a new recovery key replaces the old one, and brings back an account whose password is forgotten", async () => {
+    const t = await Tab.open(await profile(), { width: 390, height: 760 });
+    const old = await t.signUp("joy");
+    accountKeys.push(await t.accountKey("joy"));
+    await t.click("#settings-open");
+    await t.type("#old-password", PASSWORD);
+    await t.click("#change-recovery");
+    const now = await t.saveKey();
+    assert.notEqual(now, old);
+    await t.error("settings-done", "new recovery key works");
+    await t.click("#settings-close");
+    // Someone else, or the same person on a new computer.
+    const other = await Tab.open(await profile(), { width: 390, height: 760 });
+    await other.click("#forgot");
+    await other.type("#username", "Joy");
+    await other.type("#recovery-key", old);
+    await other.type("#password", NEW_PASSWORD);
+    await other.click("#enter");
+    await other.error("account-error", "recovery key don’t match");
+    await other.eval("document.getElementById('recovery-key').value = ''");
+    await other.type("#recovery-key", now.slice(5));
+    await other.click("#enter");
+    await other.error("account-error", "8 groups of 4");
+    await other.shot("phone-forgot");
+    await other.eval("document.getElementById('recovery-key').value = ''");
+    await other.type("#recovery-key", now.toLowerCase().replaceAll("-", " ").replaceAll("0", "o").replaceAll("1", "l"));
+    await other.click("#enter");
+    await other.until("the recovery key", "document.getElementById('recovery').open");
+    assert.ok(await other.eval("document.documentElement.scrollWidth <= innerWidth && document.getElementById('recovery').scrollWidth <= document.getElementById('recovery').clientWidth"), "the page scrolls sideways");
+    await other.shot("phone-recovery-key");
+    assert.notEqual(await other.saveKey(), now);
+    await other.ready();
+    assert.equal(await other.accountKey("joy"), accountKeys.at(-1), "the old messages would be lost");
+    await t.until("the door", "!document.getElementById('door').hidden");
+    await t.account("joy", PASSWORD);
+    await t.error("account-error", "match");
+    await t.close(); await other.close();
+  }],
+  ["a lying server gets no secret, and no key of its choice is taken for ours", async () => {
+    const t = await Tab.open(await profile());
+    await t.signUp("kim");
+    accountKeys.push(await t.accountKey("kim"));
+    const out = async () => { await t.click("#logout"); await t.until("the door", "!document.getElementById('door').hidden"); };
+    const refused = async () => {
+      await t.eval("document.getElementById('account').reset()");
+      await t.account("kim", PASSWORD);
+      await t.error("account-error", "doesn’t fit your account");
+      assert.equal(await t.eval("honest('/me').then((r) => r.status)"), 401, "still logged in");
+    };
+    await out();
+    assert.equal(await t.accountKey("kim"), null, "the account key stayed after logging out");
+    await t.lie("/login/start", "(a) => ({ ...a, memory_kib: 8 })");
+    await refused();
+    assert.deepEqual(await t.eval("asked"), ["/login/start"], "a secret made with weak settings was sent");
+    await t.lie("/login", "(a) => ({ ...a, sealed_key: a.sealed_key.replace(/^../, (b) => (b === '00' ? '01' : '00')) })");
+    await refused();
+    await t.eval(`import("/keys.js").then((k) => k.keep("kim", new Uint8Array(32), 2))`);
+    await t.lie("/none", "(a) => a");
+    await refused();
+    await t.eval(`import("/keys.js").then((k) => k.forget())`);
+    await t.eval("document.getElementById('account').reset()");
+    await t.account("kim", PASSWORD);
+    await t.ready();
+    assert.equal(await t.accountKey("kim"), accountKeys.at(-1));
+    await t.close();
   }],
   ["two people chat, and unread messages are counted", async () => {
     await ada.type("#find-name", "Ben");
@@ -248,8 +399,10 @@ const checks = [
     await ada.shot("chat");
   }],
   ["a long history arrives whole and in order, and unread messages survive a reload", async () => {
-    const post = (path) => fetch(site + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: "cara", password: PASSWORD }) });
-    const cookie = (await post("/register")).headers.get("set-cookie").split(";")[0];
+    // Nobody logs in as Cara, so her keys can be made up.
+    const secret = "ab".repeat(32), sealed_key = "cd".repeat(60);
+    const made = await fetch(`${site}/register`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: "cara", password: { salt: "ef".repeat(16), memory_kib: 65536, passes: 3, secret, sealed_key }, recovery: { secret, sealed_key } }) });
+    const cookie = made.headers.get("set-cookie").split(";")[0];
     const ws = new WebSocket(`${site.replace("http", "ws")}/ws`, { headers: { cookie } });
     await new Promise((r) => (ws.onopen = r));
     let acks = 0;
@@ -298,6 +451,8 @@ const checks = [
   ["logging out ends every tab, and leaves no messages or names behind", async () => {
     const other = await Tab.open(adaProfile, { address: "/#ben" });
     await other.ready();
+    // The end of the connection arrives before the answer to the request, which can happen by itself too.
+    await ada.eval("{ const honest = window.fetch; window.fetch = async (...a) => { const r = await honest(...a); if (a[0] === '/logout') await new Promise((ok) => setTimeout(ok, 300)); return r; }; }");
     await ada.click("#logout");
     for (const t of [ada, other]) {
       await t.until("the door", "!document.getElementById('door').hidden");
@@ -305,6 +460,7 @@ const checks = [
       assert.equal(await t.eval("sessionStorage.length"), 0);
       assert.ok(!(await t.eval("JSON.stringify(localStorage)")).includes("ben"));
       assert.equal(await t.eval("location.hash"), "");
+      await until("the account key to go", async () => (await t.accountKey("ada")) === null);
     }
     assert.equal((await ada.eval("fetch('/me').then((r) => r.status)")), 401);
     await ada.account("ada", PASSWORD);
@@ -314,22 +470,18 @@ const checks = [
   }],
   ["a tab never carries on as someone else who logged in, and keeps what it couldn't send", async () => {
     const shared = await profile(), watcher = await Tab.open(await profile());
-    await watcher.account("eve", PASSWORD, true);
-    await watcher.ready();
+    await watcher.signUp("eve");
     const first = await Tab.open(shared), second = await Tab.open(shared);
-    await first.account("fay", PASSWORD, true);
-    await first.ready();
+    await first.signUp("fay");
     await first.eval("location.hash = 'eve'");
     await first.until("the conversation", "document.getElementById('peer').textContent === 'eve'");
     // The first tab loses the server, and Gus logs in in the second before it is back.
     await stopServer("SIGKILL");
     await first.until("the notice", "document.getElementById('status').textContent.startsWith('Not connected')");
-    await first.call("Network.enable");
     await first.call("Network.emulateNetworkConditions", { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
     await first.say("Fay wrote this.");
     await startServer();
-    await second.account("gus", PASSWORD, true);
-    await second.ready();
+    await second.signUp("gus");
     await first.call("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
     await first.until("the door", "!document.getElementById('door').hidden", 40000);
     assert.equal(await first.text("#account-error"), "You were logged out before a message was sent. Log in as fay in this tab to send it.");
@@ -340,7 +492,7 @@ const checks = [
     await first.ready();
     await watcher.until("the message", "document.querySelector('#talks strong')?.textContent === 'fay' && document.querySelector('#talks .last').textContent === 'Fay wrote this.'");
     await second.until("the door", "!document.getElementById('door').hidden");
-    for (const t of [first, second, watcher]) { assert.deepEqual(t.problems, []); await call("Target.closeTarget", { targetId: t.targetId }); tabs.delete(t.session); }
+    for (const t of [first, second, watcher]) await t.close();
     await ada.ready();
   }],
   ["someone whose last tab closes is shown offline", async () => {
@@ -354,6 +506,22 @@ const checks = [
     const run = async (expression) => (await ada.call("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true, allowUnsafeEvalBlockedByCSP: false })).result.value;
     assert.equal(await run("WebAssembly.instantiate(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0)).then(() => 'ran', String)"), "ran");
     assert.equal(await run("try { new Function('return 1')() } catch (e) { e.name }"), "EvalError");
+  }],
+  ["no password and no key is in the database or its log", async () => {
+    const files = ["chat.db", "chat.db-wal"].map((f) => join(work, f)).filter(existsSync).map((f) => readFileSync(f));
+    const found = (bytes) => files.some((f) => f.includes(bytes));
+    const hexOrRaw = (hex) => found(hex) || found(Buffer.from(hex, "hex"));
+    const start = (username) => fetch(`${site}/login/start`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username }) }).then((r) => r.json());
+    await prepare(`data:application/wasm;base64,${readFileSync(join(root, "web/argon2id.wasm")).toString("base64")}`);
+    const settings = await start("ada");
+    // What must be there, or this would be looking in the wrong place.
+    assert.ok(found("ada") && found("I can bring cheese too.") && hexOrRaw(settings.salt));
+    for (const p of [PASSWORD, NEW_PASSWORD, "short but longer now"]) assert.ok(!found(p), "a password");
+    assert.ok(!hexOrRaw((await fromPassword(PASSWORD, settings)).secret), "a login secret");
+    assert.equal(accountKeys.length, 4);
+    for (const k of accountKeys) assert.ok(!hexOrRaw(k), "an account key");
+    assert.ok(recoveryKeys.length >= 9);
+    for (const k of recoveryKeys) assert.ok(!found(k) && !found(k.replaceAll("-", "")) && !hexOrRaw((await fromRecoveryKey(k)).secret), "a recovery key or its secret");
   }],
   ["nothing went wrong unseen", async () => {
     for (const t of tabs.values()) assert.deepEqual(t.problems, []);
@@ -369,7 +537,18 @@ try {
   for (const [name, check] of checks) {
     const from = Date.now();
     try { await check(); console.log(`ok    ${name} (${Date.now() - from} ms)`); }
-    catch (e) { failed = e; console.log(`FAIL  ${name}\n${e.stack}`); await ada?.shot("failed-ada"); await ben?.shot("failed-ben"); break; }
+    catch (e) {
+      failed = e;
+      console.log(`FAIL  ${name}\n${e.stack}`);
+      let n = 0;
+      for (const t of tabs.values()) {
+        const said = await t.eval("['account-error', 'settings-error', 'recovery-error', 'status'].map((id) => document.getElementById(id).textContent).filter(Boolean).join(' / ')").catch(() => null);
+        if (said === null) continue; // Closed.
+        console.log(`      tab ${++n} said: ${said}`);
+        await t.shot(`failed-${n}`);
+      }
+      break;
+    }
   }
 } finally {
   if (server?.exitCode === null) await stopServer("SIGTERM");

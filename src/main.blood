@@ -51,6 +51,8 @@ pub fn main() -> u8 {
         } catch {
             BadNumber { name, given, most } => complain("$name must be a number from 0 to $most, not \"$given\"")
             std.sys.IoError { kind, path } => complain(std.text.show(std.sys.io(kind, path)))
+            // Only the check in migration 5 breaks a constraint while the server starts.
+            sql.Error.Constraint => complain("the database \"$database\" has accounts from before passwords stayed in the browser, and they can't be carried over. It was not changed. Set it aside, or set DATABASE to another file")
             err => complain("can't use the database \"$database\": ${std.text.show(err)}")
         }
     }

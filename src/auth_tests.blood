@@ -1,18 +1,23 @@
 namespace blood_chat.auth
 
-priv fn refused(move r: Result<Session, Refusal>) -> Option<Refusal> { r.err() }
+/// `n` stands for a password or a recovery key: every byte of what comes from it is `n`.
+priv fn hex(n: u8, len: u64) -> str { std.enc.hex_str(Vec.filled(len, n)) }
+priv fn new_password(n: u8) -> NewPassword { NewPassword { salt: hex(n, 16), memory_kib: MEMORY_KIB, passes: PASSES, secret: hex(n, 32), sealed_key: hex(n, 60) } }
+priv fn new_recovery(n: u8) -> NewRecovery { NewRecovery { secret: hex(n, 32), sealed_key: hex(n, 60) } }
 
-/// `register`, with server faults turned into a failed test.
-priv fn try_register(name: str, password: str) -> Result<Session, Refusal>
+priv fn try_register(name: str, password: NewPassword, recovery: NewRecovery) -> Option<Refusal>
     needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno }
 {
-    try { .Ok(register(name, password)?) } catch { Refusal.BadUsername => .Err(.BadUsername), Refusal.BadPassword => .Err(.BadPassword), Refusal.UsernameTaken => .Err(.UsernameTaken), Refusal.WrongLogin => .Err(.WrongLogin), _ => ? }
+    try { let _ = register(name, password, recovery)?; .None } catch { Refusal.BadUsername => .Some(.BadUsername), Refusal.BadKeys => .Some(.BadKeys), Refusal.UsernameTaken => .Some(.UsernameTaken), Refusal.WrongLogin => .Some(.WrongLogin), Refusal.WrongRecovery => .Some(.WrongRecovery), _ => ? }
 }
 
-priv fn try_login(name: str, password: str) -> Result<Session, Refusal>
-    needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno }
-{
-    try { .Ok(login(name, password)?) } catch { Refusal.BadUsername => .Err(.BadUsername), Refusal.BadPassword => .Err(.BadPassword), Refusal.UsernameTaken => .Err(.UsernameTaken), Refusal.WrongLogin => .Err(.WrongLogin), _ => ? }
+/// Whether the secret is the right one. Anything but the plain refusal fails the test.
+priv fn logs_in(name: str, secret: str) -> bool needs { sql.Db } fails { Refusal, sql.Error } {
+    try { let _ = check_password(name, secret)?; true } catch { Refusal.WrongLogin => false, _ => ? }
+}
+
+priv fn recovers(name: str, secret: str) -> bool needs { sql.Db } fails { Refusal, sql.Error } {
+    try { let _ = check_recovery(name, secret)?; true } catch { Refusal.WrongRecovery => false, _ => ? }
 }
 
 test "usernames are lowercased and limited to safe characters" {
@@ -25,14 +30,15 @@ test "usernames are lowercased and limited to safe characters" {
 test "register, log in, look up, log out" {
     provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
         blood_chat.store.migrate()?
-        let first = register("Ada", "correct horse")?
+        let first = register("Ada", new_password(1), new_recovery(2))?
         assert first.user.username == "ada"
         let found = who(first.token)? ?? return assert false
         assert found.id == first.user.id && found.username == first.user.username
 
-        let second = login("ADA", "correct horse")?
+        let (second, key) = login("ADA", hex(1, 32))?
         assert second.user == first.user
         assert second.token != first.token
+        assert key == SealedKey { key_version: 1, sealed_key: hex(1, 60) }
 
         logout(first.token)?
         assert who(first.token)? is .None
@@ -40,47 +46,93 @@ test "register, log in, look up, log out" {
     }
 }
 
-test "a wrong password and an unknown name are refused alike" {
+test "a wrong secret and an unknown name are refused alike" {
     provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
         blood_chat.store.migrate()?
-        let _ = register("ada", "correct horse")?
-        assert refused(try_login("ada", "wrong horse")?) == .Some(.WrongLogin)
-        assert refused(try_login("nobody", "correct horse")?) == .Some(.WrongLogin)
-        assert refused(try_login("ada", "")?) == .Some(.WrongLogin)
-        assert refused(try_login("not a name!", "correct horse")?) == .Some(.WrongLogin)
+        let _ = register("ada", new_password(1), new_recovery(2))?
+        for (name, secret) in [("ada", hex(3, 32)), ("nobody", hex(1, 32)), ("ada", ""), ("ada", "zz"), ("not a name!", hex(1, 32)), ("ada", hex(2, 32)), ("ada", hex(1, 31))] {
+            assert !logs_in(name, secret)?
+        }
+        for (name, secret) in [("ada", hex(3, 32)), ("nobody", hex(2, 32)), ("ada", ""), ("ada", hex(1, 32))] {
+            assert !recovers(name, secret)?
+        }
+        assert check_password("ada", hex(1, 32))?.0 == 1
+        assert check_recovery("ADA", hex(2, 32))?.1.sealed_key == hex(2, 60)
     }
 }
 
-test "names are unique whatever their case, and passwords have a length" {
+test "names are unique whatever their case, and keys have the right size and settings" {
     provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
         blood_chat.store.migrate()?
-        let _ = register("ada", "correct horse")?
-        assert refused(try_register("ADA", "another one")?) == .Some(.UsernameTaken)
-        assert refused(try_register("ben", "short")?) == .Some(.BadPassword)
-        assert refused(try_register("b", "long enough")?) == .Some(.BadUsername)
+        let _ = register("ada", new_password(1), new_recovery(2))?
+        assert try_register("ADA", new_password(3), new_recovery(4))? == .Some(.UsernameTaken)
+        assert try_register("b", new_password(3), new_recovery(4))? == .Some(.BadUsername)
+        for bad in [
+            NewPassword { memory_kib: MEMORY_KIB - 1, ..new_password(3) }, NewPassword { passes: PASSES - 1, ..new_password(3) },
+            NewPassword { memory_kib: std.i64.MAX, ..new_password(3) }, NewPassword { passes: 17, ..new_password(3) }, NewPassword { passes: -1, ..new_password(3) },
+            NewPassword { salt: hex(3, 15), ..new_password(3) }, NewPassword { secret: hex(3, 33), ..new_password(3) }, NewPassword { sealed_key: "", ..new_password(3) },
+            NewPassword { secret: "g".repeat(64), ..new_password(3) },
+        ] { assert try_register("ben", bad, new_recovery(4))? == .Some(.BadKeys) }
+        assert try_register("ben", new_password(3), NewRecovery { sealed_key: hex(4, 61), ..new_recovery(4) })? == .Some(.BadKeys)
+        assert !blood_chat.store.has_user("ben")?
+    }
+}
+
+test "a name nobody has gets settings that look real and stay the same" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        blood_chat.store.migrate()?
+        let _ = register("ada", new_password(1), new_recovery(2))?
+        assert settings("Ada")? == Settings { salt: hex(1, 16), memory_kib: MEMORY_KIB, passes: PASSES }
+        let nobody = settings("nobody")?
+        assert nobody.salt.len() == 32 && nobody.memory_kib == MEMORY_KIB && nobody.passes == PASSES
+        assert settings("NOBODY")? == nobody
+        assert settings("nobody2")?.salt != nobody.salt
+        assert settings("not a name!")?.salt.len() == 32
+    }
+}
+
+test "a new password ends the other sessions, and recovering ends them all" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        blood_chat.store.migrate()?
+        let first = register("ada", new_password(1), new_recovery(2))?
+        let (second, _) = login("ada", hex(1, 32))?
+        assert session_groups(first.user.id, first.token)? == [session_group(second.token)]
+        change_password(first.user.id, new_password(3), first.token)?
+        assert who(first.token)? is .Some(_)
+        assert who(second.token)? is .None
+        assert !logs_in("ada", hex(1, 32))?
+        assert check_password("ada", hex(3, 32))?.1.sealed_key == hex(3, 60)
+
+        let (user, _) = check_recovery("ada", hex(2, 32))?
+        let third = recover(move user, new_password(5), new_recovery(6))?
+        assert who(first.token)? is .None
+        assert who(third.token)? is .Some(_)
+        // The old recovery key is used up.
+        assert !recovers("ada", hex(2, 32))?
+        assert check_recovery("ada", hex(6, 32))?.0.id == 1
     }
 }
 
 test "sessions expire, and expired ones are deleted at the next login" {
     provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
         blood_chat.store.migrate()?
-        let old = register("ada", "correct horse")?
+        let old = register("ada", new_password(1), new_recovery(2))?
         std.sys.Clock.TestControl.advance(std.time.seconds(SESSION_SECONDS.to_i64() - 1))
         assert who(old.token)? is .Some(_)
         std.sys.Clock.TestControl.advance(std.time.seconds(1))
         assert who(old.token)? is .None
-        let _ = login("ada", "correct horse")?
+        let _ = login("ada", hex(1, 32))?
         assert sql.scalar<i64>("SELECT count(*) FROM sessions", [])? == 1
     }
 }
 
-test "the database holds neither the password nor the token" {
+test "the database holds neither the secrets nor the token" {
     provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
         blood_chat.store.migrate()?
-        let s = register("ada", "correct horse")?
+        let s = register("ada", new_password(1), new_recovery(2))?
         let token = s.token
-        assert sql.scalar<i64>("SELECT count(*) FROM users WHERE instr(password_hash, 'correct horse') > 0", [])? == 0
         assert sql"SELECT count(*) FROM sessions WHERE token_hash = $token".scalar<i64>()? == 0
-        assert sql.scalar<i64>("SELECT count(*) FROM users WHERE length(password_hash) = 32 AND length(salt) = 16", [])? == 1
+        assert sql.scalar<i64>("SELECT count(*) FROM passwords WHERE length(secret_hash) = 32 AND secret_hash <> x'${hex(1, 32)}'", [])? == 1
+        assert sql.scalar<i64>("SELECT count(*) FROM recovery_keys WHERE length(secret_hash) = 32 AND secret_hash <> x'${hex(2, 32)}'", [])? == 1
     }
 }

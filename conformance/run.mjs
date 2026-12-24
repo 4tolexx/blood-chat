@@ -113,7 +113,14 @@ class Raw {
 }
 
 const base = `http://${url.host}`;
-const PASSWORD = "correct horse";
+const hex = (n) => randomBytes(n).toString("hex");
+/** The server can't tell how a client made its secrets and sealed keys, so here they are made up. */
+const secretOf = (words) => createHash("sha256").update(words).digest("hex");
+const PASSWORD = "correct horse", RECOVERY = "0123";
+const newPassword = (words = PASSWORD) => ({ salt: hex(16), memory_kib: 65536, passes: 3, secret: secretOf(words), sealed_key: hex(60) });
+const newRecovery = (words = RECOVERY) => ({ secret: secretOf(words), sealed_key: hex(60) });
+const logIn = (username, password = PASSWORD, headers) => post("/login", { username, secret: secretOf(password) }, headers);
+const register = (username, headers, change = {}) => post("/register", { username, password: newPassword(), recovery: newRecovery(), ...change }, headers);
 const newName = () => `t_${randomBytes(8).toString("hex")}`;
 /** Every request seems to come from another address, so that the limits for one address don't apply. */
 const somewhere = () => `10.${[...randomBytes(3)].join(".")}`;
@@ -133,11 +140,12 @@ async function refused(response, status, code) {
   return r;
 }
 async function signUp(username = newName()) {
+  const password = newPassword(), recovery = newRecovery();
   let r;
   // The checks need more accounts than the server lets anyone create at once.
-  while ((r = await post("/register", { username, password: PASSWORD })).status === 429) await new Promise((ok) => setTimeout(ok, 500));
+  while ((r = await register(username, {}, { password, recovery })).status === 429) await new Promise((ok) => setTimeout(ok, 500));
   assert.equal(r.status, 201);
-  return { username, cookie: cookieOf(r), response: r };
+  return { username, password, recovery, cookie: cookieOf(r), response: r };
 }
 
 const newId = () => randomBytes(8).toString("hex");
@@ -202,7 +210,7 @@ const tests = {
   },
   async "log in again, whatever the case of the name"() {
     const { username, cookie } = await signUp();
-    const r = await post("/login", { username: username.toUpperCase(), password: PASSWORD });
+    const r = await logIn(username.toUpperCase());
     assert.equal(r.status, 200);
     assert.notEqual(cookieOf(r), cookie);
     assert.equal((await (await me(cookieOf(r))).json()).username, username);
@@ -211,9 +219,9 @@ const tests = {
   async "logging in over a session ends it, and its connections, but a failed login doesn't"() {
     const { username, cookie } = await signUp(), other = await signUp();
     const c = await open("", cookie);
-    await refused(post("/login", { username, password: "wrong horse" }, { Cookie: cookie }), 401, "wrong_login");
+    await refused(logIn(username, "wrong horse", { Cookie: cookie }), 401, "wrong_login");
     assert.equal((await me(cookie)).status, 200);
-    const r = await post("/login", { username: other.username, password: PASSWORD }, { Cookie: cookie });
+    const r = await logIn(other.username, PASSWORD, { Cookie: cookie });
     assert.equal(r.status, 200);
     await c.closed(4001);
     await refused(me(cookie), 401, "not_logged_in");
@@ -222,12 +230,14 @@ const tests = {
   },
   async "bad accounts are refused with a reason"() {
     const { username } = await signUp();
-    await refused(post("/register", { username: username.toUpperCase(), password: PASSWORD }), 409, "username_taken");
-    await refused(post("/register", { username: "a b", password: PASSWORD }), 422, "bad_username");
-    await refused(post("/register", { username: newName(), password: "short" }), 422, "bad_password");
-    await refused(post("/login", { username, password: "wrong horse" }), 401, "wrong_login");
-    await refused(post("/login", { username: newName(), password: PASSWORD }), 401, "wrong_login");
-    for (const body of ["", "{", "[]", "{}", '{"username":"ada"}', '{"username":1,"password":2}']) {
+    await refused(register(username.toUpperCase()), 409, "username_taken");
+    await refused(register("a b"), 422, "bad_username");
+    const wrong = [{ salt: hex(15) }, { memory_kib: 65535 }, { memory_kib: 2 ** 21 }, { passes: 2 }, { passes: 17 }, { secret: hex(31) }, { secret: "zz".repeat(32) }, { sealed_key: hex(59) }];
+    for (const change of wrong) await refused(register(newName(), {}, { password: { ...newPassword(), ...change } }), 422, "bad_keys");
+    for (const change of [{ secret: "" }, { sealed_key: hex(61) }]) await refused(register(newName(), {}, { recovery: { ...newRecovery(), ...change } }), 422, "bad_keys");
+    await refused(logIn(username, "wrong horse"), 401, "wrong_login");
+    await refused(logIn(newName()), 401, "wrong_login");
+    for (const body of ["", "{", "[]", "{}", '{"username":"ada"}', '{"username":1,"secret":2}']) {
       await refused(post("/login", body), 400, "bad_request");
     }
     await refused(post("/login", {}, { "Content-Type": "text/plain" }), 415, "not_json");
@@ -235,27 +245,112 @@ const tests = {
     await refused(me(), 401, "not_logged_in");
     await refused(me("session=" + "0".repeat(64)), 401, "not_logged_in");
   },
+  async "a login hands back the settings and the sealed key, unchanged"() {
+    const { username, password } = await signUp();
+    const start = await post("/login/start", { username: username.toUpperCase() });
+    assert.equal(start.status, 200); assert.equal(start.headers.get("cache-control"), "no-store");
+    assert.deepEqual(await start.json(), { salt: password.salt, memory_kib: 65536, passes: 3 });
+    const user = await (await logIn(username)).json();
+    assert.equal(user.username, username); assert.equal(user.key_version, 1); assert.equal(user.sealed_key, password.sealed_key);
+  },
+  async "asking for the settings of an unknown name looks the same, each time"() {
+    const username = newName();
+    const ask = async (name) => (await post("/login/start", { username: name })).json();
+    const first = await ask(username);
+    assert.match(first.salt, /^[0-9a-f]{32}$/); assert.equal(first.memory_kib, 65536); assert.equal(first.passes, 3);
+    assert.deepEqual(await ask(username.toUpperCase()), first);
+    assert.notEqual((await ask(newName())).salt, first.salt);
+  },
+  async "a name can be looked at before signing up"() {
+    const { username } = await signUp();
+    assert.equal((await post("/register/start", { username: newName() })).status, 204);
+    await refused(post("/register/start", { username }), 409, "username_taken");
+    await refused(post("/register/start", { username: "é" }), 422, "bad_username");
+  },
+  async "changing the password needs the old one, and ends every other session"() {
+    const { username, cookie } = await signUp(), other = cookieOf(await logIn(username));
+    const here = await open("", cookie), there = await open("", other), password = newPassword("new horse");
+    const change = (secret, headers = { Cookie: cookie }, to = password) => post("/password", { secret: secretOf(secret), password: to }, headers);
+    await refused(change(PASSWORD, {}), 401, "not_logged_in");
+    await refused(change("wrong horse"), 401, "wrong_login");
+    await refused(change(PASSWORD, { Cookie: cookie }, { ...password, passes: 1 }), 422, "bad_keys");
+    assert.equal((await me(other)).status, 200, "a refused change ended a session");
+    assert.equal((await change(PASSWORD)).status, 204);
+    await there.closed(4001);
+    await refused(me(other), 401, "not_logged_in");
+    assert.equal((await me(cookie)).status, 200);
+    assert.equal((await here.sync()).type, "sync_done");
+    here.sock.destroy();
+    await refused(logIn(username), 401, "wrong_login");
+    assert.equal((await (await logIn(username, "new horse")).json()).sealed_key, password.sealed_key);
+  },
+  async "a new recovery key needs the password, and replaces the old one"() {
+    const { username, cookie, password } = await signUp(), recovery = newRecovery("4567");
+    const start = (words) => post("/recover/start", { username, secret: secretOf(words) });
+    const Cookie = cookie;
+    await refused(post("/unlock", { secret: secretOf("wrong horse") }, { Cookie }), 401, "wrong_login");
+    assert.deepEqual(await (await post("/unlock", { secret: secretOf(PASSWORD) }, { Cookie })).json(), { key_version: 1, sealed_key: password.sealed_key });
+    await refused(post("/unlock", { secret: secretOf(PASSWORD) }), 401, "not_logged_in");
+    await refused(post("/recovery", { secret: secretOf("wrong horse"), recovery }, { Cookie }), 401, "wrong_login");
+    await refused(post("/recovery", { secret: secretOf(PASSWORD), recovery }), 401, "not_logged_in");
+    assert.equal((await start(RECOVERY)).status, 200);
+    assert.equal((await post("/recovery", { secret: secretOf(PASSWORD), recovery }, { Cookie })).status, 204);
+    await refused(start(RECOVERY), 401, "wrong_recovery");
+    assert.deepEqual(await (await start("4567")).json(), { key_version: 1, sealed_key: recovery.sealed_key });
+    assert.equal((await me(cookie)).status, 200);
+  },
+  async "a recovery key gives a new password, once, and ends every session"() {
+    const { username, cookie, recovery } = await signUp();
+    const c = await open("", cookie), password = newPassword("new horse"), next = newRecovery("4567");
+    const recover = (words, change = {}) => post("/recover", { username, secret: secretOf(words), password, recovery: next, ...change });
+    assert.deepEqual(await (await post("/recover/start", { username, secret: secretOf(RECOVERY) })).json(), { key_version: 1, sealed_key: recovery.sealed_key });
+    await refused(recover("89AB"), 401, "wrong_recovery");
+    await refused(recover(PASSWORD), 401, "wrong_recovery");
+    await refused(recover(RECOVERY, { password: { ...password, salt: "" } }), 422, "bad_keys");
+    await refused(recover(RECOVERY, { recovery: { ...next, secret: "" } }), 422, "bad_keys");
+    await refused(post("/recover/start", { username: newName(), secret: secretOf(RECOVERY) }), 401, "wrong_recovery");
+    assert.equal((await me(cookie)).status, 200, "a refused recovery ended a session");
+    const r = await recover(RECOVERY);
+    assert.equal(r.status, 200); assert.equal((await r.json()).username, username);
+    await c.closed(4001);
+    await refused(me(cookie), 401, "not_logged_in");
+    assert.equal((await me(cookieOf(r))).status, 200);
+    await refused(recover(RECOVERY), 401, "wrong_recovery");
+    await refused(logIn(username), 401, "wrong_login");
+    assert.equal((await (await logIn(username, "new horse")).json()).sealed_key, password.sealed_key);
+  },
+  async "guesses count together, whichever way they are made"() {
+    const { username, cookie } = await signUp(), from = { "X-Forwarded-For": "192.0.2.67", Cookie: cookie };
+    const secret = secretOf("wrong horse");
+    await refused(post("/login", { username, secret }, from), 401, "wrong_login");
+    await refused(post("/recover/start", { username, secret }, from), 401, "wrong_recovery");
+    await refused(post("/unlock", { secret }, from), 401, "wrong_login");
+    await refused(post("/password", { secret, password: newPassword() }, from), 401, "wrong_login");
+    await refused(post("/recovery", { secret, recovery: newRecovery() }, from), 401, "wrong_login");
+    await refused(post("/recover", { username, secret, password: newPassword(), recovery: newRecovery() }, from), 429, "too_many_attempts");
+    await refused(post("/unlock", { secret: secretOf(PASSWORD) }, from), 429, "too_many_attempts");
+  },
   async "another site can't act for a user"() {
     const Origin = "http://evil.example";
     const { username, cookie } = await signUp();
-    await refused(post("/login", { username, password: PASSWORD }, { Origin }), 403, "bad_origin");
-    await refused(post("/register", { username: newName(), password: PASSWORD }, { Origin }), 403, "bad_origin");
-    await refused(post("/logout", "", { Origin, Cookie: cookie }), 403, "bad_origin");
+    await refused(logIn(username, PASSWORD, { Origin }), 403, "bad_origin");
+    await refused(register(newName(), { Origin }), 403, "bad_origin");
+    for (const path of ["/logout", "/register/start", "/login/start", "/recover/start", "/recover", "/unlock", "/password", "/recovery"]) await refused(post(path, {}, { Origin, Cookie: cookie }), 403, "bad_origin");
     assert.equal((await me(cookie)).status, 200);
   },
   async "guessing one account's password is slowed down, without locking its owner out"() {
     const { username } = await signUp();
     // Whatever the client claims comes before the address that the proxy adds.
     const from = () => ({ "X-Forwarded-For": `${somewhere()}, 192.0.2.66` });
-    for (let i = 0; i < 5; i++) await refused(post("/login", { username, password: "wrong horse" }, from()), 401, "wrong_login");
-    const r = await refused(post("/login", { username, password: PASSWORD }, from()), 429, "too_many_attempts");
+    for (let i = 0; i < 5; i++) await refused(logIn(username, "wrong horse", from()), 401, "wrong_login");
+    const r = await refused(logIn(username, PASSWORD, from()), 429, "too_many_attempts");
     assert.ok(Number(r.headers.get("retry-after")) > 0);
-    assert.equal((await post("/login", { username, password: PASSWORD })).status, 200);
+    assert.equal((await logIn(username)).status, 200);
   },
   async "one address can't create accounts without end"() {
     const from = { "X-Forwarded-For": "2001:db8:7:7::1" }, neighbour = { "X-Forwarded-For": "2001:db8:7:7:ffff::2" };
     let refusals = 0;
-    for (let i = 0; i < 12; i++) refusals += (await post("/register", { username: newName(), password: PASSWORD }, i % 2 ? from : neighbour)).status === 429;
+    for (let i = 0; i < 12; i++) refusals += (await register(newName(), i % 2 ? from : neighbour)).status === 429;
     assert.equal(refusals, 2);
   },
   async "a WebSocket needs a session and the right origin"() {
@@ -461,7 +556,7 @@ const tests = {
   },
   async "logging out closes that session's connections, and no others"() {
     const { username, cookie } = await signUp();
-    const other = cookieOf(await post("/login", { username, password: PASSWORD }));
+    const other = cookieOf(await logIn(username));
     const mine = await Promise.all([openLive(cookie), openLive(cookie)]), kept = await openLive(other);
     assert.equal((await post("/logout", "", { Cookie: cookie })).status, 204);
     await Promise.all(mine.map((c) => { c.send(frame(CLOSE, Buffer.from([15, 161]))); return c.closed(4001); }));

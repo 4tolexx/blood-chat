@@ -8,7 +8,8 @@ import { readFileSync } from "node:fs";
 
 const [address = "ws://127.0.0.1:3000/ws", idle = 1000, busy = 100, seconds = 5, pid] = process.argv.slice(2).map((a, i) => (i ? Number(a) : a));
 const base = address.replace(/^ws/, "http").replace(/\/ws$/, "");
-const run = randomBytes(4).toString("hex");
+const hex = (n) => randomBytes(n).toString("hex");
+const run = hex(4);
 
 async function account() {
   const username = `b_${randomBytes(8).toString("hex")}`;
@@ -16,7 +17,8 @@ async function account() {
     const r = await fetch(`${base}/register`, {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Forwarded-For": `10.${[...randomBytes(3)].join(".")}` },
-      body: JSON.stringify({ username, password: "correct horse" }),
+      // The server can't tell that these keys are made up.
+      body: JSON.stringify({ username, password: { salt: hex(16), memory_kib: 65536, passes: 3, secret: hex(32), sealed_key: hex(60) }, recovery: { secret: hex(32), sealed_key: hex(60) } }),
     });
     if (r.status === 201) return { username, cookie: r.headers.get("set-cookie").split(";")[0] };
     if (r.status !== 429) throw new Error(`register: ${r.status}`);

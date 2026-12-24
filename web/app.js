@@ -1,6 +1,8 @@
 // The page: draws what `Chat` knows and passes on what the person does.
 // Text from people only ever goes in through `textContent`.
 import { Chat } from "/chat.js";
+import { BadServer, MIN_PASSWORD, forget, prepare, tidy } from "/keys.js";
+import { Refused, changePassword, changeRecovery, logIn, recover, signUp } from "/account.js";
 
 const $ = (id) => document.getElementById(id);
 const MAX_BODY = 4096;
@@ -11,7 +13,8 @@ const RUN_MS = 5 * 60_000;
 let chat = null;
 let open = null;
 let shown = SHOWN;
-let registering = false;
+/** What the form at the door does: "login", "register" or "recover". */
+let doing = "login";
 /** Something to tell the person for a few seconds. */
 let notice = "";
 const drafts = new Map();
@@ -20,9 +23,20 @@ const PROBLEMS = {
   wrong_login: "That username and password don’t match.",
   username_taken: "That username is taken. Choose another.",
   bad_username: "Use 3 to 32 letters, digits or underscores for the username.",
-  bad_password: "Use 8 to 256 characters for the password.",
+  short_password: `Use at least ${MIN_PASSWORD} characters for the password.`,
+  bad_recovery_key: "A recovery key has 8 groups of 4 letters and digits. Check that you have all of it.",
+  wrong_recovery: "That username and recovery key don’t match.",
   too_many_attempts: "Too many attempts. Wait a minute, then try again.",
+  offline: "Can’t reach the server. Check your connection and try again.",
 };
+
+/** What to tell the person about an error, whatever it was. */
+function problem(e) {
+  if (e instanceof BadServer) return "The server’s answer doesn’t fit your account, so we stopped to keep your keys safe. Nothing was changed. Try again later.";
+  if (e instanceof Refused) return PROBLEMS[e.code] ?? "Something went wrong on the server. Try again.";
+  console.error(e);
+  return "Something went wrong in this page. Reload it and try again.";
+}
 
 // Accounts.
 
@@ -37,19 +51,23 @@ function showDoor(unsent = 0) {
   $("messages").replaceChildren();
   $("talks").replaceChildren();
   $("body").value = "";
+  $("settings").close();
+  $("recovery").close();
   $("app").hidden = true;
   $("door").hidden = false;
   if (name) {
     // Whoever was just logged in has an account.
     $("account").reset();
-    setRegistering(false);
+    setDoing("login");
   }
+  // So that nobody waits for it after typing a password. If it fails now, it is tried again then.
+  prepare().catch(() => {});
   $("account-error").textContent = unsent ? `You were logged out before ${unsent === 1 ? "a message was" : `${unsent} messages were`} sent. Log in as ${name} in this tab to send ${unsent === 1 ? "it" : "them"}.` : "";
   $("username").focus();
 }
 
 function enter(user) {
-  $("password").value = "";
+  $("password").value = $("recovery-key").value = "";
   $("account-error").textContent = "";
   $("door").hidden = true;
   $("app").hidden = false;
@@ -58,47 +76,106 @@ function enter(user) {
   openFromAddress();
 }
 
-function setRegistering(on) {
-  registering = on;
-  $("enter").textContent = on ? "Create account" : "Log in";
-  $("question").textContent = on ? "Already have an account?" : "New here?";
-  $("switch").textContent = on ? "Log in" : "Create an account";
-  $("password").autocomplete = on ? "new-password" : "current-password";
-  $("hint").hidden = !on;
+function setDoing(what) {
+  doing = what;
+  const login = what === "login", recovering = what === "recover";
+  $("enter").textContent = { login: "Log in", register: "Create account", recover: "Set new password" }[what];
+  $("question").textContent = { login: "New here?", register: "Already have an account?", recover: "Remembered it?" }[what];
+  $("switch").textContent = login ? "Create an account" : "Log in";
+  $("password-label").textContent = recovering ? "New password" : "Password";
+  $("password").autocomplete = login ? "current-password" : "new-password";
+  $("hint").textContent = recovering ? `Use at least ${MIN_PASSWORD} characters for the new password.` : `Use 3 to 32 letters, digits or underscores for the name, and at least ${MIN_PASSWORD} characters for the password.`;
+  $("hint").hidden = login;
+  for (const e of document.querySelectorAll(".recovering")) e.hidden = !recovering;
+  $("recovery-key").required = recovering;
+  $("forgot-way").hidden = !login;
   $("account-error").textContent = "";
 }
 
-$("switch").onclick = () => { setRegistering(!registering); $("username").focus(); };
+$("switch").onclick = () => { setDoing(doing === "login" ? "register" : "login"); $("username").focus(); };
+$("forgot").onclick = () => { setDoing("recover"); $("password").value = ""; $("username").focus(); };
 
 $("account").onsubmit = async (e) => {
   e.preventDefault();
+  // Taken now, because the form can be changed while we wait.
+  const name = $("username").value, password = $("password").value;
   $("enter").disabled = true;
   $("account-error").textContent = "";
   try {
-    const res = await fetch(registering ? "/register" : "/login", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ username: $("username").value.trim(), password: $("password").value }),
-    });
-    const answer = await res.json();
-    if (res.ok) enter(answer);
-    else $("account-error").textContent = PROBLEMS[answer.code] ?? "Something went wrong on the server. Try again.";
-  } catch {
-    $("account-error").textContent = "Can’t reach the server. Check your connection and try again.";
+    const user = doing === "login" ? await logIn(name, password)
+      : doing === "register" ? await signUp(name, password, showRecoveryKey)
+      : await recover(name, $("recovery-key").value, password, showRecoveryKey);
+    if (user) enter(user);
+  } catch (e) {
+    $("account-error").textContent = problem(e);
   } finally {
     $("enter").disabled = false;
+  }
+};
+
+/** Shows a new recovery key. Answers true once the person has shown that they have it, false if they give up. */
+function showRecoveryKey(key) {
+  $("recovery-text").replaceChildren(...key.split("-").map((group) => el("span", {}, group)));
+  $("recovery-error").textContent = "";
+  $("copy").textContent = "Copy the key";
+  $("copy").onclick = () => navigator.clipboard.writeText(key).then(() => { $("copy").textContent = "Copied"; }, () => { $("copy").textContent = "Couldn’t copy. Write it down instead."; });
+  return new Promise((answer) => {
+    let has = false;
+    $("saved").onsubmit = (e) => {
+      e.preventDefault();
+      has = tidy($("last-group").value) === key.slice(-4);
+      if (has) $("recovery").close();
+      else $("recovery-error").textContent = "Those aren’t the last 4 characters of the key above.";
+    };
+    $("recovery").onclose = () => {
+      $("saved").reset();
+      $("recovery-text").replaceChildren();
+      answer(has);
+    };
+    $("recovery").showModal();
+  });
+}
+$("recovery-cancel").onclick = () => $("recovery").close();
+
+// Your account.
+
+$("settings-open").onclick = () => $("settings").showModal();
+$("settings-close").onclick = () => $("settings").close();
+$("settings").onclose = () => { $("change").reset(); $("settings-error").textContent = $("settings-done").textContent = ""; };
+
+$("change").onsubmit = async (e) => {
+  e.preventDefault();
+  const buttons = [$("change-password"), $("change-recovery")];
+  const old = $("old-password").value;
+  $("settings-error").textContent = $("settings-done").textContent = "";
+  for (const b of buttons) b.disabled = true;
+  try {
+    let done;
+    if (e.submitter === $("change-recovery")) {
+      done = (await changeRecovery(chat.me, old, showRecoveryKey)) && "Your new recovery key works from now on.";
+    } else {
+      await changePassword(chat.me, old, $("new-password").value);
+      done = "Your password is changed. You are logged out everywhere else.";
+    }
+    if (done) { $("change").reset(); $("settings-done").textContent = done; }
+  } catch (e) {
+    $("settings-error").textContent = e.code === "wrong_login" ? "That isn’t your current password." : problem(e);
+  } finally {
+    for (const b of buttons) b.disabled = false;
   }
 };
 
 $("logout").onclick = async () => {
   const waiting = chat.outbox.size;
   if (waiting && !confirm("Some messages haven’t been sent yet. Log out and lose them?")) return;
+  const leaving = chat;
   const status = await fetch("/logout", { method: "POST" }).then((r) => r.status, () => 0);
-  // The server also closes our connection, which may already have ended the session here.
-  if (!chat) return;
-  if (status !== 204) return notify("Couldn’t log out. Try again.");
-  chat.forget();
-  showDoor();
+  // The server also closes our connection, which may have ended the session here before the answer came.
+  const ended = chat !== leaving;
+  if (!ended && status !== 204) return notify("Couldn’t log out. Try again.");
+  leaving.forget();
+  await forget().catch(() => {});
+  if (!ended) showDoor();
 };
 
 function notify(text) {
