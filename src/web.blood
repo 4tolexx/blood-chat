@@ -208,7 +208,7 @@ priv fn respond(
 {
     if move http.unmatched_response(req) is .Some(res) { return .Reply(move res) }
     let route = req.route_id()
-    if route >= ROUTE_PAGES { return .Reply(pages[(route - ROUTE_PAGES).to_u64()].response()) }
+    if route >= ROUTE_PAGES { return .Reply(pages[(route - ROUTE_PAGES).to_u64()].response(req.header("Accept-Encoding"))) }
     if route == ROUTE_HEALTH { return .Reply(http.Response.ok("ok\n")) }
     if route == ROUTE_WS {
         if move upgrade_refusal(req) is .Some(res) { return .Reply(move res) }

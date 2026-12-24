@@ -93,7 +93,7 @@ Only the hub thread touches live connections, so nothing needs a lock. It collec
 ## Working on it
 
 ```sh
-./check.sh            # every check, about 15 seconds. Needs Node 22 and Chrome
+./check.sh            # every check, under a minute. Needs Node 22 and Chrome
 ```
 
 It runs four kinds:

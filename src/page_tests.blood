@@ -1,0 +1,23 @@
+namespace blood_chat.page
+
+test "a file goes out byte for byte, compressed only for those who take it" {
+    let bytes: Vec<u8> = []
+    for i in 0..5000 { bytes.push((i % 256).to_u8()) }
+    let file = File.new("/x.wasm", "application/wasm", bytes.clone())
+    let plain = file.response(.None)
+    assert plain.header("Content-Encoding") is .None
+    assert plain.header("Content-Type") == .Some("application/wasm")
+    assert plain.header("Vary") == .Some("Accept-Encoding")
+    let small = file.response(.Some("br, gzip"))
+    assert small.header("Content-Encoding") == .Some("gzip")
+    let http.Body.Bytes(sent) = plain.body else { return assert false }
+    let http.Body.Bytes(packed) = small.body else { return assert false }
+    assert sent == bytes
+    assert packed.len() < 1000
+    assert std.compress.gzip.decompress(packed, 10_000)? == bytes
+}
+
+test "gzip is used only when it was offered" {
+    for yes in ["gzip", "gzip, deflate, br, zstd", "br;q=1.0, GZIP;q=0.5", "deflate,gzip; q=1"] { assert takes_gzip(yes) }
+    for no in ["", "br", "identity", "gzip;q=0", "gzip; q=0.0, br", "xgzip"] { assert !takes_gzip(no) }
+}

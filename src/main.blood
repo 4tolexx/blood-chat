@@ -50,7 +50,6 @@ pub fn main() -> u8 {
             0
         } catch {
             BadNumber { name, given, most } => complain("$name must be a number from 0 to $most, not \"$given\"")
-            std.Malformed { .. } => complain("a file of the web page is not UTF-8 text")
             std.sys.IoError { kind, path } => complain(std.text.show(std.sys.io(kind, path)))
             err => complain("can't use the database \"$database\": ${std.text.show(err)}")
         }

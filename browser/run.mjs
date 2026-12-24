@@ -349,6 +349,12 @@ const checks = [
     await call("Target.closeTarget", { targetId: ben.targetId });
     await ada.until("offline", "document.getElementById('peer-status').textContent === 'Offline' && !document.querySelector('#talks .online')");
   }],
+  ["the page may run WebAssembly, and still turns no text into code", async () => {
+    // Chrome lets its debugger past the page's policy unless told not to.
+    const run = async (expression) => (await ada.call("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true, allowUnsafeEvalBlockedByCSP: false })).result.value;
+    assert.equal(await run("WebAssembly.instantiate(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0)).then(() => 'ran', String)"), "ran");
+    assert.equal(await run("try { new Function('return 1')() } catch (e) { e.name }"), "EvalError");
+  }],
   ["nothing went wrong unseen", async () => {
     for (const t of tabs.values()) assert.deepEqual(t.problems, []);
     const res = await fetch(site);
