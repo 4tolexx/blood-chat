@@ -104,6 +104,18 @@ test "an unmasked frame is refused from its header alone" {
     assert events_of([0x81, 0x05]) == [.Broken(CLOSE_PROTOCOL)]
 }
 
+test "every frame counts, also the pieces of a message" {
+    let f = Framer.new()
+    f.feed(busy_wire().view_of())
+    let _ = drain(mut f)
+    assert f.take_count() == 7 && f.take_count() == 0
+    let pieces = std.bytes.Bytes.new()
+    for i in 0..50 { client(mut pieces, false, if i == 0 { http.WS_OPCODE_TEXT } else { http.WS_OPCODE_CONTINUATION }, b"") }
+    f = Framer.new()
+    f.feed(pieces.view_of())
+    assert f.next() is .None && f.take_count() == 50
+}
+
 test "binary messages are refused" {
     let w = std.bytes.Bytes.new()
     client(mut w, true, http.WS_OPCODE_BINARY, b"x")

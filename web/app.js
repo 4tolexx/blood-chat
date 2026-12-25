@@ -19,11 +19,12 @@ let doing = "login";
 let notice = "";
 const drafts = new Map();
 
+const WORDS = "A few unrelated words are easy to remember.";
 const PROBLEMS = {
   wrong_login: "That username and password don’t match.",
   username_taken: "That username is taken. Choose another.",
   bad_username: "Use 3 to 32 letters, digits or underscores for the username.",
-  short_password: `Use at least ${MIN_PASSWORD} characters for the password.`,
+  short_password: `Use at least ${MIN_PASSWORD} characters for the password. ${WORDS}`,
   bad_recovery_key: "A recovery key has 8 groups of 4 letters and digits. Check that you have all of it.",
   wrong_recovery: "That username and recovery key don’t match.",
   too_many_attempts: "Too many attempts. Wait a minute, then try again.",
@@ -84,7 +85,7 @@ function setDoing(what) {
   $("switch").textContent = login ? "Create an account" : "Log in";
   $("password-label").textContent = recovering ? "New password" : "Password";
   $("password").autocomplete = login ? "current-password" : "new-password";
-  $("hint").textContent = recovering ? `Use at least ${MIN_PASSWORD} characters for the new password.` : `Use 3 to 32 letters, digits or underscores for the name, and at least ${MIN_PASSWORD} characters for the password.`;
+  $("hint").textContent = recovering ? `Use at least ${MIN_PASSWORD} characters for the new password. ${WORDS}` : `Use 3 to 32 letters, digits or underscores for the name, and at least ${MIN_PASSWORD} characters for the password. ${WORDS}`;
   $("hint").hidden = login;
   for (const e of document.querySelectorAll(".recovering")) e.hidden = !recovering;
   $("recovery-key").required = recovering;
@@ -326,6 +327,8 @@ function bubble(m) {
 
 function note(m, ends, read) {
   if (m.failed === "no_such_user") return `Not sent. Nobody here is called ${m.to}.`;
+  if (m.failed === "no_reply_yet") return `Not sent. You can write more once ${m.to} has answered.`;
+  if (m.failed === "server_full") return "Not sent. This server has no room for more messages.";
   if (m.failed === "storage_full") return "Not sent. You have used all your space on this server.";
   if (m.failed) return "Not sent. The server refused this message.";
   if (!m.id) return ends ? "Sending…" : "";

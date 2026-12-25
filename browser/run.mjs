@@ -34,9 +34,10 @@ const port = await new Promise((done) => {
   const s = net.createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => done(p)); });
 });
 const site = `http://127.0.0.1:${port}`;
-let server;
+let server, serverLog = "";
 async function startServer() {
-  server = spawn(join(root, "blood_chat"), { cwd: root, stdio: "inherit", env: { ...process.env, PORT: port, DATABASE: join(work, "chat.db") } });
+  server = spawn(join(root, "blood_chat"), { cwd: root, stdio: ["ignore", "inherit", "pipe"], env: { ...process.env, PORT: port, DATABASE: join(work, "chat.db") } });
+  server.stderr.on("data", (d) => { serverLog += d; });
   await until("the server", () => fetch(`${site}/healthz`).then((r) => r.ok, () => false));
 }
 async function stopServer(signal) {
@@ -109,6 +110,8 @@ class Tab {
   count(selector) { return this.eval(`document.querySelectorAll(${JSON.stringify(selector)}).length`); }
   visible(selector) { return this.eval(`document.querySelector(${JSON.stringify(selector)})?.checkVisibility() ?? false`); }
   async click(selector) {
+    // Chrome decides what lies under the mouse from the last picture it drew, so anything that just moved has to be drawn first.
+    await this.eval("Promise.race([new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))), new Promise((r) => setTimeout(r, 200))])");
     const at = await this.eval(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); e.scrollIntoView({ block: "nearest" }); const r = e.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
     for (const type of ["mousePressed", "mouseReleased"]) await this.call("Input.dispatchMouseEvent", { type, ...at, button: "left", clickCount: 1 });
   }
@@ -198,7 +201,7 @@ const checks = [
   ["no account is made until the person shows that they have the recovery key", async () => {
     const t = await Tab.open(await profile());
     await t.account("hal", "short", true);
-    await t.error("account-error", "at least 8");
+    await t.error("account-error", "at least 15");
     await t.type("#password", " but longer now");
     await t.click("#enter");
     await t.until("the recovery key", "document.getElementById('recovery').open");
@@ -403,6 +406,8 @@ const checks = [
     const secret = "ab".repeat(32), sealed_key = "cd".repeat(60);
     const made = await fetch(`${site}/register`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: "cara", password: { salt: "ef".repeat(16), memory_kib: 65536, passes: 3, secret, sealed_key }, recovery: { secret, sealed_key } }) });
     const cookie = made.headers.get("set-cookie").split(";")[0];
+    // Ada writes first, or Cara would be a stranger and could send her only a few.
+    await ada.eval(`new Promise((done) => { const ws = new WebSocket("/ws"); ws.onopen = () => ws.send(JSON.stringify({ type: "send", client_id: "to-cara", to: "cara", body: "Hello Cara" })); ws.onmessage = () => { ws.close(); done(); }; })`);
     const ws = new WebSocket(`${site.replace("http", "ws")}/ws`, { headers: { cookie } });
     await new Promise((r) => (ws.onopen = r));
     let acks = 0;
@@ -424,7 +429,7 @@ const checks = [
     assert.equal(await ada.count("#messages li"), 200);
     assert.ok(await ada.eval("(() => { const s = document.getElementById('scroll'); return s.scrollHeight - s.scrollTop - s.clientHeight < 5; })()"), "not scrolled to the end");
     for (let i = 0; i < 2; i++) { await ada.eval("document.getElementById('scroll').scrollTop = 0"); await ada.click("#earlier"); }
-    assert.deepEqual(await ada.texts("#messages .body"), Array.from({ length: 450 }, (_, i) => `Note ${i + 1}`));
+    assert.deepEqual(await ada.texts("#messages .body"), ["Hello Cara", ...Array.from({ length: 450 }, (_, i) => `Note ${i + 1}`)]);
     assert.ok(!(await ada.visible("#earlier")));
   }],
   ["on a narrow screen the list and the conversation take turns", async () => {
@@ -501,6 +506,24 @@ const checks = [
     await call("Target.closeTarget", { targetId: ben.targetId });
     await ada.until("offline", "document.getElementById('peer-status').textContent === 'Offline' && !document.querySelector('#talks .online')");
   }],
+  ["a stranger's sixth message is refused with the reason, until there is an answer", async () => {
+    const ivy = await Tab.open(await profile()), jay = await Tab.open(await profile());
+    await ivy.signUp("ivy");
+    await jay.signUp("jay");
+    await ivy.eval("location.hash = 'jay'");
+    await ivy.until("the conversation", "document.getElementById('peer').textContent === 'jay'");
+    for (let i = 1; i <= 6; i++) await ivy.say(`Hello ${i}`);
+    await ivy.until("the reason", "[...document.querySelectorAll('#messages li')].at(-1)?.innerText.includes('You can write more once jay has answered')");
+    await ivy.shot("no-reply-yet");
+    await jay.until("five messages", "document.querySelector('.count')?.textContent === '5'");
+    await jay.eval("location.hash = 'ivy'");
+    await jay.until("the conversation", "document.getElementById('peer').textContent === 'ivy'");
+    await jay.say("Hello Ivy");
+    await ivy.until("the answer", "[...document.querySelectorAll('#messages .body')].some((e) => e.textContent === 'Hello Ivy')");
+    await ivy.say("Hello 7");
+    await jay.until("the seventh", "[...document.querySelectorAll('#messages .body')].at(-1)?.textContent === 'Hello 7'");
+    for (const t of [ivy, jay]) await t.close();
+  }],
   ["a slow network has ten seconds to connect and ten more to answer", async () => {
     const tab = await Tab.open(await profile());
     // The page's own chat with its clock ten times as fast, and connections that open and answer when we say.
@@ -555,7 +578,15 @@ const checks = [
     assert.ok(recoveryKeys.length >= 9);
     for (const k of recoveryKeys) assert.ok(!found(k) && !found(k.replaceAll("-", "")) && !hexOrRaw((await fromRecoveryKey(k)).secret), "a recovery key or its secret");
   }],
+  ["the server's log tells of failures and changes, and holds nothing secret", async () => {
+    for (const what of ["account created, ada, 10.0.0.", "wrong password, an unknown name, 10.0.0.", "wrong password, ida, 10.0.0.", "password changed, ", "account recovered, "]) assert.ok(serverLog.includes(`security: ${what}`), what);
+    for (const p of [PASSWORD, NEW_PASSWORD, ...accountKeys, ...recoveryKeys]) assert.ok(!serverLog.includes(p));
+    const { cookies } = await call("Storage.getCookies", { browserContextId: adaProfile });
+    assert.deepEqual(cookies.map((c) => c.name).sort(), ["device", "session"]);
+    for (const c of cookies) assert.ok(c.httpOnly && c.sameSite === "Lax" && !serverLog.includes(c.value), c.name);
+  }],
   ["nothing went wrong unseen", async () => {
+    assert.deepEqual(serverLog.split("\n").filter((line) => line && !line.startsWith("security: ")), []);
     for (const t of tabs.values()) assert.deepEqual(t.problems, []);
     const res = await fetch(site);
     assert.match(res.headers.get("content-security-policy"), /script-src 'self'/);

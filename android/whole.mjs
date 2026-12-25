@@ -103,10 +103,10 @@ const open = () => shell(`am start -W -n ${APP}/bloodchat.MainActivity`);
 const name = (what) => what + Array.from({ length: 10 }, () => "abcdefghijkmnpqrstuvwxyz"[Math.floor(Math.random() * 24)]).join("");
 const other = async (...what) => (await run(process.execPath, [join(root, "android/other-client.mjs"), what[0], site, ...what.slice(1)])).stdout.trim().split("\n");
 
-/** Someone who only listens, and has every message as the server told it. */
+/** Someone who mostly listens, and has every message as the server told it. */
 class Friend {
   got = new Map();
-  constructor(cookie) { this.cookie = cookie; this.connect(); }
+  constructor(name, cookie) { this.name = name; this.cookie = cookie; this.connect(); }
   connect() {
     if (this.gone) return;
     const ws = this.ws = new WebSocket(`${site.replace("http", "ws")}/ws`, { headers: { Cookie: this.cookie, Origin: site } });
@@ -114,12 +114,19 @@ class Friend {
     ws.onopen = sync;
     ws.onmessage = ({ data }) => {
       const m = JSON.parse(data);
-      if (m.type === "message") this.got.set(m.id, m.body);
-      if (m.type === "sync_done" && m.more) sync();
+      if (m.type === "message" && m.to === this.name) this.got.set(m.id, m.body);
+      if (m.type === "ack") this.acked = true;
+      if (m.type === "sync_done") { if (m.more) sync(); else this.live = true; }
     };
     // Node 22 says only "error" of a connection that was refused, and "close" as well of one that broke.
     let over = false;
     ws.onerror = ws.onclose = () => { if (!over) { over = true; setTimeout(() => this.connect(), 300); } };
+  }
+  /** Someone who never wrote is owed only a few messages. */
+  async greet(who) {
+    await until("the other person's connection", () => this.live);
+    this.ws.send(JSON.stringify({ type: "send", client_id: "greeting", to: who, body: "Hello" }));
+    await until("the greeting to be stored", () => this.acked);
   }
   bodies() { return [...this.got].sort(([a], [b]) => a - b).map(([, body]) => body); }
   leave() { this.gone = true; this.ws.close(); }
@@ -127,11 +134,11 @@ class Friend {
 /** Makes an account as the page does, and logs in for its cookie. */
 async function friend(username) {
   const { fromPassword, prepare } = await import("../web/keys.js");
-  await other("signup", username, "correct horse");
+  await other("signup", username, "correct horse battery");
   await prepare(`data:application/wasm;base64,${readFileSync(join(root, "web/argon2id.wasm")).toString("base64")}`);
   const post = (path, body) => fetch(site + path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-  const { secret } = await fromPassword("correct horse", await (await post("/login/start", { username })).json());
-  return new Friend((await post("/login", { username, secret })).headers.get("set-cookie").split(";")[0]);
+  const { secret } = await fromPassword("correct horse battery", await (await post("/login/start", { username })).json());
+  return new Friend(username, (await post("/login", { username, secret })).headers.get("set-cookie").split(";")[0]);
 }
 
 // Nothing gets lost, doubled or given away.
@@ -176,6 +183,7 @@ async function whole() {
     await tap("I have saved it");
     await find("Account");
     say("signed up on the phone");
+    await his.greet(me);
 
     /** Goes to the conversation, wherever the app is, and says how many of the messages are there. */
     async function talk() {
@@ -272,7 +280,7 @@ async function long() {
   const COUNT = 50_000, TALKS = 20;
   const me = name("me_");
   const people = Array.from({ length: TALKS }, () => name("p_"));
-  for (const who of [me, ...people]) await other("signup", who, "correct horse");
+  for (const who of [me, ...people]) await other("signup", who, "correct horse battery");
   await killServer();
   const from = Date.now() - COUNT * 60_000;
   // Half of all messages are with the first of them.
@@ -292,7 +300,7 @@ async function long() {
 
   await open();
   await fill("Username", me);
-  await fill("Password", "correct horse");
+  await fill("Password", "correct horse battery");
   await tap("Log in", (n) => n.text === "Log in");
   const start = Date.now();
   await until("the list", async () => (await look()).some(named("Account")), 60_000);

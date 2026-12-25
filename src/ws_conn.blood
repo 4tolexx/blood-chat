@@ -31,6 +31,7 @@ pub struct Framer {
     priv partial: std.bytes.Bytes
     priv in_message: bool = false
     priv done: bool = false
+    priv decoded: u64 = 0
 }
 
 pub fn Framer.new() -> Framer {
@@ -40,6 +41,10 @@ pub fn Framer.new() -> Framer {
 pub fn Framer.feed(mut f: Framer, bytes: [u8]) {
     if !f.done { f.rx.push_bytes(bytes) }
 }
+
+/// How many frames arrived since the last time this was asked. Every piece of a message counts, or
+/// someone could send pieces without end and never be slowed down.
+pub fn Framer.take_count(mut f: Framer) -> u64 { std.mem.replace(mut f.decoded, 0) }
 
 /// The next complete event, or `.None` until more bytes arrive. After `PeerClosed` or `Broken`
 /// the conversation is over and this always answers `.None`.
@@ -57,6 +62,7 @@ pub fn Framer.next(mut f: Framer) -> Option<Event> {
             }
             .Frame { frame, consumed } => {
                 f.rx.consume(consumed)
+                f.decoded += 1
                 // Give the buffer back between messages, so idle connections stay small.
                 if f.rx.len() == 0 { f.rx = std.bytes.Bytes.new() }
                 let event = f.accept(move frame)

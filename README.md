@@ -30,6 +30,7 @@ They are environment variables.
 | `WEB` | `web` | The folder with the page. Read once, at startup |
 | `ORIGIN` | | The address people use, such as `https://chat.example.com`. Without it, only `http://127.0.0.1:PORT` and `http://localhost:PORT` work |
 | `MAX_CONNECTIONS` | `10000` | Chat connections in all. Each needs a file descriptor, so `ulimit -n` has to be higher |
+| `MAX_DATABASE_MB` | `10000` | When the database is this large, new messages are refused and the log says so. Everything else goes on. Keep it well below the space on the disk |
 
 ## Putting it online
 
@@ -45,7 +46,7 @@ sudo cp deploy/Caddyfile /etc/caddy/Caddyfile && sudo systemctl reload caddy
 
 - **Keep systemd's `Restart=always`, or something like it.** An error in the program stops all of it, by Blood's design. Clients reconnect by themselves and miss nothing.
 - **The proxy has to add the client's address at the end of `X-Forwarded-For`.** Both files do this. The limits on logins and new accounts count by it. Without it, everyone shares one limit.
-- **Logs** go to standard error, one line for each problem: `journalctl -u blood-chat`.
+- **Logs** go to standard error, one line for each problem: `journalctl -u blood-chat`. Lines that start with `security:` tell of wrong passwords and recovery keys, limits that were reached, requests from other sites, new accounts, and changed or recovered ones. They hold usernames and addresses, never a password. More than 60 a minute are left out and counted. An ordinary login isn't logged.
 - **Is it up?** `GET /healthz` answers `ok`.
 
 **Backups.** Copying the file of a running server can give a broken copy. This gives a good one, without stopping anything:
@@ -82,11 +83,13 @@ A build for other people needs a public address: `./gradlew :app:assembleRelease
 | What | Limit |
 |---|---|
 | Message | 4 KiB |
-| Everything one person has sent | 1 GB, about 3 million short messages |
-| Connections of one person | 20 |
-| Frames from one connection | 500 at once, then 20 a second. More are read later, not lost |
-| Guesses at one name's password or recovery key | 5 a minute from one address, 30 from all |
-| New accounts from one address | 10 at once, then 5 a minute |
+| Everything one person has sent | 100 MB, about 300,000 short messages |
+| Messages to someone who never answered | 5 |
+| The whole database | 10 GB: see `MAX_DATABASE_MB` |
+| Connections of one person | 20. Opening them: 120 at once, then one a second |
+| Frames from one connection, pieces of messages included | 500 at once, then 20 a second. More are read later, not lost |
+| Guesses at one name's password or recovery key | 5 a minute from one address. At the password also 30 from all, but a browser that was logged in as that person before has its own 5 |
+| New accounts from one address, or one /48 of IPv6 | 10 at once, then 20 an hour |
 | Requests about accounts from one address | 40 at once, then 120 a minute. A login takes two |
 | Silent connection | Pinged after 30 seconds, dropped after 60 |
 

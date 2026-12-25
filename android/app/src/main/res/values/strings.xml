@@ -18,13 +18,13 @@
     <string name="remembered">Remembered it?</string>
     <string name="create_an_account">Create an account</string>
     <string name="forgot">Forgot your password?</string>
-    <string name="hint_register">Use 3 to 32 letters, digits or underscores for the name, and at least 8 characters for the password.</string>
-    <string name="hint_recover">Use at least 8 characters for the new password.</string>
+    <string name="hint_register">Use 3 to 32 letters, digits or underscores for the name, and at least 15 characters for the password. A few unrelated words are easy to remember.</string>
+    <string name="hint_recover">Use at least 15 characters for the new password. A few unrelated words are easy to remember.</string>
 
     <string name="wrong_login">That username and password don’t match.</string>
     <string name="username_taken">That username is taken. Choose another.</string>
     <string name="bad_username">Use 3 to 32 letters, digits or underscores for the username.</string>
-    <string name="short_password">Use at least 8 characters for the password.</string>
+    <string name="short_password">Use at least 15 characters for the password. A few unrelated words are easy to remember.</string>
     <string name="bad_recovery_key">A recovery key has 8 groups of 4 letters and digits. Check that you have all of it.</string>
     <string name="wrong_recovery">That username and recovery key don’t match.</string>
     <string name="too_many_attempts">Too many attempts. Wait a minute, then try again.</string>
@@ -103,6 +103,8 @@
     <string name="sending">Sending…</string>
     <string name="read_at">%1$s · Read</string>
     <string name="not_sent_nobody">Not sent. Nobody here is called %1$s.</string>
+    <string name="not_sent_no_reply">Not sent. You can write more once %1$s has answered.</string>
+    <string name="not_sent_full">Not sent. This server has no room for more messages.</string>
     <string name="not_sent_space">Not sent. You have used all your space on this server.</string>
     <string name="not_sent">Not sent. The server refused this message.</string>
     <string name="remove">Remove</string>

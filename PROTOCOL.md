@@ -27,19 +27,20 @@ These also need a session, and the secret of the current password, because a ses
 
 `PASSWORD` is `{"salt","memory_kib","passes","secret","sealed_key"}` and `RECOVERY` is `{"secret","sealed_key"}`. "Keys" says how a client makes them.
 
-- The session is a cookie named `session`. It lasts 30 days.
+- The session is a cookie named `session`. It lasts 30 days. A server with an `https` address calls it `__Host-session`, which browsers accept only over HTTPS and from exactly this host.
+- Registering, logging in and recovering also set a cookie `device`, or `__Host-device`, for a year. It opens nothing. A client that sends it back keeps five guesses of its own at this name's password, so other people's wrong guesses can't lock it out. A client may ignore it.
 - Logging in, registering or recovering with the cookie of a running session ends that session, as `POST /logout` does. So a browser holds one session at a time.
 - A client that reconnects with a stored cookie should ask `GET /me` first whether it is still the same person: another tab may have changed the cookie.
 - A username is 3 to 32 letters, digits or underscores. Case is ignored, and the server always answers in lowercase.
 - `/login/start` answers for a name nobody has too, with a salt that stays the same. `/register` does say whether a name is taken.
 - Failures are `{"code","message"}`: 400 `bad_request`, 401 `wrong_login`, `wrong_recovery` or `not_logged_in`, 403 `bad_origin`, 409 `username_taken`, 415 `not_json`, 422 `bad_username` or `bad_keys`, 429 `too_many_attempts` with `Retry-After` in seconds, 500 `server_error`, 503 `busy`.
-- Requests are limited for each client address, and new accounts more strictly. Every request with a `secret` counts as a guess, and guesses are limited for each name as well. A server behind a proxy takes the address from the end of `X-Forwarded-For`, which the proxy adds. For IPv6 the first 64 bits count.
+- Requests are limited for each client address, and new accounts more strictly. Every request with a `secret` counts as a guess, and guesses are limited for each name as well. Those from a running session of that name, or with its `device` cookie, count apart from everyone else's. Guesses at a recovery key count for each address only. A server behind a proxy takes the address from the end of `X-Forwarded-For`, which the proxy adds. For IPv6 the first 64 bits count, and the first 48 for new accounts. Opening chat connections is limited for each person.
 
 ### Keys
 
 The password and the recovery key never leave the client, and the server can't check how the client used them. So every client has to follow this exactly. `web/keys.js` does.
 
-1. **Password.** Normalise it as Unicode NFKC, in UTF-8. It should have at least 8 characters, which only the client can check. Argon2id, version 1.3, with a random salt of 16 bytes, 65,536 KiB, 3 passes and 1 lane, gives 32 bytes.
+1. **Password.** Normalise it as Unicode NFKC, in UTF-8. A new one needs at least 15 characters, which only the client can check. An older, shorter one keeps working. Argon2id, version 1.3, with a random salt of 16 bytes, 65,536 KiB, 3 passes and 1 lane, gives 32 bytes.
 2. **Recovery key.** 160 random bits as 32 characters of `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, shown in groups of 4 with hyphens. To read one: uppercase, drop spaces and hyphens, read `O` as `0`, and `I` and `L` as `1`. These 32 characters in ASCII are used below. They are random enough to need no Argon2id.
 3. **Two keys from each.** HKDF-SHA-256 with an empty salt gives 32 bytes for each `info`. KIND is `password` or `recovery`.
    - `blood-chat v1 KIND login` gives the `secret` that goes to the server. The server stores only its SHA-256.
@@ -97,6 +98,7 @@ A repeated `sync` can send messages again. Use `id` to recognise them.
 - `body` is 1 to 4096 bytes of UTF-8.
 - `ack` means the server has stored the message safely. It does not mean the recipient has it.
 - If no `ack` comes, for example because the connection dropped, send the same message again with the same `client_id`. If it was already stored you get the first `ack` again and nobody receives it twice.
+- To someone who has never written to you, you may send 5 messages. After that a `send` gets `no_reply_yet`, until they write to you. Then there is no such limit any more. Reading is not an answer. Notes to yourself aren't limited.
 - The connection that sent a message gets the `ack` only. Your other connections get the `message`.
 
 ### Live status
@@ -113,7 +115,7 @@ Status passes only between two people who have **both written to each other**. U
 
 **Typing.** Send `typing{to}` when the person starts to write, and again every 3 seconds while they go on. It is never answered or stored. On `typing{from}`, show that `from` is writing for 5 seconds, or until a `message` from them arrives.
 
-**Catching up.** Just before a `sync_done` where `more` is false, the server sends the status as it stands: your own read positions, and for everyone you share status with, theirs and their `presence`. A position that is not mentioned is 0. After that, changes arrive as they happen. The first list covers up to 500 conversations, those with the newest read messages first. Later changes reach everyone they concern.
+**Catching up.** Just before the first `sync_done` of a connection where `more` is false, the server sends the status as it stands: your own read positions, and for everyone you share status with, theirs and their `presence`. A position that is not mentioned is 0. This list comes once for each connection. After that, changes arrive as they happen, also while a later `sync` is under way. The first list covers up to 500 conversations, those with the newest read messages first. Later changes reach everyone they concern.
 
 When your connection ends, you no longer know who is online.
 
@@ -127,7 +129,9 @@ An `error` never closes the connection. `client_id` is present when the error is
 | `bad_client_id` | `client_id` is empty or too long |
 | `bad_body` | `body` is empty or too long |
 | `no_such_user` | Nobody has the username in `to` |
+| `no_reply_yet` | `to` has never written to the sender, who has sent all that a stranger may. It works once they have answered |
 | `storage_full` | The sender's messages take up all the space one person may have. Sending again doesn't help |
+| `server_full` | The server has no room for more messages. Only whoever runs it can change that |
 | `no_such_message` | `up_to` is not a message that `from` sent to you |
 | `try_again` | The server could not store or read just now. Send the same request again, a `send` with the same `client_id` |
 | `slow_down` | A second `sync` arrived before the first was answered |
@@ -135,9 +139,9 @@ An `error` never closes the connection. `client_id` is present when the error is
 ### Limits
 
 - **Silence.** The server sends a WebSocket ping after 30 seconds without a word, and drops the connection after 60. WebSocket libraries answer pings by themselves. Most of them don't show pings to the client, so a client that has heard nothing for a minute should send a `sync` to see whether its connection still works.
-- **Speed.** One connection may send 500 frames at once and 20 a second in the long run. The server reads anything beyond that later. Nothing is lost, but answers take longer.
-- **Storage.** The messages one person has sent may take 1 GB, each counted as its text and 200 bytes more. After that a `send` gets `storage_full`. A resend of a stored message still gets its `ack`.
-- **Connections.** One person may have 20 at a time. More are closed with 1013.
+- **Speed.** One connection may send 500 frames at once and 20 a second in the long run. Each piece of a message is a frame. The server reads anything beyond that later. Nothing is lost, but answers take longer.
+- **Storage.** The messages one person has sent may take 100 MB, each counted as its text and 200 bytes more. After that a `send` gets `storage_full`. A resend of a stored message still gets its `ack`.
+- **Connections.** One person may have 20 at a time. More are closed with 1013. One person may also open 120 at once and then one a second. Beyond that the upgrade gets a 429.
 
 ### Closing
 

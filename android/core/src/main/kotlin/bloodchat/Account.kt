@@ -5,7 +5,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 
-const val MIN_PASSWORD = 8
+/** For new passwords, as on the page. */
+const val MIN_PASSWORD = 15
 
 @Serializable private class Name(val username: String)
 @Serializable private class Secret(val secret: String)

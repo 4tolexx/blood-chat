@@ -19,8 +19,10 @@ priv const HASH_LEN: u64 = 32
 /// A 12-byte nonce, the 32-byte account key and a 16-byte tag.
 priv const SEALED_LEN: u64 = 60
 priv const TOKEN_LEN: u64 = 32
+priv const NONCE_LEN: u64 = 16
 
 pub const SESSION_SECONDS: u64 = 2_592_000 // 30 days
+pub const DEVICE_SECONDS: u64 = 31_536_000 // a year
 
 /// Why an account request was turned down. Everything else is a server fault.
 @derive(Copy, Eq, Show)
@@ -154,6 +156,28 @@ pub fn recover(move user: blood_chat.store.User, password: NewPassword, recovery
 {
     blood_chat.store.recover(user.id, password.checked()?, recovery.checked()?)?
     open_session(move user)?
+}
+
+/// A mark for a device on which someone has just proved to be `name`: a random number, a dot, and our
+/// seal over it and the name. It opens nothing. It only keeps guesses made elsewhere from counting there.
+pub fn new_device(name: str) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let nonce = std.enc.hex_str(std.sys.Random.bytes(NONCE_LEN)?.view_of())
+    let seal = device_seal(name, nonce)?
+    "$nonce.$seal"
+}
+
+/// The random number in a mark that we made for `name`, or `.None` for any other text.
+pub fn known_device(name: str, mark: str) -> Option<str> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let parts = mark.split(".")
+    if parts.len() != 2 || parts[0].len() != 2 * NONCE_LEN { return .None }
+    let right = device_seal(name, parts[0])?
+    if std.crypto.ct_eq(std.bytes.of_str(right).view_of(), std.bytes.of_str(parts[1]).view_of()) { .Some(parts[0].clone()) } else { .None }
+}
+
+priv fn device_seal(name: str, nonce: str) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let mac = std.crypto.HmacSha256.new(blood_chat.store.server_secret("known devices", std.sys.Random.bytes(HASH_LEN)?)?)
+    mac.update("$nonce $name")
+    std.enc.hex_str(mac.finish())
 }
 
 /// The user behind a session token, or `.None` when it is unknown or expired.

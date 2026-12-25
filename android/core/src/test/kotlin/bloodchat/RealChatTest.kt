@@ -31,7 +31,7 @@ class RealChatTest {
         val store = MemoryStore()
         @Volatile var ended = 0
         val chat = Chat(name, store, OkHttpConnector(server), life, ended = { ended++ })
-        suspend fun begin() = apply { account.signUp(name, "correct horse") { true }; chat.start(); until("live") { chat.state.value.live } }
+        suspend fun begin() = apply { account.signUp(name, "correct horse battery") { true }; chat.start(); until("live") { chat.state.value.live } }
         fun bodies() = store.all().map { it.body }
     }
 
@@ -64,16 +64,19 @@ class RealChatTest {
 
     @Test fun `a server that is killed loses and doubles nothing`() = runBlocking {
         val (ada, ben) = List(2) { Phone().begin() }
+        // Ben writes first, or Ada would be a stranger to him and could send only a few.
+        ben.chat.send(ada.name, "first")
+        until("Ben's message") { ada.store.all().size == 1 }
         val sending = life.launch { repeat(200) { ada.chat.send(ben.name, "m$it"); delay(5) } }
         until("a third to arrive") { ben.store.all().size > 60 }
         real.kill()
         val before = ada.store.all().size
-        assertTrue("killed too late to prove anything", before < 200)
+        assertTrue("killed too late to prove anything", before < 201)
         delay(300)
         real.start()
         sending.join()
-        until("all of them") { ada.store.waiting().isEmpty() && ben.store.all().size >= 200 }
-        val all = List(200) { "m$it" }
+        until("all of them") { ada.store.waiting().isEmpty() && ben.store.all().size >= 201 }
+        val all = List(200) { "m$it" } + "first"
         assertEquals(all.sorted(), ada.bodies().sorted())
         assertEquals(all.sorted(), ben.bodies().sorted())
         assertEquals("both have the same order", ada.bodies(), ben.bodies())
@@ -84,8 +87,8 @@ class RealChatTest {
         val here = Phone().begin()
         val there = MemoryVault()
         val other = Account(Server(real.url, there, someone()), Keys(NativeArgon2id), there)
-        other.logIn(here.name, "correct horse")
-        other.changePassword("correct horse", "a new password")
+        other.logIn(here.name, "correct horse battery")
+        other.changePassword("correct horse battery", "a much newer password")
         until("the end") { here.ended == 1 }
         // And it isn't only the open connection: the session doesn't open another.
         assertNull(here.server.me())

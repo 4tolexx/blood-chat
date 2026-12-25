@@ -16,7 +16,7 @@ import org.junit.Test
 class AccountTest {
     companion object {
         @ClassRule @JvmField val real = RealServer()
-        const val PASSWORD = "correct horse"
+        const val PASSWORD = "correct horse battery"
     }
 
     /** One phone. */
@@ -56,11 +56,11 @@ class AccountTest {
         val name = someName()
         phone.signUp(name)
         assertEquals(phone.key(name), real.otherClient("login", name, PASSWORD).single())
-        val (key, recovery) = real.otherClient("recover", name, phone.shown!!, "a new password")
+        val (key, recovery) = real.otherClient("recover", name, phone.shown!!, "a much newer password")
         assertEquals(phone.key(name), key)
         // The page changed both ways in, and the phone can use both.
         val other = Phone()
-        other.account.logIn(name, "a new password")
+        other.account.logIn(name, "a much newer password")
         assertEquals(key, other.key(name))
         assertEquals(name, other.account.recover(name, recovery, PASSWORD, other.writeDown)!!.username)
         assertEquals(key, other.key(name))
@@ -74,10 +74,10 @@ class AccountTest {
         assertEquals(key, phone.key(name))
 
         val other = Phone()
-        other.account.recover(name, recovery.lowercase().replace("-", " "), "a new password", other.writeDown)
+        other.account.recover(name, recovery.lowercase().replace("-", " "), "a much newer password", other.writeDown)
         assertEquals(key, other.key(name))
         assertNotEquals(recovery, other.shown)
-        assertEquals(key, real.otherClient("login", name, "a new password").single())
+        assertEquals(key, real.otherClient("login", name, "a much newer password").single())
         assertEquals(key, real.otherClient("recover", name, other.shown!!, PASSWORD).first())
         assertNull("the older session is over", phone.server.me())
     }
@@ -95,7 +95,7 @@ class AccountTest {
         val phone = Phone()
         val name = someName()
         phone.signUp(name)
-        assertNull(Phone().account.recover(name, phone.shown!!, "a new password") { false })
+        assertNull(Phone().account.recover(name, phone.shown!!, "a much newer password") { false })
         assertEquals(phone.key(name), real.otherClient("login", name, PASSWORD).single())
         assertEquals(name, phone.server.me()!!.username)
     }
@@ -105,12 +105,12 @@ class AccountTest {
         val name = someName()
         phone.signUp(name)
         other.account.logIn(name, PASSWORD)
-        refused("wrong_login") { phone.account.changePassword("not the password", "a new password") }
-        phone.account.changePassword(PASSWORD, "a new password")
+        refused("wrong_login") { phone.account.changePassword("not the password", "a much newer password") }
+        phone.account.changePassword(PASSWORD, "a much newer password")
         assertEquals(name, phone.server.me()!!.username)
         assertNull(other.server.me())
         refused("wrong_login") { other.account.logIn(name, PASSWORD) }
-        other.account.logIn(name, "a new password")
+        other.account.logIn(name, "a much newer password")
         assertEquals(phone.key(name), other.key(name))
     }
 
@@ -136,10 +136,10 @@ class AccountTest {
 
     @Test fun `what we can check ourselves never reaches the server`() = runBlocking {
         val nowhere = Phone("http://localhost:1".toHttpUrl())
-        refused("short_password") { nowhere.signUp(someName(), "1234567") }
-        // Seven characters, though fourteen for Java.
-        refused("short_password") { nowhere.signUp(someName(), "\uD83E\uDE78".repeat(7)) }
-        refused("short_password") { nowhere.account.recover(someName(), "0123-4567-89AB-CDEF-GHJK-MNPQ-RSTV-WXYZ", "1234567") { true } }
+        refused("short_password") { nowhere.signUp(someName(), "12345678901234") }
+        // Fourteen characters, though 28 for Java.
+        refused("short_password") { nowhere.signUp(someName(), "\uD83E\uDE78".repeat(14)) }
+        refused("short_password") { nowhere.account.recover(someName(), "0123-4567-89AB-CDEF-GHJK-MNPQ-RSTV-WXYZ", "12345678901234") { true } }
         refused("bad_recovery_key") { nowhere.account.recover(someName(), "0123", PASSWORD) { true } }
         refused("offline") { nowhere.signUp(someName()) }
         refused("offline") { nowhere.server.me() }

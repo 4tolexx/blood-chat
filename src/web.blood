@@ -17,7 +17,9 @@ priv const ROUTE_RECOVERY: u32 = 12
 /// The page's files have the numbers from here on, in the order of `pages`.
 priv const ROUTE_PAGES: u32 = 100
 
-priv const COOKIE: str = "session"
+priv const SESSION: str = "session"
+/// Says that someone has logged in here before. See `blood_chat.auth.new_device`.
+priv const DEVICE: str = "device"
 priv const MAX_BODY: u64 = 4096
 /// WebSocket close code: the session behind this connection was logged out, or ran out.
 priv const CLOSE_SESSION_OVER: u16 = 4001
@@ -26,7 +28,7 @@ priv const MAX_TRACKED: u64 = 10_000
 /// Where the app is served, which decides whose requests are trusted.
 pub struct Site {
     priv origins: Vec<str>
-    /// Cookies are marked `Secure`, so browsers send them over HTTPS only.
+    /// Cookies are bound to exactly this site, and marked `Secure`, so browsers send them over HTTPS only.
     priv secure: bool
 }
 
@@ -36,6 +38,10 @@ pub fn Site.new(origin: Option<str>, port: u16) -> Site {
         .None => Site { origins: ["http://127.0.0.1:$port", "http://localhost:$port"], secure: false }
     }
 }
+
+/// The full name of one of our cookies. Browsers take a `__Host-` one only over HTTPS and from this very
+/// host, so nothing on a neighbouring subdomain can plant one.
+pub fn Site.cookie(s: Site, name: str) -> str { if s.secure { "__Host-$name" } else { name.clone() } }
 
 /// Browsers always send `Origin` on a WebSocket and on a cross-site POST, so a wrong one is another
 /// site using someone's cookie. No `Origin` means a client that isn't a browser.
@@ -49,10 +55,16 @@ pub struct Gate {
     /// Everything one address asks about accounts.
     priv addresses: ratelimit.KeyedLimiter<str>
     priv signups: ratelimit.KeyedLimiter<str>
-    /// Guesses at one account from one address, and from all of them. The second is higher, so that
-    /// guessing from a single address doesn't lock the owner out.
+    /// Guesses at one account from one place: an address, a session or a known device.
     priv guesses: ratelimit.KeyedLimiter<str>
+    /// Guesses at one password from all places that aren't known. It is higher, so that guessing from a
+    /// single address doesn't lock the owner out, and many can't lock out an owner who was here before.
     priv names: ratelimit.KeyedLimiter<str>
+    /// WebSockets that one person opens.
+    priv sockets: ratelimit.KeyedLimiter<str>
+    /// Lines in the log, and how many were left out since the last one.
+    priv lines: ratelimit.Limiter
+    priv left_out: u64
     /// Who each upgrading connection belongs to, until its socket is handed over. A connection
     /// slot is reused only with a new generation, so an abandoned entry is replaced, never matched.
     priv upgrading: Map<u32, Admission>
@@ -70,16 +82,27 @@ pub struct Admission {
 
 pub fn Gate.new() -> Gate fails { ratelimit.Error } {
     Gate {
-        addresses: per_minute(120, 40)?,
-        signups: per_minute(5, 10)?,
-        guesses: per_minute(5, 5)?,
-        names: per_minute(30, 30)?,
+        addresses: limiter(ratelimit.Rate.per_minute(120), 40)?,
+        signups: limiter(ratelimit.Rate.per_hour(20), 10)?,
+        guesses: limiter(ratelimit.Rate.per_minute(5), 5)?,
+        names: limiter(ratelimit.Rate.per_minute(30), 30)?,
+        sockets: limiter(ratelimit.Rate.per_minute(60), 120)?,
+        lines: ratelimit.Limiter.new(ratelimit.Config { rate: ratelimit.Rate.per_minute(60), burst: 100 }),
+        left_out: 0,
         upgrading: Map.new(),
     }
 }
 
-priv fn per_minute(rate: u64, burst: u64) -> ratelimit.KeyedLimiter<str> fails { ratelimit.Error } {
-    ratelimit.KeyedLimiter.new<str>(ratelimit.KeyedConfig { rate: ratelimit.Rate.per_minute(rate), burst, max_keys: MAX_TRACKED })?
+priv fn limiter(rate: ratelimit.Rate, burst: u64) -> ratelimit.KeyedLimiter<str> fails { ratelimit.Error } {
+    ratelimit.KeyedLimiter.new<str>(ratelimit.KeyedConfig { rate, burst, max_keys: MAX_TRACKED })?
+}
+
+/// Counts one more for `key`. A full table refuses every newcomer, so whoever fills it would lock
+/// everyone out. We forget it all instead: that gives a few more tries to someone who paid with 10,000.
+priv fn counts(mut l: ratelimit.KeyedLimiter<str>, key: str, now_ns: u64) -> bool {
+    if (try l.allow(key, now_ns)) is .Ok(allowed) { return allowed }
+    l.clear()
+    l.allow(key, now_ns) ?? false
 }
 
 pub fn Gate.admit(mut g: Gate, id: http.ConnId, user_id: i64, group: u64, expires_at: i64) {
@@ -132,13 +155,13 @@ pub layer Web(
         }
         match move answer {
             .Reply(res) => {
-                http.write_response(mut tx, move res, date, close, .Full)
+                http.write_response(mut tx, for_us_only(move res), date, close, .Full)
                 .Respond
             }
             .Upgrade { user_id, group, expires_at } => {
                 let key = req.header("Sec-WebSocket-Key") ?? ""
                 if !http.write_websocket_upgrade(mut tx, key, "", date) {
-                    http.write_response(mut tx, refuse(400, "bad_key", "bad Sec-WebSocket-Key"), date, close, .Full)
+                    http.write_response(mut tx, for_us_only(refuse(400, "bad_key", "bad Sec-WebSocket-Key")), date, close, .Full)
                     return .Respond
                 }
                 gate.with_mutex { mut g => g.admit(id, user_id, group, expires_at) }
@@ -269,7 +292,7 @@ priv fn respond(
     bell: std.sys.Waker,
     req: http.Request,
 ) -> Answer
-    needs { sql.Db, std.sys.Net, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno }
+    needs { sql.Db, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { sql.Error, std.os.Errno }
 {
     if move http.unmatched_response(req) is .Some(res) { return .Reply(move res) }
     let route = req.route_id()
@@ -278,22 +301,25 @@ priv fn respond(
     if route == ROUTE_WS {
         if move upgrade_refusal(req) is .Some(res) { return .Reply(move res) }
     }
+    let address = client_address(req.header("X-Forwarded-For"))
     if route != ROUTE_ME && !site.trusts(req.header("Origin")) {
+        note(gate, "a request from another site, $address")
         return .Reply(refuse(403, "bad_origin", "this request came from another site"))
     }
-    let token = http.Cookie.get(req.header("Cookie") ?? "", COOKIE) ?? ""
+    let token = cookie(site, req, SESSION)
     let known = blood_chat.auth.who(token)?
     if route == ROUTE_LOGOUT {
         if known is .Some(_) && !end_session(gate, inbox, bell, token)? {
             return .Reply(refuse(503, "busy", "try again in a moment"))
         }
-        return .Reply(set_cookie(http.Response.no_content(), site, "", 0))
+        return .Reply(set_cookie(http.Response.no_content(), site, SESSION, "", 0))
     }
     if route != ROUTE_WS && route != ROUTE_ME {
-        return .Reply(try { account_request(site, gate, inbox, bell, req, token, known)? } catch {
+        let text = std.bytes.to_str(req.body_bytes()) ?? ""
+        let res = try { account_request(site, gate, inbox, bell, req, text, address, token, known)? } catch {
             Turndown.NotJson => refuse(415, "not_json", "send application/json")
             Turndown.BadRequest => refuse(400, "bad_request", "a field is missing or wrong")
-            Turndown.TooOften => refuse(429, "too_many_attempts", "wait a minute and try again").with_header("Retry-After", "60")
+            Turndown.TooOften => too_often()
             Turndown.Busy => refuse(503, "busy", "try again in a moment")
             Turndown.NotLoggedIn => refuse(401, "not_logged_in", "log in first")
             blood_chat.auth.Refusal.BadUsername => refuse(422, "bad_username", "use 3 to 32 letters, digits or underscores")
@@ -302,13 +328,62 @@ priv fn respond(
             blood_chat.auth.Refusal.WrongLogin => refuse(401, "wrong_login", "wrong username or password")
             blood_chat.auth.Refusal.WrongRecovery => refuse(401, "wrong_recovery", "wrong username or recovery key")
             _ => ?
-        })
+        }
+        if news(route, res.status, known.is_some()) is .Some(what) { note(gate, "$what, ${subject(text, known)?}, $address") }
+        return .Reply(move res)
     }
     let .Some(user) = known else {
         return .Reply(refuse(401, "not_logged_in", "log in first"))
     }
-    if route == ROUTE_WS { return .Upgrade { user_id: user.id, group: blood_chat.auth.session_group(token), expires_at: user.expires_at } }
+    if route == ROUTE_WS {
+        let now = std.sys.Clock.now()
+        if !gate.with_mutex({ mut g => counts(mut g.sockets, "${user.id}", now) }) {
+            note(gate, "too many connections, ${user.username}, $address")
+            return .Reply(too_often())
+        }
+        return .Upgrade { user_id: user.id, group: blood_chat.auth.session_group(token), expires_at: user.expires_at }
+    }
     .Reply(private(http.Response.json(200, UserView { id: user.id, username: user.username })))
+}
+
+/// What the log says about an answer to an account request, or `.None` when it is nothing out of the ordinary.
+pub fn news(route: u32, status: u16, logged_in: bool) -> Option<str> {
+    if status == 429 { return .Some("too many attempts") }
+    if status == 401 {
+        if route == ROUTE_RECOVER || route == ROUTE_RECOVER_START { return .Some("wrong recovery key") }
+        return if route == ROUTE_LOGIN || logged_in { .Some("wrong password") } else { .None }
+    }
+    if status >= 300 { return .None }
+    if route == ROUTE_REGISTER { return .Some("account created") }
+    if route == ROUTE_PASSWORD { return .Some("password changed") }
+    if route == ROUTE_RECOVERY { return .Some("recovery key changed") }
+    if route == ROUTE_RECOVER { return .Some("account recovered") }
+    .None
+}
+
+/// Whose account a request was about. A name that nobody has stays out of the log, because people type
+/// their password there by mistake.
+priv fn subject(text: str, known: Option<blood_chat.store.SessionUser>) -> str needs { sql.Db } fails { sql.Error } {
+    let form = std.json.decode<NameForm>(text) ?? NameForm { username: "" }
+    let name = blood_chat.auth.clean_username(form.username) ?? ""
+    if name != "" { return if blood_chat.store.has_user(name)? { name } else { "an unknown name" } }
+    if known is .Some(user) { user.username.clone() } else { "an unknown name" }
+}
+
+/// Writes a line for whoever runs the server. Someone who causes many of them can't fill the disk.
+priv fn note(gate: Shared<Mutex<Gate>>, what: str) needs { std.sys.Clock, std.sys.Stdio } {
+    let now = std.sys.Clock.now()
+    let room = gate.with_mutex { mut g => g.room_for_line(now) }
+    let .Some(left_out) = room else { return }
+    if left_out > 0 { std.sys.Stdio.eprintln("security: $left_out more lines were left out") }
+    std.sys.Stdio.eprintln("security: $what")
+}
+
+/// Whether the log takes one more line, and then how many it did not take since the last.
+pub fn Gate.room_for_line(mut g: Gate, now_ns: u64) -> Option<u64> {
+    if g.lines.allow(now_ns) { return .Some(std.mem.replace(mut g.left_out, 0)) }
+    g.left_out += 1
+    .None
 }
 
 /// Ends a session and its connections. Answers false, with nothing changed for good, when the hub is
@@ -331,6 +406,8 @@ priv fn account_request(
     inbox: std.sync.Channel<blood_chat.hub.Mail>,
     bell: std.sys.Waker,
     req: http.Request,
+    text: str,
+    address: str,
     token: str,
     known: Option<blood_chat.store.SessionUser>,
 ) -> http.Response
@@ -339,24 +416,23 @@ priv fn account_request(
     // A form on another site can't send this type without the browser asking us first.
     let kind = (req.header("Content-Type") ?? "").split(";")[0].trim()
     if !std.text.eq_ignore_ascii_case(kind, "application/json") { fail .NotJson }
-    let text = std.bytes.to_str(req.body_bytes()) ?? ""
-    let address = client_address(req.header("X-Forwarded-For"))
     let route = req.route_id()
+    let mark = cookie(site, req, DEVICE)
 
     if route == ROUTE_REGISTER_START {
         let form = read<NameForm>(text)?
-        admit(gate, .Look, "", address)?
+        admit(gate, .Look, "", address, "")?
         blood_chat.auth.check_free(form.username)?
         return http.Response.no_content()
     }
     if route == ROUTE_LOGIN_START {
         let form = read<NameForm>(text)?
-        admit(gate, .Look, "", address)?
+        admit(gate, .Look, "", address, "")?
         return private(http.Response.json(200, blood_chat.auth.settings(form.username)?))
     }
     if route == ROUTE_RECOVER_START {
         let form = read<SecretForm>(text)?
-        admit(gate, .Guess, form.username, address)?
+        admit(gate, .Recovery, form.username, address, place(form.username, known, token, mark)?)?
         let (_, key) = blood_chat.auth.check_recovery(form.username, form.secret)?
         return private(http.Response.json(200, key))
     }
@@ -364,16 +440,16 @@ priv fn account_request(
     if route == ROUTE_REGISTER || route == ROUTE_LOGIN || route == ROUTE_RECOVER {
         let (status, opened, key) = if route == ROUTE_REGISTER {
             let form = read<RegisterForm>(text)?
-            admit(gate, .Signup, "", address)?
+            admit(gate, .Signup, "", address, "")?
             (201u16, blood_chat.auth.register(form.username, form.password, form.recovery)?, Option<blood_chat.auth.SealedKey>.None)
         } else if route == ROUTE_LOGIN {
             let form = read<SecretForm>(text)?
-            admit(gate, .Guess, form.username, address)?
+            admit(gate, .Password, form.username, address, place(form.username, known, token, mark)?)?
             let (session, key) = blood_chat.auth.login(form.username, form.secret)?
             (200u16, move session, Option<blood_chat.auth.SealedKey>.Some(move key))
         } else {
             let form = read<RecoverForm>(text)?
-            admit(gate, .Guess, form.username, address)?
+            admit(gate, .Recovery, form.username, address, place(form.username, known, token, mark)?)?
             let (user, _) = blood_chat.auth.check_recovery(form.username, form.secret)?
             // Before their connections are closed, so that a mistake changes nothing.
             let _ = form.password.checked()?
@@ -387,23 +463,26 @@ priv fn account_request(
         let id = opened.user.id
         let username = opened.user.username.clone()
         let res = if key is .Some(k) {
-            http.Response.json(status, LoginView { id, username, key_version: k.key_version, sealed_key: k.sealed_key.clone() })
+            http.Response.json(status, LoginView { id, username: username.clone(), key_version: k.key_version, sealed_key: k.sealed_key.clone() })
         } else {
-            http.Response.json(status, UserView { id, username })
+            http.Response.json(status, UserView { id, username: username.clone() })
         }
-        return set_cookie(move res, site, opened.token, blood_chat.auth.SESSION_SECONDS)
+        let device = if blood_chat.auth.known_device(username, mark)?.is_some() { mark } else { blood_chat.auth.new_device(username)? }
+        // The session goes first, for simple clients that take the first cookie there is.
+        return set_cookie(set_cookie(move res, site, SESSION, opened.token, blood_chat.auth.SESSION_SECONDS), site, DEVICE, device, blood_chat.auth.DEVICE_SECONDS)
     }
 
     let .Some(user) = known else { fail .NotLoggedIn }
+    let here = place(user.username, known, token, mark)?
     // A session alone is not enough for these, or a minute at an unlocked screen would be.
     if route == ROUTE_UNLOCK {
         let form = read<UnlockForm>(text)?
-        admit(gate, .Guess, user.username, address)?
+        admit(gate, .Password, user.username, address, here)?
         return private(http.Response.json(200, blood_chat.auth.check_password(user.username, form.secret)?.1))
     }
     if route == ROUTE_PASSWORD {
         let form = read<PasswordForm>(text)?
-        admit(gate, .Guess, user.username, address)?
+        admit(gate, .Password, user.username, address, here)?
         let _ = blood_chat.auth.check_password(user.username, form.secret)?
         let _ = form.password.checked()?
         hang_up(gate, inbox, bell, blood_chat.auth.session_groups(user.id, token)?)?
@@ -411,7 +490,7 @@ priv fn account_request(
         return private(http.Response.no_content())
     }
     let form = read<RecoveryForm>(text)?
-    admit(gate, .Guess, user.username, address)?
+    admit(gate, .Password, user.username, address, here)?
     let _ = blood_chat.auth.check_password(user.username, form.secret)?
     blood_chat.auth.change_recovery(user.id, form.recovery)?
     private(http.Response.no_content())
@@ -436,24 +515,39 @@ pub enum Attempt {
     /// Asks something that anyone may know.
     Look
     Signup
-    /// Tries a password or a recovery key.
-    Guess
+    /// Tries a password.
+    Password
+    /// Tries a recovery key, which is random and too long to guess.
+    Recovery
 }
 
-priv fn admit(gate: Shared<Mutex<Gate>>, attempt: Attempt, name: str, address: str) needs { std.sys.Clock } fails { Turndown } {
+/// Where a guess at this account comes from, if someone proved there before to be its owner. Otherwise
+/// it is "", and only the address counts.
+priv fn place(username: str, known: Option<blood_chat.store.SessionUser>, token: str, mark: str) -> str
+    needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno }
+{
+    let name = blood_chat.auth.clean_username(username) ?? ""
+    if known is .Some(user) && user.username == name { return "session ${blood_chat.auth.session_group(token)}" }
+    if blood_chat.auth.known_device(name, mark)? is .Some(nonce) { "device $nonce" } else { "" }
+}
+
+priv fn admit(gate: Shared<Mutex<Gate>>, attempt: Attempt, name: str, address: str, place: str) needs { std.sys.Clock } fails { Turndown } {
     let clean = blood_chat.auth.clean_username(name) ?? ""
     let now = std.sys.Clock.now()
-    if !gate.with_mutex({ mut g => g.allows(attempt, clean, address, now) }) { fail .TooOften }
+    if !gate.with_mutex({ mut g => g.allows(attempt, clean, address, place, now) }) { fail .TooOften }
 }
 
-/// Whether one more attempt may go ahead.
-pub fn Gate.allows(mut g: Gate, attempt: Attempt, name: str, address: str, now_ns: u64) -> bool {
+/// Whether one more attempt may go ahead. `place` is what the function of that name answers.
+pub fn Gate.allows(mut g: Gate, attempt: Attempt, name: str, address: str, place: str, now_ns: u64) -> bool {
     // The address comes first, or one client could fill the other tables with made-up names.
-    if !(g.addresses.allow(address, now_ns) ?? false) { return false }
+    if !counts(mut g.addresses, address, now_ns) { return false }
     match attempt {
         .Look => true
-        .Signup => g.signups.allow(address, now_ns) ?? false
-        .Guess => (g.guesses.allow("$name $address", now_ns) ?? false) && (g.names.allow(name, now_ns) ?? false)
+        .Signup => counts(mut g.signups, customer(address), now_ns)
+        .Password | .Recovery => {
+            if !counts(mut g.guesses, "$name ${if place == "" { address } else { place }}", now_ns) { return false }
+            place != "" || attempt is .Recovery || counts(mut g.names, name, now_ns)
+        }
     }
 }
 
@@ -478,14 +572,36 @@ pub fn client_address(forwarded: Option<str>) -> str {
     }
 }
 
-priv fn set_cookie(move res: http.Response, site: Site, value: str, max_age: u64) -> http.Response {
+/// Everyone who may have the same connection as `address`: one customer can get a whole /48 of IPv6.
+pub fn customer(address: str) -> str {
+    let ip = std.sys.IpAddr.parse(address) ?? return address.clone()
+    match ip {
+        .V4(_) => address.clone()
+        .V6(v6) => {
+            let octets = v6.octets()
+            for i in 6..16 { octets[i] = 0 }
+            std.sys.Ipv6Addr.from_octets(octets).text()
+        }
+    }
+}
+
+priv fn cookie(site: Site, req: http.Request, name: str) -> str { http.Cookie.get(req.header("Cookie") ?? "", site.cookie(name)) ?? "" }
+
+priv fn set_cookie(move res: http.Response, site: Site, name: str, value: str, max_age: u64) -> http.Response {
     let options = http.CookieOptions { secure: site.secure, max_age: .Some(max_age) }
-    // Our values are hex or empty, so formatting can't refuse them.
-    private(move res).with_header("Set-Cookie", http.Cookie.format(COOKIE, value, options) ?? "")
+    // Our values are hex with a dot at most, so formatting can't refuse them.
+    private(move res).with_added_header("Set-Cookie", http.Cookie.format(site.cookie(name), value, options) ?? "")
 }
 
 /// Keeps answers about one person out of shared caches.
 priv fn private(move res: http.Response) -> http.Response { res.with_header("Cache-Control", "no-store") }
+
+/// Goes on every answer: a browser believes the type we say, and no other site may load it.
+priv fn for_us_only(move res: http.Response) -> http.Response {
+    res.with_header("X-Content-Type-Options", "nosniff").with_header("Cross-Origin-Resource-Policy", "same-origin")
+}
+
+priv fn too_often() -> http.Response { refuse(429, "too_many_attempts", "wait a minute and try again").with_header("Retry-After", "60") }
 
 priv fn refuse(status: u16, code: str, message: str) -> http.Response { http.Response.error_json(status, code, message) }
 

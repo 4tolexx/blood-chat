@@ -255,6 +255,8 @@ private fun noteText(note: Note?, peer: String, at: Long, times: Times): String?
     Note.Time -> times.clock(at)
     Note.Read -> stringResource(R.string.read_at, times.clock(at))
     Note.NobodyThere -> stringResource(R.string.not_sent_nobody, peer)
+    Note.NoReplyYet -> stringResource(R.string.not_sent_no_reply, peer)
+    Note.ServerFull -> stringResource(R.string.not_sent_full)
     Note.NoSpace -> stringResource(R.string.not_sent_space)
     Note.Refused -> stringResource(R.string.not_sent)
 }

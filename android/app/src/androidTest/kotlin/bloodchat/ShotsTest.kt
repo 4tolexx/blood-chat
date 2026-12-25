@@ -63,7 +63,7 @@ class ShotsTest {
     private val refused = listOf(line(1, 9, true, "Hi Ben"), Line.Waiting("b", "Is this you?", now, "no_such_user"))
 
     private val screens: List<Pair<String, @Composable () -> Unit>> = run {
-        val register = DoorModel(app).apply { turnTo(Doing.Register); name.setTextAndPlaceCursorAtEnd("ada"); password.setTextAndPlaceCursorAtEnd("correct horse") }
+        val register = DoorModel(app).apply { turnTo(Doing.Register); name.setTextAndPlaceCursorAtEnd("ada"); password.setTextAndPlaceCursorAtEnd("correct horse battery") }
         val recover = DoorModel(app).apply { turnTo(Doing.Recover) }
         val shown = ShownKey("0123-4567-89AB-CDEF-GHJK-MNPQ-RSTV-WXYZ", "ada")
         val changing = AccountModel(app, session).apply { turnTo(Changing.Password) }

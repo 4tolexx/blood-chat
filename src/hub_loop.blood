@@ -335,9 +335,7 @@ priv fn on_bytes(mut t: Table, mut poller: std.sys.Poller, slot: u64, bytes: [u8
     t.conns[slot].heard_at = now
     t.conns[slot].pinged = false
     t.conns[slot].framer.feed(bytes)
-    let frames: u64 = 0
     while move t.conns[slot].framer.next() is .Some(ev) {
-        frames += 1
         match move ev {
             .Text(body) => t.events.push(.Text { conn: conn_id(t, slot), body })
             .Ping(payload) => queue(mut t, slot, http.WS_OPCODE_PONG, payload.view_of())
@@ -345,6 +343,7 @@ priv fn on_bytes(mut t: Table, mut poller: std.sys.Poller, slot: u64, bytes: [u8
             .PeerClosed(code) | .Broken(code) => begin_close(mut t, slot, code)
         }
     }
+    let frames = t.conns[slot].framer.take_count()
     let each = SECOND / t.limits.per_second
     t.conns[slot].paid_until = std.num.max(t.conns[slot].paid_until, now) + frames * each
     if !t.conns[slot].held && owes(t, slot, now) && t.conns[slot].close_by == 0 {

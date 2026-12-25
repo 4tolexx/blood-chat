@@ -63,8 +63,8 @@ class LinesTest {
         val t = at(24, 12)
         assertEquals(listOf(null, Note.Sending), arranged(waiting(t), waiting(t + 1)).map { it.note })
         assertEquals(
-            listOf(Note.NobodyThere, Note.NoSpace, Note.Refused),
-            arranged(waiting(t, "no_such_user"), waiting(t + 1, "storage_full"), waiting(t + 2, "bad_body")).map { it.note },
+            listOf(Note.NobodyThere, Note.NoReplyYet, Note.NoSpace, Note.ServerFull, Note.Refused),
+            arranged(waiting(t, "no_such_user"), waiting(t + 1, "no_reply_yet"), waiting(t + 2, "storage_full"), waiting(t + 3, "server_full"), waiting(t + 4, "bad_body")).map { it.note },
         )
     }
 

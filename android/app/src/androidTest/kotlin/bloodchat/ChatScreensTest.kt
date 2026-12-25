@@ -26,7 +26,7 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
 
-private const val PASSWORD = "correct horse"
+private const val PASSWORD = "correct horse battery"
 
 /** Writing to each other, with a second person who isn't on this phone. */
 @RunWith(AndroidJUnit4::class)
@@ -233,7 +233,7 @@ class ChatScreensTest : ScreenTest() {
     @Test fun olderMessagesComeAsYouScrollAndNewOnesDontPullYouAway() {
         begin()
         runBlocking { session().store.arrived((1L..350).map { Message(it, "cy", it % 4 == 0L, "message $it", it * 60_000) }, 0) }
-        press("You: message 348".takeIf { there(it) } ?: "message 350")
+        see("message 350"); press("message 350")
         see("message 350")
         val list = screen.onNode(hasScrollToIndexAction())
         await("the first is there") { list.performTouchInput { swipeDown(durationMillis = 60) }; there("message 1") }

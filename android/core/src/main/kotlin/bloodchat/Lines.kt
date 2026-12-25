@@ -19,7 +19,7 @@ sealed interface Day {
 }
 
 /** What stands below a message. `Read` has its time too. */
-enum class Note { Sending, Time, Read, NobodyThere, NoSpace, Refused }
+enum class Note { Sending, Time, Read, NobodyThere, NoReplyYet, NoSpace, ServerFull, Refused }
 
 /** A message with everything that depends on its neighbours. `day` is there when a new one begins. */
 data class Shown(val line: Line, val starts: Boolean, val ends: Boolean, val day: Day?, val note: Note?)
@@ -46,7 +46,13 @@ fun arrange(lines: List<Line>, readByPeer: Long, zone: ZoneId, now: Long): List<
             else -> Day.On(days[i])
         }
         val note = when {
-            line is Line.Waiting && line.failed != null -> when (line.failed) { "no_such_user" -> Note.NobodyThere; "storage_full" -> Note.NoSpace; else -> Note.Refused }
+            line is Line.Waiting && line.failed != null -> when (line.failed) {
+                "no_such_user" -> Note.NobodyThere
+                "no_reply_yet" -> Note.NoReplyYet
+                "storage_full" -> Note.NoSpace
+                "server_full" -> Note.ServerFull
+                else -> Note.Refused
+            }
             line is Line.Waiting -> if (ends) Note.Sending else null
             i == read -> Note.Read
             else -> if (ends) Note.Time else null

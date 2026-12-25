@@ -21,7 +21,8 @@ import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
 
 private val JSON = "application/json".toMediaType()
-private const val COOKIE = "session"
+/** Over HTTPS the server uses the `__Host-` name, which binds the cookie to exactly this host. */
+private fun cookieName(base: HttpUrl) = if (base.isHttps) "__Host-session" else "session"
 
 /** What the server says may grow: see PROTOCOL.md. */
 internal val json = Json { ignoreUnknownKeys = true }
@@ -44,11 +45,11 @@ class Server(val base: HttpUrl, private val vault: Vault, client: OkHttpClient) 
         override fun loadForRequest(url: HttpUrl): List<Cookie> {
             val token = vault.session()
             if (token == null || url.host != base.host || url.port != base.port) return emptyList()
-            return listOf(Cookie.Builder().name(COOKIE).value(token).hostOnlyDomain(base.host).build())
+            return listOf(Cookie.Builder().name(cookieName(base)).value(token).hostOnlyDomain(base.host).build())
         }
 
         override fun saveFromResponse(url: HttpUrl, cookies: List<Cookie>) {
-            val session = cookies.lastOrNull { it.name == COOKIE } ?: return
+            val session = cookies.lastOrNull { it.name == cookieName(base) } ?: return
             vault.keepSession(session.value.takeIf { it.isNotEmpty() && session.expiresAt > System.currentTimeMillis() })
         }
     }

@@ -42,3 +42,17 @@ test "a change of presence reaches everyone who shares it, listed at the start o
     let gone = h.take([.Closed { conn: blood_chat.hub.ConnId { slot: 1, serial: 1 } }]).out
     assert gone == [blood_chat.hub.Send { to: [blood_chat.hub.ConnId { slot: 2, serial: 2 }], text: "{\"type\":\"presence\",\"user\":\"ada\",\"online\":false}" }]
 }
+
+priv fn stored(fresh: bool) -> blood_chat.store.Saved { .Stored { id: 1, recipient_id: 2, sender: "ada", created_at: 0, fresh, met: .None } }
+
+test "a full database is logged once, until a message is stored again" {
+    let h = Hub.new(PAGE_ROWS)
+    assert h.room_changed([stored(true)]) is .None
+    assert h.room_changed([stored(false), .ServerFull]) is .Some(_)
+    // None of these says that there is room, and someone could send them without end.
+    assert h.room_changed([.ServerFull]) is .None
+    assert h.room_changed([.NoReplyYet, .Full, .NoSuchUser, stored(false)]) is .None
+    assert h.room_changed([]) is .None
+    assert h.room_changed([stored(true)]) == .Some("the database has room for messages again")
+    assert h.room_changed([stored(true)]) is .None
+}

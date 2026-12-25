@@ -42,7 +42,7 @@ class UnknownsTest {
         val cookie = http.newCall(Request.Builder().url("${BuildConfig.SERVER}/register").post(body.toRequestBody("application/json".toMediaType())).build())
             .execute().use {
                 assertEquals(it.body.string(), 201, it.code)
-                it.header("Set-Cookie")!!.substringBefore(";")
+                it.headers("Set-Cookie").first().substringBefore(";")
             }
 
         val heard = LinkedBlockingQueue<String>()

@@ -11,7 +11,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 
 /** Someone else, on another phone, without a screen. */
-class Person(val name: String = someName(), val password: String = "correct horse") {
+class Person(val name: String = someName(), val password: String = "correct horse battery") {
     private val life = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val vault = MemoryVault()
     private val server = Server(BuildConfig.SERVER.toHttpUrl(), vault, OkHttpClient().fromAnywhere())

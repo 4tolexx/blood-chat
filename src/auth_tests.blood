@@ -136,3 +136,17 @@ test "the database holds neither the secrets nor the token" {
         assert sql.scalar<i64>("SELECT count(*) FROM recovery_keys WHERE length(secret_hash) = 32 AND secret_hash <> x'${hex(2, 32)}'", [])? == 1
     }
 }
+
+test "a device is known by a mark that only we can make, and for one name" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live } {
+        blood_chat.store.migrate()?
+        let mark = new_device("ada")?
+        let nonce = known_device("ada", mark)? ?? return assert false
+        assert mark.starts_with(nonce) && nonce.len() == 32
+        assert known_device("ada", new_device("ada")?)? != .Some(nonce.clone())
+        assert known_device("ben", mark)? is .None
+        for bad in ["", ".", nonce.clone(), "$nonce.", "$nonce.${"0".repeat(64)}", "$mark.x", "${"0".repeat(32)}${mark[32..]}"] {
+            assert known_device("ada", bad)? is .None
+        }
+    }
+}

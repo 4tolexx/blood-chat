@@ -7,7 +7,8 @@
 const MEMORY_KIB = 65_536, PASSES = 3;
 /** Far more than anyone uses. A server that asks for more only wants to freeze the page. */
 const MAX_MEMORY_KIB = 1_048_576, MAX_PASSES = 16;
-export const MIN_PASSWORD = 8;
+/** For new passwords. Whoever steals the database can guess offline, and only length stops that. */
+export const MIN_PASSWORD = 15;
 
 /** The server sent something that a correct one never sends, so we stopped. */
 export class BadServer extends Error {}

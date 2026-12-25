@@ -93,7 +93,7 @@ class LyingServerTest {
         vault.keepKey("ada", newer)
         caught { account.logIn("ada", "correct horse") }
         sealed = SealedKey(2, recovery.sealed_key)
-        caught { account.recover("ada", recoveryKey, "a new password") { fail("no key may be shown"); true } }
+        caught { account.recover("ada", recoveryKey, "a much newer password") { fail("no key may be shown"); true } }
         assertTrue(asked.none { it.first == "/recover" })
         assertEquals(newer.key.toHexString(), vault.key("ada")!!.key.toHexString())
     }
@@ -123,7 +123,7 @@ class LyingServerTest {
         notKept { account.logIn("ada", "correct horse") }
         assertEquals("/logout", asked.last().first)
         assertNull(vault.session()); assertNull(vault.username())
-        notKept { account.signUp("ada", "correct horse") { true } }
+        notKept { account.signUp("ada", "correct horse battery") { true } }
         assertEquals(listOf("/register", "/logout"), asked.takeLast(2).map { it.first })
     }
 
@@ -135,10 +135,10 @@ class LyingServerTest {
         val shown = mutableListOf(recoveryKey)
         account.logIn("ada", "correct horse")
         sealed = SealedKey(2, recovery.sealed_key)
-        account.recover("ada", recoveryKey, "a new password") { shown += it; true }
+        account.recover("ada", recoveryKey, "a much newer password") { shown += it; true }
         account.signUp("ada", "another password") { shown += it; true }
         assertEquals(3, shown.size)
-        val secrets = listOf("correct horse", "a new password", "another password", truth.toHexString(), vault.key("ada")!!.key.toHexString()) + shown + shown.map(::tidy)
+        val secrets = listOf("correct horse", "a much newer password", "another password", truth.toHexString(), vault.key("ada")!!.key.toHexString()) + shown + shown.map(::tidy)
         assertTrue(asked.any { it.first == "/recover" } && asked.any { it.first == "/register" })
         for ((path, body) in asked) for (secret in secrets) assertTrue(path, secret !in body)
     }

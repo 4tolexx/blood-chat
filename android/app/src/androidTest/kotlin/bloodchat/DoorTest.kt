@@ -34,7 +34,7 @@ import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
 
-private const val PASSWORD = "correct horse"
+private const val PASSWORD = "correct horse battery"
 
 /** Getting in, as a person does it, against the real server. */
 @RunWith(AndroidJUnit4::class)
@@ -106,7 +106,7 @@ class DoorTest : ScreenTest() {
         press("Forgot your password?")
         type("Username", name)
         type("Recovery key", key.lowercase().replace("-", " "))
-        type("New password", "a new password")
+        type("New password", "a much newer password")
         press("Set new password")
         val fresh = shownKey()
         assertNotEquals(key, fresh)
@@ -114,7 +114,7 @@ class DoorTest : ScreenTest() {
         see("Account")
         logOut()
         see("New here?")
-        logIn("a new password")
+        logIn("a much newer password")
         see("Account")
     }
 
@@ -164,9 +164,9 @@ class DoorTest : ScreenTest() {
     @Test fun saysWhatIsWrongWithoutAskingTheServer() {
         press("Create an account")
         type("Username", name)
-        type("Password", "1234567")
+        type("Password", "12345678901234")
         press("Create account")
-        see("Use at least 8 characters for the password.")
+        see("Use at least 15 characters for the password. A few unrelated words are easy to remember.")
         screen.onNode(hasTestTag("busy")).assertDoesNotExist()
     }
 
@@ -175,7 +175,7 @@ class DoorTest : ScreenTest() {
         press("Account")
         press("Change password")
         type("Current password", "not the password")
-        type("New password", "a new password")
+        type("New password", "a much newer password")
         press("Save new password")
         see("That isn’t your current password.")
         type("Current password", PASSWORD)
@@ -183,20 +183,21 @@ class DoorTest : ScreenTest() {
         see("Your password is changed. You are logged out everywhere else.")
 
         press("Make a new recovery key")
-        type("Current password", "a new password")
+        type("Current password", "a much newer password")
         press("Make the key")
         val fresh = shownKey()
         assertNotEquals(key, fresh)
         confirm(fresh)
         see("Your new recovery key works from now on.")
 
-        // Both old ways in are closed, and both new ones open.
+        // Both old ways in are closed, and both new ones open. From another phone, because this one has used up its guesses.
+        val other = Person(name).account
         runBlocking {
             fun refused(code: String, work: suspend () -> Unit) = try { runBlocking { work() }; throw AssertionError("expected $code") } catch (e: Refused) { assertEquals(code, e.code) }
-            refused("wrong_login") { app.account.logIn(name, PASSWORD) }
-            refused("wrong_recovery") { app.account.recover(name, key, PASSWORD) { true } }
-            app.account.logIn(name, "a new password")
-            assertNotNull(app.account.recover(name, fresh, PASSWORD) { true })
+            refused("wrong_login") { other.logIn(name, PASSWORD) }
+            refused("wrong_recovery") { other.recover(name, key, PASSWORD) { true } }
+            other.logIn(name, "a much newer password")
+            assertNotNull(other.recover(name, fresh, PASSWORD) { true })
         }
     }
 

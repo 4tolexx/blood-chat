@@ -17,16 +17,16 @@ priv const PAGE_BYTES: u64 = 65_536
 /// Conversations whose status follows the last page. With the longest names they take about 160 KB, so
 /// that with a full page they still fit in a connection's send buffer. Later changes have no such limit.
 priv const MAX_PEERS: i64 = 500
-/// What one person's messages may take in the database: about 3 million short ones.
-priv const MAX_STORED: i64 = 1_000_000_000
+/// What one person's messages may take in the database: about 300,000 short ones.
+priv const MAX_STORED: i64 = 100_000_000
 
 @derive(Copy)
 priv struct Seat {
     user_id: i64
     /// Its history has been sent to the end, so new messages may follow.
     live: bool = false
-    /// Its history reached the end at least once. Stays true if a later `sync` fails, so that a
-    /// moment of database trouble doesn't make anyone look offline.
+    /// Its history reached the end at least once. From then on it hears all news about status, also while
+    /// it reads old messages again, so it never needs the whole list a second time.
     present: bool = false
 }
 
@@ -44,6 +44,8 @@ pub struct Hub {
     /// The ids of those who are online, by username.
     priv names: Map<str, i64>
     priv page_rows: i64
+    /// The database has no room for messages, and the log says so.
+    priv full: bool = false
 }
 
 /// What a turn needs from the database. `asked` lines up with `drafts`, and `readers` with `readings`.
@@ -134,6 +136,8 @@ pub fn Hub.saved(mut h: Hub, work: Work, saved: Option<blood_chat.store.Batch>, 
         }
         match batch.sent[i] {
             .NoSuchUser => out.push(only(conn, blood_chat.protocol.refusal(blood_chat.protocol.NO_SUCH_USER, d.client_id)))
+            .NoReplyYet => out.push(only(conn, blood_chat.protocol.refusal(blood_chat.protocol.NO_REPLY_YET, d.client_id)))
+            .ServerFull => out.push(only(conn, blood_chat.protocol.refusal(blood_chat.protocol.SERVER_FULL, d.client_id)))
             .Full => out.push(only(conn, blood_chat.protocol.refusal(blood_chat.protocol.STORAGE_FULL, d.client_id)))
             .Stored { id, recipient_id, sender, created_at, fresh, met } => {
                 out.push(only(conn, .Ack { client_id: d.client_id.clone(), id, created_at }))
@@ -160,8 +164,8 @@ pub fn Hub.saved(mut h: Hub, work: Work, saved: Option<blood_chat.store.Batch>, 
             .Stored { sender_id, reader, up_to, fresh, mutual } => {
                 let to: Vec<blood_chat.hub.ConnId> = [conn]
                 if fresh {
-                    h.add_live(mut to, user_id, .Some(conn))
-                    if mutual { h.add_live(mut to, sender_id, .None) }
+                    h.add_present(mut to, user_id, .Some(conn))
+                    if mutual { h.add_present(mut to, sender_id, .None) }
                 }
                 let news = blood_chat.protocol.Reply.Read { reader: reader.clone(), sender: work.readings[i].sender.clone(), up_to }
                 out.push(blood_chat.hub.Send { to, text: news.encode() })
@@ -196,10 +200,10 @@ priv fn Hub.sharing(h: Hub, user_id: i64, wrote: Set<i64>) -> Vec<i64> {
     out
 }
 
-/// One message for every live connection of these people.
+/// News about status for these people, on every connection that has caught up once.
 priv fn Hub.tell(h: Hub, users: [i64], move news: blood_chat.protocol.Reply, mut out: Vec<blood_chat.hub.Send>) {
     let to: Vec<blood_chat.hub.ConnId> = []
-    for u in users { h.add_live(mut to, u, .None) }
+    for u in users { h.add_present(mut to, u, .None) }
     if to.len() > 0 { out.push(blood_chat.hub.Send { to, text: news.encode() }) }
 }
 
@@ -219,11 +223,19 @@ priv fn Hub.audience(h: Hub, sender_id: i64, recipient_id: i64, from_conn: blood
     to
 }
 
-/// The one place that goes from a user to their connections.
+/// A user's connections that new messages may reach.
 priv fn Hub.add_live(h: Hub, mut to: Vec<blood_chat.hub.ConnId>, user_id: i64, skip: Option<blood_chat.hub.ConnId>) {
     let .Some(conns) = h.users.get_view(user_id) else { return }
     for c in conns.view_of() {
         if !(skip is .Some(s) && s == c) && h.is_live(c) { to.push(c) }
+    }
+}
+
+/// A user's connections that news about status may reach.
+priv fn Hub.add_present(h: Hub, mut to: Vec<blood_chat.hub.ConnId>, user_id: i64, skip: Option<blood_chat.hub.ConnId>) {
+    let .Some(conns) = h.users.get_view(user_id) else { return }
+    for c in conns.view_of() {
+        if !(skip is .Some(s) && s == c) && h.is_present(c) { to.push(c) }
     }
 }
 
@@ -252,7 +264,7 @@ pub fn Hub.synced(mut h: Hub, sync: Sync, move page: Option<blood_chat.store.Pag
         sent += 1
     }
     let more = sent < total
-    if !more {
+    if !more && !h.is_present(sync.conn) {
         h.send_status(sync.conn, username, peers, mut out)
         h.arrive(sync.user_id, move username, wrote, mut out)
     }
@@ -266,7 +278,7 @@ priv fn Hub.send_status(h: Hub, conn: blood_chat.hub.ConnId, me: str, peers: Vec
         if p.read > 0 { out.push(only(conn, .Read { reader: me.clone(), sender: p.username.clone(), up_to: p.read })) }
         if !p.mutual { continue }
         if p.read_by_peer > 0 { out.push(only(conn, .Read { reader: p.username.clone(), sender: me.clone(), up_to: p.read_by_peer })) }
-        // Offline is said too: this connection may have missed it while its last sync was failing.
+        // Offline is said too: a client may still believe what it heard on its last connection.
         out.push(only(conn, .Presence { user: p.username.clone(), online: h.online.contains(p.id) }))
     }
 }
@@ -316,29 +328,41 @@ priv fn only(conn: blood_chat.hub.ConnId, reply: blood_chat.protocol.Reply) -> b
     blood_chat.hub.Send { to: [conn], text: reply.encode() }
 }
 
-/// The chat application, as the connection loop sees it.
-pub layer Live: blood_chat.hub.App needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Stdio } {
+/// The chat application, as the connection loop sees it. `max_database` is in bytes.
+pub layer Live(max_database: i64): blood_chat.hub.App needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Stdio } {
     let state: Shared<Mutex<Hub>> = Shared.new_mutex(Hub.new(PAGE_ROWS))
 
     fn turn(events: Vec<blood_chat.hub.Event>) -> Vec<blood_chat.hub.Send> {
-        state.with_mutex { mut h => run_turn(mut h, events) }
+        state.with_mutex { mut h => run_turn(mut h, events, blood_chat.store.Room { person: MAX_STORED, database: max_database }) }
     }
 }
 
-priv fn run_turn(mut h: Hub, events: Vec<blood_chat.hub.Event>) -> Vec<blood_chat.hub.Send>
+priv fn run_turn(mut h: Hub, events: Vec<blood_chat.hub.Event>, room: blood_chat.store.Room) -> Vec<blood_chat.hub.Send>
     needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Stdio }
 {
     let work = h.take(events)
     let out: Vec<blood_chat.hub.Send> = std.mem.replace(mut work.out, [])
     if work.drafts.len() + work.readings.len() > 0 {
-        let saved = or_log("saving", try blood_chat.store.save(work.drafts, work.readings, std.time.wall_ns() / 1_000_000, MAX_STORED))
+        let saved = or_log("saving", try blood_chat.store.save(work.drafts, work.readings, std.time.wall_ns() / 1_000_000, room))
+        if saved is .Some(batch) && h.room_changed(batch.sent) is .Some(line) { std.sys.Stdio.eprintln(line) }
         h.saved(work, saved, mut out)
     }
     for s in work.syncs {
-        let page = or_log("reading messages", try blood_chat.store.page_after(s.user_id, s.after_id, h.rows_to_read(), MAX_PEERS))
+        let page = or_log("reading messages", try blood_chat.store.page_after(s.user_id, s.after_id, h.rows_to_read(), MAX_PEERS, !h.is_present(s.conn)))
         h.synced(s, move page, mut out)
     }
     out
+}
+
+/// What to log after a turn: once that the database is full, and once that it no longer is.
+pub fn Hub.room_changed(mut h: Hub, sent: Vec<blood_chat.store.Saved>) -> Option<str> {
+    let was = h.full
+    for s in sent {
+        // Anything else says nothing about the room.
+        if s is .ServerFull { h.full = true } else if s is .Stored { fresh: true, .. } { h.full = false }
+    }
+    if h.full == was { return .None }
+    .Some(if h.full { "error: the database has reached MAX_DATABASE_MB, so new messages are refused" } else { "the database has room for messages again" })
 }
 
 priv fn or_log<T>(what: str, move r: Result<T, sql.Error>) -> Option<T> needs { std.sys.Stdio } {

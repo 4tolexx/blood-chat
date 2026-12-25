@@ -53,6 +53,16 @@ await Promise.all(senders.map(async ({ username, cookie }) => {
     ws.send(JSON.stringify({ type: "sync", after_id: 0 }));
   });
 }));
+// Someone who never got an answer may send only a few, so each writes to their partner first.
+await Promise.all(senders.map(async ({ cookie }, i) => {
+  const ws = await connect(cookie);
+  await new Promise((ok) => {
+    ws.onmessage = ok;
+    ws.send(JSON.stringify({ type: "send", client_id: `${run}:first`, to: senders[i ^ 1].username, body: "hello" }));
+  });
+  ws.close();
+}));
+delivered = 0;
 const waits = [];
 let on = true;
 const talkers = await Promise.all(range(busy).map(async (i) => {

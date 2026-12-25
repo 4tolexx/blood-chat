@@ -3,7 +3,8 @@
 ///
 /// Ada has written to Ben. Ben has two devices, may read her message and may reply once. Everyone
 /// connects, syncs and drops out at any moment, and reading the database can fail. Whoever has caught
-/// up must believe exactly what is true, but nothing about the other person before Ben's reply.
+/// up once must believe exactly what is true from then on, but nothing about the other person before
+/// Ben's reply. The whole list is sent only once per connection.
 namespace blood_chat.status_model
 
 priv const ADA: u64 = 0
@@ -15,11 +16,11 @@ priv enum Link {
     Away
     Catching
     Live
-    /// It had caught up, and then a later sync failed.
+    /// It had caught up, and is behind with its messages again, because a later sync failed.
     Behind
 }
 
-/// One connection and what it was told. `read` is whether Ben has read Ada's message.
+/// One device, its connection, and what it was told, which it still believes after dropping out. `read` is whether Ben has read Ada's message.
 @derive(Eq, Hash, Copy, Show)
 priv struct Device {
     link: Link = .Away
@@ -48,7 +49,7 @@ priv enum Act {
 }
 
 @derive(Eq, Copy)
-priv enum Bug { None, OfflineAtFirstDrop, StrangersToldToo, OfflineLeftOut }
+priv enum Bug { None, OfflineAtFirstDrop, StrangersToldToo, OfflineLeftOut, BehindForgotten }
 
 @derive(Copy)
 priv struct Rules { bug: Bug }
@@ -61,28 +62,35 @@ priv fn online(w: World, ada: bool) -> bool {
     if ada { here(w.devices[ADA]) } else { here(w.devices[PHONE]) || here(w.devices[LAPTOP]) }
 }
 
-/// Tells one person's live devices about the other.
+/// Whether news reaches this device.
+priv fn hears(rules: Rules, d: Device) -> bool { if rules.bug is .BehindForgotten { d.link is .Live } else { here(d) } }
+
+/// Tells one person's devices about the other.
 priv fn tell_online(rules: Rules, mut w: World, ada: bool, peer_online: bool) {
     if !w.replied && !(rules.bug is .StrangersToldToo) { return }
     for i in 0..w.devices.len() {
-        if is_ada(i) == ada && w.devices[i].link is .Live { w.devices[i].peer_online = peer_online }
+        if is_ada(i) == ada && hears(rules, w.devices[i]) { w.devices[i].peer_online = peer_online }
     }
 }
 
-priv fn tell_read(mut w: World) {
+priv fn tell_read(rules: Rules, mut w: World) {
     for i in 0..w.devices.len() {
-        if w.devices[i].link is .Live && (!is_ada(i) || w.replied) { w.devices[i].read = true }
+        if hears(rules, w.devices[i]) && (!is_ada(i) || w.replied) { w.devices[i].read = true }
     }
 }
 
 priv fn drop_out(rules: Rules, mut w: World, who: u64) {
     let ada = is_ada(who)
     let was = online(w, ada)
-    w.devices[who] = Device {}
+    w.devices[who].link = .Away
     if was && (!online(w, ada) || rules.bug is .OfflineAtFirstDrop) { tell_online(rules, mut w, !ada, false) }
 }
 
 priv fn catch_up(rules: Rules, mut w: World, who: u64) {
+    if here(w.devices[who]) {
+        w.devices[who].link = .Live
+        return
+    }
     let ada = is_ada(who)
     let was = online(w, ada)
     let theirs = online(w, !ada)
@@ -96,7 +104,7 @@ priv fn reply(rules: Rules, mut w: World) {
     w.replied = true
     if online(w, false) { tell_online(rules, mut w, true, true) }
     if online(w, true) { tell_online(rules, mut w, false, true) }
-    if w.read { tell_read(mut w) }
+    if w.read { tell_read(rules, mut w) }
 }
 
 priv fn connected(w: World, who: u64) -> bool { !(w.devices[who].link is .Away) }
@@ -123,7 +131,7 @@ priv fn step(rules: Rules, s: World, a: Act) -> Option<World> {
         .Read { who } => {
             if s.read || !connected(s, who) { return .None }
             w.read = true
-            tell_read(mut w)
+            tell_read(rules, mut w)
             w.devices[who].read = true
         }
         .Reply { who } => {
@@ -172,7 +180,7 @@ impl verify.Model<World, Act> for Rules {
         for i in 0..s.devices.len() {
             let d = s.devices[i]
             if !s.replied && (d.peer_online || (is_ada(i) && d.read)) { broken.push(broke("stranger", "was told")) }
-            if !(d.link is .Live) { continue }
+            if !here(d) { continue }
             if d.peer_online != (s.replied && online(s, !is_ada(i))) { broken.push(broke("presence", "believes what isn't so")) }
             if d.read != (s.read && (s.replied || !is_ada(i))) { broken.push(broke("read", "believes what isn't so")) }
         }
@@ -261,11 +269,6 @@ priv fn conn_of(r: Real, who: u64) -> blood_chat.hub.ConnId fails { verify.Refus
     if r.conns[who] is .Some(c) { c } else { fail verify.Refused {} }
 }
 
-priv fn forget(mut r: Real, who: u64) {
-    r.conns[who] = .None
-    r.told[who] = Device {}
-}
-
 impl verify.Sut<World, Act> for Real {
     fn reset(mut sut: Self) { sut = real() }
 
@@ -280,7 +283,7 @@ impl verify.Sut<World, Act> for Real {
             }
             .Drop { who } => {
                 let conn = conn_of(sut, who)?
-                forget(mut sut, who)
+                sut.conns[who] = .None
                 turn(mut sut, [.Closed { conn }], false)
             }
             .Sync { who, db_fails } => turn(mut sut, [says(conn_of(sut, who)?, SYNC)], db_fails)
@@ -295,7 +298,7 @@ impl verify.Sut<World, Act> for Real {
             .Swap { gone, here } => {
                 let old = conn_of(sut, gone)?
                 let sync = says(conn_of(sut, here)?, SYNC)
-                forget(mut sut, gone)
+                sut.conns[gone] = .None
                 turn(mut sut, [sync, .Closed { conn: old }], false)
             }
             .ReplyDuringSync { who } => {
@@ -333,6 +336,7 @@ test "the rules catch the bugs they are there for" {
     verify.assert_all_break([
         verify.breaks("offline at the first drop", explore_with(.OfflineAtFirstDrop), op: .Some("presence")),
         verify.breaks("strangers told too", explore_with(.StrangersToldToo), op: .Some("stranger")),
+        verify.breaks("a device that is behind forgotten", explore_with(.BehindForgotten), op: .Some("presence")),
         verify.breaks("offline left out", explore_with(.OfflineLeftOut), op: .Some("presence")),
     ])
 }

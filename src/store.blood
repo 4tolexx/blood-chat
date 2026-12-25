@@ -89,6 +89,14 @@ priv const KEYS: str = """
     CREATE INDEX sessions_by_user ON sessions(user_id);
     """
 
+/// How many messages someone sent before the other person was seen to have answered. `ANSWERED` from then
+/// on. Whoever wrote before this was counted starts at 0.
+priv const STRANGERS: str = "ALTER TABLE talks ADD COLUMN unanswered INTEGER NOT NULL DEFAULT 0;"
+
+/// What someone may write to a person who has never written to them.
+priv const MAX_UNANSWERED: i64 = 5
+priv const ANSWERED: i64 = -1
+
 @derive(sql.Row, Eq, Show)
 pub struct User {
     pub id: i64
@@ -139,6 +147,7 @@ priv fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 3, name: "talks", up: TALKS },
         sql.Migration { version: 4, name: "space", up: SPACE },
         sql.Migration { version: 5, name: "keys", up: KEYS },
+        sql.Migration { version: 6, name: "strangers", up: STRANGERS },
     ]
 }
 
@@ -150,6 +159,8 @@ pub fn migrate() needs { sql.Db } fails { sql.Error } {
 
 /// The server's own secret called `name`. The first time, it becomes `fresh`.
 pub fn server_secret(name: str, fresh: Vec<u8>) -> Vec<u8> needs { sql.Db } fails { sql.Error } {
+    // Looks first, because even an insert that changes nothing waits for the hub to finish writing.
+    if sql"SELECT value FROM server_secrets WHERE name = $name".scalar_opt<Vec<u8>>()? is .Some(value) { return value }
     let _ = sql"INSERT INTO server_secrets(name, value) VALUES($name, $fresh) ON CONFLICT(name) DO NOTHING".exec()?
     sql"SELECT value FROM server_secrets WHERE name = $name".scalar<Vec<u8>>()?
 }
@@ -278,8 +289,19 @@ pub enum Saved {
     /// have both written, and holds the last id its sender had read from the other.
     Stored { id: i64, recipient_id: i64, sender: str, created_at: i64, fresh: bool, met: Option<i64> }
     NoSuchUser
+    /// The recipient has never written to the sender, who has sent all that a stranger may.
+    NoReplyYet
     /// The sender has used up the space one person may take.
     Full
+    /// The whole database has.
+    ServerFull
+}
+
+/// How much may be stored, in bytes: one person's messages, and the whole database.
+@derive(Copy)
+pub struct Room {
+    pub person: i64
+    pub database: i64
 }
 
 @derive(sql.Row, Eq, Show)
@@ -329,22 +351,30 @@ pub struct Batch {
 }
 
 /// Stores a whole turn in one transaction, so a busy one waits for the disk once. Either all of it is
-/// stored when this returns, or it fails and none is. `most` is what one person's messages may take.
-pub fn save(drafts: Vec<Draft>, readings: Vec<Reading>, now_ms: i64, most: i64) -> Batch needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+/// stored when this returns, or it fails and none is.
+pub fn save(drafts: Vec<Draft>, readings: Vec<Reading>, now_ms: i64, room: Room) -> Batch needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
     // An ack promises the message is stored, so the commit has to reach the disk itself. Set each
     // time, because Blood silently replaces a damaged connection with one that has the default.
     sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+    // Only messages are refused, and reads and logins take little, so they go on.
+    let full = drafts.len() > 0 && size()? >= room.database
     sql.tx_write({ mut t =>
         provide { sql.InTx(t.id()) } {
             let batch = Batch { sent: Vec.with_capacity(drafts.len()), read: Vec.with_capacity(readings.len()) }
-            for d in drafts { batch.sent.push(save_message(d, now_ms, most)?) }
+            for d in drafts { batch.sent.push(save_message(d, now_ms, room.person, full)?) }
             for r in readings { batch.read.push(save_reading(r)?) }
             batch
         }
     })?
 }
 
-priv fn save_message(d: Draft, now_ms: i64, most: i64) -> Saved needs { sql.Db } fails { sql.Error } {
+/// The bytes the database takes, without the pages that are free to be used again.
+priv fn size() -> i64 needs { sql.sqlite.Sqlite } fails { sql.Error } {
+    let used = sql.sqlite.Sqlite.pragma_i64("page_count")? - sql.sqlite.Sqlite.pragma_i64("freelist_count")?
+    used * sql.sqlite.Sqlite.pragma_i64("page_size")?
+}
+
+priv fn save_message(d: Draft, now_ms: i64, most: i64, full: bool) -> Saved needs { sql.Db } fails { sql.Error } {
     let sender_id = d.sender_id
     let to = d.to
     let route = sql"SELECT s.username AS sender, r.id AS recipient_id FROM users s JOIN users r ON r.username = $to WHERE s.id = $sender_id".query_opt<Route>()?
@@ -354,8 +384,13 @@ priv fn save_message(d: Draft, now_ms: i64, most: i64) -> Saved needs { sql.Db }
     let body = d.body
     let used = sql"SELECT bytes FROM space WHERE user_id = $sender_id".scalar_opt<i64>()?
     let bytes = (used ?? 0) + body.len().to_i64() + MESSAGE_COST
-    // A resend of something already stored still gets its ack.
-    if bytes > most { return first_sent(sender_id, client_id, r.sender)? ?? .Full }
+    let mine = if sender_id == recipient_id { Option<Talk>.None } else { talk(sender_id, recipient_id)? }
+    let waits = mine is .Some(t) && t.unanswered >= MAX_UNANSWERED && !has_written(recipient_id, sender_id)?
+    if waits || full || bytes > most {
+        let why: Saved = if waits { .NoReplyYet } else if full { .ServerFull } else { .Full }
+        // A resend of something already stored still gets its ack.
+        return first_sent(sender_id, client_id, r.sender)? ?? move why
+    }
     let added = sql"INSERT INTO messages(sender_id, recipient_id, client_id, body, created_at) VALUES($sender_id, $recipient_id, $client_id, $body, $now_ms) ON CONFLICT(sender_id, client_id) DO NOTHING RETURNING id".scalar_opt<i64>()?
     if added is .Some(id) {
         if used.is_some() {
@@ -363,7 +398,7 @@ priv fn save_message(d: Draft, now_ms: i64, most: i64) -> Saved needs { sql.Db }
         } else {
             let _ = sql"INSERT INTO space(user_id, bytes) VALUES($sender_id, $bytes)".exec()?
         }
-        let met = note_writing(sender_id, recipient_id)?
+        let met = if sender_id == recipient_id { Option<i64>.None } else { note_writing(sender_id, recipient_id, mine)? }
         return .Stored { id, recipient_id, sender: r.sender, created_at: now_ms, fresh: true, met }
     }
     first_sent(sender_id, client_id, r.sender)? ?? fail .NotFound
@@ -381,27 +416,30 @@ priv struct Talk {
     id: i64
     wrote: bool
     last_read_id: i64
+    unanswered: i64
 }
 
 priv fn talk(user_id: i64, peer_id: i64) -> Option<Talk> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, wrote, last_read_id FROM talks INDEXED BY talks_by_pair WHERE user_id = $user_id AND peer_id = $peer_id".query_opt<Talk>()?
+    sql"SELECT id, wrote, last_read_id, unanswered FROM talks INDEXED BY talks_by_pair WHERE user_id = $user_id AND peer_id = $peer_id".query_opt<Talk>()?
 }
 
 priv fn has_written(user_id: i64, peer_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
     if talk(user_id, peer_id)? is .Some(t) { t.wrote } else { false }
 }
 
-/// Remembers that one user has written to another. Answers what `Saved.met` holds.
-priv fn note_writing(user_id: i64, peer_id: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
-    if user_id == peer_id { return .None }
+/// Remembers that one user has written to another. `mine` is what they did there before, and says that
+/// they may write. Answers what `Saved.met` holds.
+priv fn note_writing(user_id: i64, peer_id: i64, mine: Option<Talk>) -> Option<i64> needs { sql.Db } fails { sql.Error } {
     let last_read_id: i64 = 0
-    if talk(user_id, peer_id)? is .Some(t) {
+    if mine is .Some(t) {
+        // Past the limit there must have been an answer. Noting that spares looking again for each message.
+        let unanswered = if t.unanswered == ANSWERED || t.unanswered >= MAX_UNANSWERED { ANSWERED } else { t.unanswered + 1 }
+        let id = t.id
+        if unanswered != t.unanswered { let _ = sql"UPDATE talks SET wrote = 1, unanswered = $unanswered WHERE id = $id".exec()? }
         if t.wrote { return .None }
         last_read_id = t.last_read_id
-        let id = t.id
-        let _ = sql"UPDATE talks SET wrote = 1 WHERE id = $id".exec()?
     } else {
-        let _ = sql"INSERT INTO talks(user_id, peer_id, wrote, last_read_id) VALUES($user_id, $peer_id, 1, 0)".exec()?
+        let _ = sql"INSERT INTO talks(user_id, peer_id, wrote, last_read_id, unanswered) VALUES($user_id, $peer_id, 1, 0, 1)".exec()?
     }
     if has_written(peer_id, user_id)? { .Some(last_read_id) } else { .None }
 }
@@ -470,11 +508,11 @@ pub struct Peer {
 }
 
 /// Up to `limit` messages after `after_id` that `user_id` sent or received. When there are fewer, that
-/// was the end, and up to `max_peers` conversations come with them.
-pub fn page_after(user_id: i64, after_id: i64, limit: i64, max_peers: i64) -> Page needs { sql.Db } fails { sql.Error } {
+/// was the end, and if `with_status`, up to `max_peers` conversations come with them.
+pub fn page_after(user_id: i64, after_id: i64, limit: i64, max_peers: i64, with_status: bool) -> Page needs { sql.Db } fails { sql.Error } {
     let messages = messages_after(user_id, after_id, limit)?
     let username = username(user_id)?
-    if messages.len() >= limit.to_u64() { return Page { username, messages, peers: [], wrote: [] } }
+    if !with_status || messages.len() >= limit.to_u64() { return Page { username, messages, peers: [], wrote: [] } }
     let talks = sql"SELECT peer_id, wrote, last_read_id FROM talks INDEXED BY talks_by_pair WHERE user_id = $user_id".query_as<OwnTalk>()?
     let wrote: Vec<i64> = []
     for t in talks { if t.wrote { wrote.push(t.peer_id) } }

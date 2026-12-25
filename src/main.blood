@@ -10,6 +10,8 @@ priv const REQUEST_MS: u64 = 20_000
 priv const HUB_CHECK_MS: u64 = 1000
 /// Each one needs a file descriptor. See the README before raising it.
 priv const DEFAULT_CONNECTIONS: u64 = 10_000
+/// 100 people who have written as much as they may.
+priv const DEFAULT_DATABASE_MB: u64 = 10_000
 priv const DEFAULT_DATABASE: str = "chat.db"
 priv const DEFAULT_WEB: str = "web"
 
@@ -42,10 +44,11 @@ pub fn main() -> u8 {
         try {
             let port = parse_port(std.sys.Env.var("PORT"))?
             let most = number("MAX_CONNECTIONS", std.sys.Env.var("MAX_CONNECTIONS"), DEFAULT_CONNECTIONS, 1_000_000)?
+            let max_mb = number("MAX_DATABASE_MB", std.sys.Env.var("MAX_DATABASE_MB"), DEFAULT_DATABASE_MB, 1_000_000_000)?
             let pages = blood_chat.page.load(std.sys.Env.var("WEB") ?? DEFAULT_WEB)?
             provide { sql.sqlite.Open(database, database_options()) } {
                 blood_chat.store.migrate()?
-                serve(port, std.sys.Env.var("ORIGIN"), database, pages, blood_chat.hub.Limits { connections: most })?
+                serve(port, std.sys.Env.var("ORIGIN"), database, max_mb.to_i64() * 1_000_000, pages, blood_chat.hub.Limits { connections: most })?
             }
             0
         } catch {
@@ -69,7 +72,7 @@ priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
 
 /// `origin` is the address people use, such as `https://chat.example.com`. Without it only
 /// loopback addresses are accepted.
-priv fn serve(port: u16, origin: Option<str>, database: str, pages: Vec<blood_chat.page.File>, limits: blood_chat.hub.Limits)
+priv fn serve(port: u16, origin: Option<str>, database: str, max_database: i64, pages: Vec<blood_chat.page.File>, limits: blood_chat.hub.Limits)
     needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
@@ -100,7 +103,7 @@ priv fn serve(port: u16, origin: Option<str>, database: str, pages: Vec<blood_ch
             err => fail std.sys.io(.Invalid, "routes: ${std.text.show(err)}")
         }
         scope {
-            let hub = fork { run_hub(handover, inbox, database, limits)? }
+            let hub = fork { run_hub(handover, inbox, database, max_database, limits)? }
             let served = try { serve_http(listener, signals, router, inbox)? }
             // Tell the hub to finish, whether HTTP ended by request or by failure.
             inbox.close()
@@ -113,14 +116,14 @@ priv fn serve(port: u16, origin: Option<str>, database: str, pages: Vec<blood_ch
 }
 
 /// The hub thread. It has its own database connection, because one can't be shared between threads.
-priv fn run_hub(handover: std.sync.Channel<std.sys.Poller>, inbox: std.sync.Channel<blood_chat.hub.Mail>, database: str, limits: blood_chat.hub.Limits)
+priv fn run_hub(handover: std.sync.Channel<std.sys.Poller>, inbox: std.sync.Channel<blood_chat.hub.Mail>, database: str, max_database: i64, limits: blood_chat.hub.Limits)
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError }
 {
     // However this ends, the HTTP side has to hear of it.
     defer inbox.close()
     let .Ok(poller) = move handover.try_recv() else { return }
     try {
-        provide { sql.sqlite.Open(database, database_options()), blood_chat.chat.Live } {
+        provide { sql.sqlite.Open(database, database_options()), blood_chat.chat.Live(max_database) } {
             sql.sqlite.Sqlite.pragma_exec("wal_autocheckpoint = $CHECKPOINT_PAGES")?
             blood_chat.hub.run(move poller, inbox, limits)?
         }

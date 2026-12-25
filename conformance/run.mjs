@@ -348,10 +348,47 @@ const tests = {
     assert.equal((await logIn(username)).status, 200);
   },
   async "one address can't create accounts without end"() {
-    const from = { "X-Forwarded-For": "2001:db8:7:7::1" }, neighbour = { "X-Forwarded-For": "2001:db8:7:7:ffff::2" };
+    // One customer can have a whole /48.
     let refusals = 0;
-    for (let i = 0; i < 12; i++) refusals += (await register(newName(), i % 2 ? from : neighbour)).status === 429;
+    for (let i = 0; i < 12; i++) refusals += (await register(newName(), { "X-Forwarded-For": `2001:db8:7:${i}::1` })).status === 429;
     assert.equal(refusals, 2);
+    assert.equal((await register(newName(), { "X-Forwarded-For": "2001:db8:8::1" })).status, 201);
+  },
+  async "many addresses guessing together can't lock out an owner who was here before, or has the recovery key"() {
+    const { username, response, cookie } = await signUp();
+    const device = response.headers.getSetCookie().find((c) => c.startsWith("device="))?.split(";")[0];
+    assert.ok(device, "no device cookie");
+    for (let i = 0; i < 40; i++) await logIn(username, "wrong horse", { "X-Forwarded-For": `192.0.3.${i >> 2}` });
+    await refused(logIn(username), 429, "too_many_attempts");
+    assert.equal((await logIn(username, PASSWORD, { Cookie: device })).status, 200);
+    assert.equal((await post("/unlock", { secret: secretOf(PASSWORD) }, { Cookie: cookie })).status, 200);
+    assert.equal((await post("/recover/start", { username, secret: secretOf(RECOVERY) })).status, 200);
+    // It opens nothing by itself, is good for one name, and has the same five guesses as an address.
+    await refused(me(device), 401, "not_logged_in");
+    const other = await signUp();
+    for (let i = 0; i < 40; i++) await logIn(other.username, "wrong horse", { "X-Forwarded-For": `192.0.4.${i >> 2}` });
+    await refused(logIn(other.username, PASSWORD, { Cookie: device }), 429, "too_many_attempts");
+    for (const bad of ["device=", "device=.", `${device.slice(0, -1)}${device.endsWith("0") ? "1" : "0"}`]) await refused(logIn(username, PASSWORD, { Cookie: bad }), 429, "too_many_attempts");
+    for (let i = 0; i < 4; i++) await refused(logIn(username, "wrong horse", { Cookie: device }), 401, "wrong_login");
+    await refused(logIn(username, PASSWORD, { Cookie: device }), 429, "too_many_attempts");
+  },
+  async "more visitors than the server keeps count of can't lock anyone out"() {
+    const { username } = await signUp();
+    let next = 0;
+    await Promise.all(Array.from({ length: 50 }, async () => {
+      while (next < 10_100) { const i = next++; await (await post("/login", { username: `nobody_${i}`, secret: secretOf("x") }, { "X-Forwarded-For": `2001:db8:9:${i.toString(16)}::1` })).arrayBuffer(); }
+    }));
+    assert.equal((await logIn(username)).status, 200);
+  },
+  async "every answer says how a browser may use it"() {
+    const { response } = await signUp();
+    for (const r of [response, await fetch(base), await me(), await fetch(`${base}/nope`), await post("/logout", "")]) {
+      assert.equal(r.headers.get("x-content-type-options"), "nosniff", r.url);
+      assert.equal(r.headers.get("cross-origin-resource-policy"), "same-origin", r.url);
+    }
+    const page = (await fetch(base)).headers;
+    assert.equal(page.get("cross-origin-opener-policy"), "same-origin");
+    assert.match(page.get("permissions-policy"), /camera=\(\)/);
   },
   async "a WebSocket needs a session and the right origin"() {
     const { cookie } = await signUp();
@@ -446,12 +483,12 @@ const tests = {
     for (const c of [a1, a2, b1, b2]) c.sock.destroy();
   },
   async "someone who was away catches up in order, page by page"() {
-    const ada = await signUp(), ben = await signUp();
+    const { ada, ben, reply } = await friends();
     const a = await openLive(ada.cookie), sent = [];
     for (let i = 0; i < 230; i++) a.say({ type: "send", client_id: `m${i}`, to: ben.username, body: `n${i}` });
     for (let i = 0; i < 230; i++) sent.push((await a.acked(`m${i}`)).id);
     const b = await open("", ben.cookie);
-    const first = await b.sync(0);
+    const first = await b.sync(reply);
     assert.ok(first.more); assert.equal(first.messages.length, 100);
     // A new message must wait its turn, or Ben would remember an id past what he is missing.
     sent.push((await a.deliver(ben.username, "n230")).id);
@@ -460,9 +497,11 @@ const tests = {
     for (let page = first; page.more;) { page = await b.sync(page.last_id); got.push(...page.messages); }
     assert.deepEqual(got.map((m) => m.id), sent);
     assert.deepEqual(got.map((m) => m.body), sent.map((_, i) => `n${i}`));
+    assert.deepEqual(await a.json(), presence(ben, true));
     sent.push((await a.deliver(ben.username, "live now")).id);
     assert.equal((await b.json()).id, sent.at(-1));
-    b.sock.destroy();
+    await leave(b);
+    assert.deepEqual(await a.json(), presence(ben, false));
     await a.deliver(ben.username, "while away");
     const again = await open("", ben.cookie), rest = await again.sync(sent.at(-1));
     assert.deepEqual(rest.messages.map((m) => m.body), ["while away"]); assert.equal(rest.more, false);
@@ -505,6 +544,21 @@ const tests = {
     assert.deepEqual(b3.status, [read(ben, ada, next), presence(ada, true)]);
     for (const c of [a, a2, b1, b2, b3]) c.sock.destroy();
   },
+  async "status comes once, and later news also reaches a device that is reading old messages again"() {
+    const { ada, ben } = await friends();
+    const a = await openLive(ada.cookie), sent = [];
+    for (let i = 0; i < 120; i++) sent.push((await a.deliver(ben.username, `n${i}`)).id);
+    const b = await openLive(ben.cookie);
+    assert.deepEqual(await a.json(), presence(ben, true));
+    assert.deepEqual(b.status, [presence(ada, true)]);
+    const page = await b.sync(sent[0]);
+    assert.ok(page.more);
+    await leave(a);
+    assert.deepEqual(await b.json(), presence(ada, false));
+    const rest = await b.sync(page.last_id);
+    assert.equal(rest.more, false); assert.deepEqual(rest.status, []);
+    b.sock.destroy();
+  },
   async "typing reaches every device of the other person, and is never answered"() {
     const { ada, ben } = await friends();
     const a1 = await openLive(ada.cookie), a2 = await openLive(ada.cookie);
@@ -532,6 +586,25 @@ const tests = {
     assert.deepEqual([await a.json(), await a.json()], [presence(ben, true), read(ben, ada, id)]);
     assert.deepEqual(await b1.json(), presence(ada, true));
     a.sock.destroy(); b1.sock.destroy();
+  },
+  async "a stranger may write five messages, and more after an answer"() {
+    const ada = await signUp(), ben = await signUp(), cy = await signUp();
+    const a = await openLive(ada.cookie), b = await openLive(ben.cookie);
+    const ids = [];
+    for (let i = 0; i < 5; i++) ids.push((await a.deliver(ben.username, `n${i}`, `n${i}`)).id);
+    for (let i = 0; i < 2; i++) {
+      a.say({ type: "send", client_id: "n5", to: ben.username, body: "n5" });
+      assert.deepEqual(await a.json(), { type: "error", code: "no_reply_yet", client_id: "n5" });
+    }
+    assert.equal((await a.deliver(ben.username, "n0", "n0")).id, ids[0], "a resend of a stored message still gets its ack");
+    await a.deliver(cy.username, "hello");
+    for (let i = 0; i < 7; i++) await a.deliver(ada.username, "a note to myself");
+    for (let i = 0; i < 5; i++) assert.equal((await b.json()).body, `n${i}`);
+    await b.quiet();
+    await b.deliver(ada.username, "yes?");
+    assert.equal((await a.json()).body, "yes?"); assert.deepEqual(await a.json(), presence(ben, true));
+    for (let i = 5; i < 20; i++) await a.deliver(ben.username, `n${i}`, `n${i}`);
+    a.sock.destroy(); b.sock.destroy();
   },
   async "mistakes are answered, and the connection goes on"() {
     const c = await open();
@@ -594,7 +667,7 @@ const tests = {
     await c.until(() => (c.reset || c.sock.destroyed ? true : undefined));
   },
   async "a client that never reads is dropped, others carry on"() {
-    const ada = await signUp(), ben = await signUp();
+    const { ada, ben } = await friends();
     const slow = await openLive(ben.cookie), ok = await openLive(ben.cookie);
     // Enough senders that none goes past what one connection may send.
     const from = await Promise.all(Array.from({ length: 10 }, () => open("", ada.cookie)));
@@ -621,6 +694,22 @@ const tests = {
     assert.equal((await a.json()).type, "sync_done");
     assert.ok(Date.now() - start > 1500, "a flood was read at full speed");
     a.sock.destroy();
+  },
+  async "the pieces of a message count as much as whole ones"() {
+    const c = await open(), n = note("in pieces"), start = Date.now();
+    c.send(frame(TEXT, "", { fin: false }), ...Array.from({ length: 560 }, () => frame(CONT, "", { fin: false })));
+    await new Promise((r) => setTimeout(r, 50));
+    c.send(frame(CONT, n.text));
+    await n.arrived(c);
+    assert.ok(Date.now() - start > 1500, "a flood of pieces was read at full speed");
+    c.sock.destroy();
+  },
+  async "one person can't connect again and again without end"() {
+    const { cookie } = await signUp(), other = await signUp();
+    const heads = [];
+    for (let i = 0; i < 130; i++) { const c = new Raw(); c.send(request({ Cookie: cookie })); heads.push((await c.head()).slice(9, 12)); c.sock.destroy(); }
+    assert.equal(heads[119], "101"); assert.equal(heads[129], "429");
+    (await open("", other.cookie)).sock.destroy();
   },
   async "one person can't open connections without end"() {
     const { cookie } = await signUp();
@@ -660,14 +749,14 @@ const tests = {
     healthy.sock.destroy();
   },
   async "200 connections at once, each gets its own answers"() {
-    const text = (id) => JSON.stringify({ type: "send", client_id: id, to: myself, body: id });
+    const text = (id, i) => JSON.stringify({ type: "send", client_id: id, to: people[i % 10].username, body: id });
     const people = [];
-    for (let i = 0; i < 10; i++) people.push((await signUp()).cookie);
+    for (let i = 0; i < 10; i++) people.push(await signUp());
     const run = newId();
     await Promise.all(Array.from({ length: 200 }, async (_, i) => {
-      const c = await open(frame(TEXT, text(`${run}:${i}`)), people[i % 10]);
+      const c = await open(frame(TEXT, text(`${run}:${i}`, i)), people[i % 10].cookie);
       await c.acked(`${run}:${i}`);
-      for (let j = 0; j < 20; j++) { c.send(frame(TEXT, text(`${run}:${i}:${j}`))); await c.acked(`${run}:${i}:${j}`); }
+      for (let j = 0; j < 20; j++) { c.send(frame(TEXT, text(`${run}:${i}:${j}`, i))); await c.acked(`${run}:${i}:${j}`); }
       if (i % 2) c.sock.destroy(); else { c.send(frame(CLOSE)); await c.closed(1000); }
     }));
   },
