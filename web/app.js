@@ -162,6 +162,25 @@ $("inbox-logout").onclick = () => atInbox(async () => {
   showDoor();
 });
 
+/** Lets people see the password they type. It is covered again when the form is sent or cleared. */
+for (const input of document.querySelectorAll("input[type=password]")) {
+  const label = input.labels[0], show = el("button", { type: "button", className: "show", id: `${input.id}-show` });
+  const set = (shown) => { input.type = shown ? "text" : "password"; show.textContent = shown ? "Hide" : "Show"; };
+  // A browser may send what is in a text field to a service that checks its spelling.
+  input.spellcheck = false;
+  input.autocapitalize = "none";
+  label.id ||= `${input.id}-label`;
+  show.setAttribute("aria-labelledby", `${show.id} ${label.id}`);
+  // The keyboard of a phone stays open.
+  show.onmousedown = (e) => e.preventDefault();
+  show.onclick = () => set(input.type === "password");
+  for (const event of ["submit", "reset"]) input.form.addEventListener(event, () => set(false));
+  const box = el("span", { className: "secret" });
+  input.before(box);
+  box.append(input, show);
+  set(false);
+}
+
 function setDoing(what) {
   doing = what;
   const login = what === "login", recovering = what === "recover", mail = what === "mail";
@@ -173,7 +192,7 @@ function setDoing(what) {
   $("username").maxLength = mails && (login || mail) ? 254 : 32;
   $("password-label").textContent = recovering ? "New password" : "Password";
   $("password").autocomplete = login ? "current-password" : "new-password";
-  $("password-label").hidden = $("password").hidden = mail;
+  $("password-label").hidden = $("password").parentElement.hidden = mail;
   $("password").required = !mail;
   $("hint").textContent = recovering ? `Use at least ${MIN_PASSWORD} characters for the new password. ${WORDS}`
     : mail ? "If this account has a confirmed email address, we send a link there. It works once and for 30 minutes."
@@ -185,12 +204,15 @@ function setDoing(what) {
   $("email").required = what === "register" && mails;
   $("forgot-way").hidden = !login;
   $("mail-way").hidden = !recovering || !mails;
+  $("key-way").hidden = !mail;
   $("locked-way").hidden = true;
   $("account-error").textContent = $("account-done").textContent = "";
 }
 
 $("switch").onclick = () => { setDoing(doing === "login" ? "register" : "login"); $("username").focus(); };
-$("forgot").onclick = () => { setDoing("recover"); $("password").value = ""; $("username").focus(); };
+// A link is what people expect. The key is for whoever has no email here, or can't read it.
+$("forgot").onclick = () => { setDoing(mails ? "mail" : "recover"); $("password").value = ""; $("username").focus(); };
+$("by-key").onclick = () => { setDoing("recover"); $("username").focus(); };
 $("by-mail").onclick = () => { setDoing("mail"); $("username").focus(); };
 $("locked").onclick = () => sendLink("device");
 

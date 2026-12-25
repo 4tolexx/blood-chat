@@ -67,11 +67,15 @@ button.plain { padding: .25rem 0; background: none; color: inherit; text-decorat
 #entry h1 { font-size: 3.25rem; line-height: 1; letter-spacing: -.03em; font-weight: 700; }
 #motto { margin: .75rem 0 2.25rem; font-size: 1.2rem; color: var(--quiet); }
 :is(#account, #inbox, dialog form) { display: grid; }
-#door.confirming :is(#account, #locked-way, #other-way, #forgot-way, #mail-way), #door:not(.confirming) #inbox { display: none; }
+#door.confirming :is(#account, #locked-way, #other-way, #forgot-way, #mail-way, #key-way), #door:not(.confirming) #inbox { display: none; }
 :is(#account, #inbox, dialog) label { margin-bottom: .3rem; font-weight: 600; }
-:is(#account, #inbox, dialog) input { margin-bottom: 1.1rem; }
-#hint, #email-hint, #link-hint { margin-bottom: 1.1rem; color: var(--quiet); }
-#email + #email-hint { margin-top: -.7rem; }
+:is(#account, #inbox, dialog) :is(input, .secret) { margin-bottom: 1.1rem; }
+.secret { position: relative; display: block; }
+:is(#account, #inbox, dialog) .secret input { margin: 0; padding-right: 4.5rem; }
+.secret input::-ms-reveal { display: none; }
+button.show { position: absolute; inset: 0 0 0 auto; padding: 0 .75rem; background: none; color: inherit; }
+#hint, #email-hint, #key-hint, #link-hint { margin-bottom: 1.1rem; color: var(--quiet); }
+#email + #email-hint, #recovery-key + #key-hint { margin-top: -.7rem; }
 #account .error, #account-done { margin-bottom: 1.1rem; }
 #inbox h2 { margin-bottom: .75rem; }
 #inbox h2:focus { outline: none; }

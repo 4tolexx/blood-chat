@@ -272,6 +272,24 @@ const chatChecks = [
     assert.equal(await there.accountKey("ida"), accountKeys.at(-1), "the account key changed with the password");
     await here.close(); await there.close();
   }],
+  ["a password can be seen while it is typed, and is covered once it is sent", async () => {
+    const t = await Tab.open(await profile(), { width: 390, height: 760 });
+    const kind = () => t.eval("document.getElementById('password').type");
+    await t.type("#username", "nobody_here");
+    await t.type("#password", PASSWORD);
+    assert.equal(await kind(), "password");
+    await t.click("#password-show");
+    assert.deepEqual([await kind(), await t.text("#password-show"), await t.eval("document.activeElement.id")], ["text", "Hide", "password"]);
+    await t.shot("phone-password-seen");
+    await t.click("#password-show");
+    assert.deepEqual([await kind(), await t.text("#password-show")], ["password", "Show"]);
+    await t.click("#password-show");
+    await t.click("#enter");
+    await t.error("account-error", "match");
+    assert.equal(await kind(), "password", "the password stayed on the screen");
+    assert.equal(await t.eval("[...document.querySelectorAll('input')].filter((i) => i.autocomplete.endsWith('-password') && !document.getElementById(`${i.id}-show`)).length"), 0, "a password field without the button");
+    await t.close();
+  }],
   ["a new recovery key replaces the old one, and brings back an account whose password is forgotten", async () => {
     const t = await Tab.open(await profile(), { width: 390, height: 760 });
     const old = await t.signUp("joy");
@@ -715,6 +733,10 @@ const emailChecks = [
   ["forgot the password, lost the recovery key, and on a new computer: a link gives a new password and a new account key", async () => {
     const t = await Tab.open(await profile(), { width: 390, height: 760 });
     await t.click("#forgot");
+    assert.ok(!(await t.visible("#recovery-key")) && !(await t.visible("#password")) && !(await t.visible("#password-show")), "asks for more than a name");
+    await t.click("#by-key");
+    assert.ok(await t.visible("#recovery-key") && await t.visible("#key-hint") && await t.visible("#password"));
+    await t.shot("email-by-key");
     await t.click("#by-mail");
     await t.type("#username", "Ben");
     await t.shot("email-ask");

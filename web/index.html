@@ -23,7 +23,8 @@
       <input id="email" class="joining" type="text" inputmode="email" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="254" aria-describedby="email-hint" hidden>
       <p id="email-hint" class="joining" hidden>We send a link there to confirm it. Nobody else sees your address.</p>
       <label for="recovery-key" class="recovering" hidden>Recovery key</label>
-      <input id="recovery-key" class="recovering" autocomplete="off" autocapitalize="characters" spellcheck="false" hidden>
+      <input id="recovery-key" class="recovering" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-describedby="key-hint" hidden>
+      <p id="key-hint" class="recovering" hidden>The 8 groups of letters and digits you saved when you signed up, or the last time you got a new key.</p>
       <label for="password" id="password-label">Password</label>
       <input id="password" name="password" type="password" autocomplete="current-password" required aria-describedby="hint">
       <p id="hint" hidden></p>
@@ -34,6 +35,7 @@
     <p id="locked-way" hidden>Did someone else use up the tries? <button id="locked" type="button" class="plain">Get a link to log in here</button></p>
     <p id="other-way"><span id="question">New here?</span> <button id="switch" type="button" class="plain">Create an account</button></p>
     <p id="forgot-way"><button id="forgot" type="button" class="plain">Forgot your password?</button></p>
+    <p id="key-way" hidden><button id="by-key" type="button" class="plain">Have your recovery key? Use it instead</button></p>
     <p id="mail-way" hidden><button id="by-mail" type="button" class="plain">No recovery key? Get a link by email</button></p>
     <form id="inbox">
       <h2 id="inbox-title" tabindex="-1"></h2>
