@@ -58,19 +58,19 @@ sqlite3 /var/lib/blood-chat/chat.db ".backup 'chat-backup.db'"
 
 ## The Android app
 
-It does what the page does, on Android 8 and later. Messages stay on the phone and can be read without a connection, and what is written without one is sent later. There are no notifications yet: messages arrive when the app is opened. It is tested in emulators only, not on a real phone.
+It does what the page does, on Android 12 and later. Messages stay on the phone and can be read without a connection, and what is written without one is sent later. There are no notifications yet: messages arrive when the app is opened. It is tested in emulators only, not on a real phone.
 
 You need Java 17 or later, Rust with the targets `aarch64-linux-android`, `armv7-linux-androideabi` and `x86_64-linux-android`, and the Android SDK in `~/Android/Sdk` or where `ANDROID_HOME` says, with these packages:
 
 ```sh
-sdkmanager "platform-tools" "emulator" "platforms;android-37.2" "ndk;28.2.13676358" "system-images;android-36;google_apis;x86_64"
+sdkmanager "platform-tools" "emulator" "platforms;android-37.2" "ndk;28.2.13676358" "system-images;android-37.2;google_apis;x86_64" "system-images;android-31;google_apis;x86_64"
 ```
 
 With `./blood_chat` running, this starts an emulator and opens the app in it:
 
 ```sh
 cd android
-./emulator.sh 36                                # without a window; prints its name
+./emulator.sh 37                                # without a window; prints its name
 adb -s emulator-5556 reverse tcp:3000 tcp:3000  # the test build looks for the server on localhost:3000
 ./gradlew :app:installDebug
 ```
@@ -135,10 +135,10 @@ It runs five kinds:
 The Android app has a check of its own, so that work on the server needs no Android tools:
 
 ```sh
-android/check.sh      # about six minutes on a current Android; android/check.sh 26 on the oldest
+android/check.sh      # on Android 17 and 12 side by side; android/check.sh 31 on Android 12 only
 ```
 
-It starts an emulator if none is running, and installs the app there from scratch. Besides its own tests it runs `android/whole.mjs`, which uses the app from outside like a person: it kills the app five times and the server twice during 100 messages, and then looks for the password, the keys and the cookie in the app's files and in the log.
+It starts the emulators that aren't running, and installs the app there from scratch. Besides its own tests it runs `android/whole.mjs`, which uses the app from outside like a person: it kills the app five times and the server twice during 100 messages, and then looks for the password, the keys and the cookie in the app's files and in the log.
 
 To add a kind of message: add it to `PROTOCOL.md`, then to the enums in `src/protocol.blood`. The compiler then points at the places in `src/hub.blood` that have to handle it. To change the database, add a migration to `src/store.blood` and never edit an old one. Before relying on a new SQL statement, time it on a large table: Blood's SQLite plans some of them badly, and `NOTES.md` says which.
 

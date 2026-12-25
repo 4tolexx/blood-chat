@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- HTTPS only. Android 8 needs to be told; later versions do it by themselves. -->
+<!-- HTTPS only. Android does this by itself, but the test build puts its own file in this place. -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false" />
 </network-security-config>

@@ -56,7 +56,8 @@ class Server(val base: HttpUrl, private val vault: Vault, client: OkHttpClient) 
     /** For the WebSocket, which needs the same session. Nothing here follows the server to another address. */
     val client: OkHttpClient = client.newBuilder().cookieJar(cookies).followRedirects(false).followSslRedirects(false).build()
 
-    /** Sends JSON and answers what came back, which is empty for 204. */
+    /** Sends JSON and answers what came back, which is empty for 204. Throws `NotKept` when the answer brought a
+        session and the vault couldn't keep it. */
     suspend fun ask(path: String, body: String): String = call(path, body.toRequestBody(JSON))
 
     /** Ends the session. */
@@ -68,7 +69,7 @@ class Server(val base: HttpUrl, private val vault: Vault, client: OkHttpClient) 
 
     private suspend fun call(path: String, body: RequestBody?): String {
         val request = Request.Builder().url(base.newBuilder().addPathSegments(path).build()).apply { if (body != null) post(body) }.build()
-        val (code, text) = try { client.newCall(request).answer() } catch (_: IOException) { throw Refused("offline") }
+        val (code, text) = try { client.newCall(request).answer() } catch (e: NotKept) { throw e } catch (_: IOException) { throw Refused("offline") }
         if (code in 200..299) return text
         val problem = try { json.decodeFromString(Problem.serializer(), text).code } catch (_: SerializationException) { "server_error" }
         throw Refused(problem)

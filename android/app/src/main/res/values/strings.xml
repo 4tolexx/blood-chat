@@ -31,6 +31,7 @@
     <string name="offline">Can’t reach the server. Check your connection and try again.</string>
     <string name="logged_out">You are logged out. Log in again.</string>
     <string name="bad_server">The server’s answer doesn’t fit your account, so we stopped to keep your keys safe. Nothing was changed. Try again later.</string>
+    <string name="not_kept">Your account is fine, but this phone couldn’t store your login. Free some space, then log in.</string>
     <string name="server_error">Something went wrong on the server. Try again.</string>
     <string name="app_error">Something went wrong in this app. Try again.</string>
 

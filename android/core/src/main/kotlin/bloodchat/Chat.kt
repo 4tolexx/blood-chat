@@ -154,6 +154,8 @@ class Chat(
     private suspend fun happened(event: LinkEvent) {
         when (event) {
             LinkEvent.Open -> {
+                // Connecting and answering have ten seconds each, or a slow network would never get through.
+                answered()
                 connected = true
                 // Unsent messages go before the sync, so that its answer can't show them a second time.
                 for (m in store.outbox()) deliver(m)
@@ -170,7 +172,7 @@ class Chat(
         link = null; current = null
         connected = false; live = false; syncing = false
         page.clear(); waiting.clear()
-        overdue?.cancel(); overdue = null
+        answered()
         quiet?.cancel(); quiet = null
         for (timer in leaving.values + writers.values) timer.cancel()
         leaving.clear(); writers.clear()
@@ -203,6 +205,8 @@ class Chat(
         if (overdue == null) overdue = Timer(REPLY_MS) { drop(); retry() }
     }
 
+    private fun answered() { overdue?.cancel(); overdue = null }
+
     private fun transmit(text: String) { link?.send(text); expectReply() }
 
     private suspend fun sync() {
@@ -221,7 +225,7 @@ class Chat(
     // What the server says.
 
     private suspend fun receive(text: String) {
-        overdue?.cancel(); overdue = null
+        answered()
         quiet?.cancel(); quiet = Timer(QUIET_MS) { if (live && !syncing) sync() }
         when (val said = hear(text)) {
             is Heard.Ack -> { store.acked(said.client_id, said.id, said.created_at); waiting -= said.client_id }

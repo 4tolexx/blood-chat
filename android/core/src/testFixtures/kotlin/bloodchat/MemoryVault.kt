@@ -1,6 +1,6 @@
 package bloodchat
 
-class MemoryVault : Vault {
+open class MemoryVault : Vault {
     private var token: String? = null
     private var kept: Pair<String, KeptKey>? = null
     override fun session() = token

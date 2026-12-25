@@ -47,10 +47,7 @@ class Account(private val server: Server, private val keys: Keys, private val va
                 val user = ours(read(User.serializer(), answer), username)
                 vault.keepKey(username, KeptKey(open(sealed, opener, username), sealed.key_version))
                 user
-            } catch (e: BadServer) {
-                leave()
-                throw e
-            }
+            } catch (e: BadServer) { leave(); throw e } catch (e: NotKept) { leave(); throw e }
         }
     }
 
@@ -114,14 +111,12 @@ class Account(private val server: Server, private val keys: Keys, private val va
     }
 
     private suspend fun enter(username: String, key: KeptKey, work: suspend () -> User): User = wholly {
-        val user = try { ours(work(), username) } catch (e: BadServer) { leave(); throw e }
-        vault.keepKey(username, key)
-        user
+        try { ours(work(), username).also { vault.keepKey(username, key) } } catch (e: BadServer) { leave(); throw e } catch (e: NotKept) { leave(); throw e }
     }
 
     private fun ours(user: User, username: String): User = if (user.username == username) user else throw BadServer("someone else's account")
 
-    /** Leaves a session that we don't trust, whether or not the server hears of it. */
+    /** Leaves a session that we don't trust or can't keep, whether or not the server hears of it. */
     private suspend fun leave() {
         try { server.logOut() } catch (_: Refused) { }
         vault.keepSession(null)

@@ -5,7 +5,7 @@
 set -eu
 cd "$(dirname "$0")"
 NDK_VERSION=28.2.13676358
-API=26
+API=31
 host=
 [ "${1:-}" != --host ] || { host=yes; shift; }
 out=${1:?where should the files go?}

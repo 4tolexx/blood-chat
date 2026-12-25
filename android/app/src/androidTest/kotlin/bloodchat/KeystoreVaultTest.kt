@@ -1,9 +1,14 @@
 package bloodchat
 
 import android.content.Context
+import android.content.ContextWrapper
+import android.security.keystore.KeyGenParameterSpec
+import android.security.keystore.KeyProperties
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
+import bloodchat.ui.problem
 import java.io.File
+import java.security.KeyPairGenerator
 import java.security.KeyStore
 import org.junit.After
 import org.junit.Assert.assertArrayEquals
@@ -12,6 +17,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -78,5 +84,45 @@ class KeystoreVaultTest {
         assertFalse(file.exists())
         assertNull(vault().session()); assertNull(vault().username())
         assertTrue(KeyStore.getInstance("AndroidKeyStore").run { load(null); !containsAlias("test-vault") })
+    }
+
+    private fun notKept(work: () -> Unit) {
+        try { work() } catch (_: NotKept) { return }
+        fail("nobody was told")
+    }
+
+    /** What a phone does whose key store doesn't work. */
+    @Test fun aBrokenKeyStoreIsSaidSoAndForgettingStillWorks() {
+        fill()
+        val broken = KeystoreVault(context, "test-vault", "NoSuchKeyStore")
+        assertNull(broken.session())
+        notKept { broken.keepSession("another") }
+        notKept { broken.keepKey("ada", KeptKey(key, 8)) }
+        assertNull("what wasn’t kept isn’t there", broken.session()); assertNull(broken.username())
+        broken.keepSession(null)
+        assertFalse("the old session is gone from the phone", file.exists())
+        fill()
+        KeystoreVault(context, "test-vault", "NoSuchKeyStore").erase()
+        assertFalse(file.exists())
+    }
+
+    @Test fun aFullPhoneIsSaidSo() {
+        val full = KeystoreVault(object : ContextWrapper(context) { override fun getNoBackupFilesDir() = File("/proc/nowhere") }, "test-vault")
+        notKept { full.keepSession("the-cookie") }
+        assertNull(full.session())
+        full.keepSession(null); full.erase()
+        assertEquals(R.string.not_kept, problem(NotKept()))
+    }
+
+    /** Something else under our key's name, which only fails when it is used. */
+    @Test fun aKeyOfAnotherKindIsReplaced() {
+        fill()
+        KeyPairGenerator.getInstance("EC", "AndroidKeyStore").run {
+            initialize(KeyGenParameterSpec.Builder("test-vault", KeyProperties.PURPOSE_SIGN).setDigests(KeyProperties.DIGEST_SHA256).build())
+            generateKeyPair()
+        }
+        assertNull(vault().session())
+        fill()
+        assertEquals("the-cookie", vault().session())
     }
 }

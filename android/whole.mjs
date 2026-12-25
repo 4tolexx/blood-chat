@@ -160,7 +160,8 @@ async function whole() {
   const his = await friend(ben);
 
   const log = join(work, "log");
-  const listening = spawn(ADB, ["-s", serial, "logcat", "-b", "main,system,crash", "-T", "1"], { stdio: ["ignore", "pipe", "ignore"] });
+  // Android 17 logs what this script tells it to type, under the name adbd. That isn't the app's doing.
+  const listening = spawn(ADB, ["-s", serial, "logcat", "-b", "main,system,crash", "-T", "1", "adbd:S", "*:V"], { stdio: ["ignore", "pipe", "ignore"] });
   listening.stdout.pipe(createWriteStream(log));
 
   try {

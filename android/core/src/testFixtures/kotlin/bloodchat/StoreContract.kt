@@ -4,7 +4,7 @@ import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
-/** What every ChatStore has to do. Names without spaces, because Android 8 has to run these too. */
+/** What every ChatStore has to do. */
 abstract class StoreContract {
     /** The same store every time, as it is after closing the app and opening it again. */
     abstract suspend fun open(): ChatStore

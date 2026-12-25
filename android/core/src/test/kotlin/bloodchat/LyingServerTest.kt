@@ -44,7 +44,12 @@ class LyingServerTest {
         }
         start()
     }
-    private val vault = MemoryVault()
+    /** A phone that is full can't keep these. */
+    private var fullFor = emptySet<String>()
+    private val vault = object : MemoryVault() {
+        override fun keepSession(token: String?) { if (token != null && "session" in fullFor) throw NotKept(); super.keepSession(token) }
+        override fun keepKey(username: String, key: KeptKey) { if ("key" in fullFor) throw NotKept(); super.keepKey(username, key) }
+    }
     private val server = Server(liar.url("/"), vault, OkHttpClient())
     private val account = Account(server, keys, vault)
 
@@ -99,6 +104,27 @@ class LyingServerTest {
         name = "a\"b"
         settings = PasswordSettings(password.salt, password.memory_kib, password.passes)
         caught { account.logIn("ada", "correct horse") }
+    }
+
+    private suspend fun notKept(work: suspend () -> Unit) {
+        try { work() } catch (_: NotKept) { return }
+        fail("nobody was told")
+    }
+
+    @Test fun `a phone that can't keep the session doesn't blame the network`() = runBlocking {
+        fullFor = setOf("session")
+        notKept { account.logIn("ada", "correct horse") }
+        assertEquals("it asks once", listOf("/login/start", "/login"), asked.map { it.first })
+        assertNull(vault.session()); assertNull(vault.username())
+    }
+
+    @Test fun `a phone that can't keep the key leaves the session again`() = runBlocking {
+        fullFor = setOf("key")
+        notKept { account.logIn("ada", "correct horse") }
+        assertEquals("/logout", asked.last().first)
+        assertNull(vault.session()); assertNull(vault.username())
+        notKept { account.signUp("ada", "correct horse") { true } }
+        assertEquals(listOf("/register", "/logout"), asked.takeLast(2).map { it.first })
     }
 
     @Test fun `nothing follows the server elsewhere`() = runBlocking {

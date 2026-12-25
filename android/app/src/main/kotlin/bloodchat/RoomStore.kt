@@ -58,7 +58,12 @@ class RoomStore private constructor(private val context: Context, private val me
     /** Every conversation, the one with the newest message first. */
     fun talks(): Flow<List<Talk>> = looking({ talks.talks() }) { stored, waiting ->
         val all = stored.associateByTo(HashMap()) { it.peer }
-        for (m in waiting) all[m.peer] = Talk(m.peer, m.body, m.at, true, all[m.peer]?.unread ?: 0)
+        for ((peer, theirs) in waiting.groupBy { it.peer }) {
+            val before = all[peer]
+            // A refused message stays until it is taken away, so it is the last one only until another comes.
+            val m = theirs.lastOrNull { it.failed == null } ?: theirs.last().takeIf { before == null || it.at > before.lastAt } ?: continue
+            all[peer] = Talk(peer, m.body, m.at, true, before?.unread ?: 0)
+        }
         all.values.sortedByDescending { it.lastAt }
     }
 

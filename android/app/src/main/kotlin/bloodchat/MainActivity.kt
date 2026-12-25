@@ -1,8 +1,6 @@
 package bloodchat
 
-import android.os.Build
 import android.os.Bundle
-import android.view.View
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -51,8 +49,6 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
-        // Before Android 9 the first field would get the focus by itself, and the keyboard would come unasked.
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.P) findViewById<View>(android.R.id.content).run { isFocusableInTouchMode = true; requestFocus() }
         val app = (application as BloodChat).app
         setContent { BloodTheme { Screens(app) } }
     }

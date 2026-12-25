@@ -197,6 +197,22 @@ class ChatTest {
         assertTrue(p.wire.closed); assertFalse(p.now.live)
     }
 
+    @Test fun `a slow network has ten seconds to connect and ten more to answer`() = phone { p ->
+        p.start(); p.after(9_000); p.open()
+        p.after(9_000)
+        assertFalse(p.wires[0].closed)
+        p.synced(); assertTrue(p.now.live)
+        assertEquals(1, p.wires.size)
+    }
+
+    @Test fun `a network that never connects is given up after ten seconds, and so is one that connects and says nothing`() = phone { p ->
+        p.start(); p.after(9_999); assertFalse(p.wire.closed)
+        p.after(1); assertTrue(p.wire.closed)
+        p.after(500); p.after(9_000); p.open()
+        p.after(9_999); assertFalse(p.wire.closed)
+        p.after(1); assertTrue(p.wire.closed)
+    }
+
     @Test fun `someone is offline three seconds after leaving, unless they are back`() = phone { p ->
         fun ben(online: Boolean) = p.says("""{"type":"presence","user":"ben","online":$online}""")
         p.live(); ben(true)

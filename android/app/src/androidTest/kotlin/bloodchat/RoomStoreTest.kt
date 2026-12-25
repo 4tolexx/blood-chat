@@ -128,6 +128,21 @@ class RoomStoreTest : StoreContract() {
         )
     }
 
+    /** It stays until someone takes it away, and until then other messages come and go. */
+    @Test fun aRefusedMessageDoesNotHideWhatCameAfterIt() = runBlocking {
+        val store = open()
+        suspend fun last() = store.talks().first().single()
+        store.arrived(listOf(theirs(1)), 1)
+        store.queue(waiting("a", at = 15)); store.refused("a", "storage_full")
+        assertEquals("it is the newest", Talk("ben", "text of a", 15, true, 1), last())
+        store.arrived(listOf(theirs(2)), 2)
+        assertEquals(Talk("ben", "m2", 20, false, 2), last())
+        store.queue(waiting("b", at = 12))
+        assertEquals("what is on its way always counts", Talk("ben", "text of b", 12, true, 2), last())
+        store.queue(waiting("c", at = 13)); store.refused("c", "storage_full")
+        assertEquals("text of b", last().lastBody)
+    }
+
     @Test fun linesAreTheNewestInOrderWithUnsentOnesLast() = runBlocking {
         val store = open()
         store.arrived((1L..9).map { theirs(it) }, 9)

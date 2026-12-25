@@ -15,8 +15,8 @@ android {
 
     defaultConfig {
         applicationId = "dev.bloodchat.app"
-        minSdk = 26
-        targetSdk = 36
+        minSdk = 31
+        targetSdk = 37
         versionCode = 1
         versionName = "0.1"
         testInstrumentationRunner = "bloodchat.TestRunner"

@@ -39,7 +39,10 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -55,8 +58,10 @@ import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardCapitalization
 import androidx.compose.ui.text.style.TextAlign
@@ -76,7 +81,11 @@ import bloodchat.Session
 import bloodchat.Shown
 import bloodchat.arrange
 import bloodchat.fits
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.drop
+
+/** How long news stays for a screen reader to find. */
+private const val NEWS_MS = 3_000L
 
 /** What was written with one person, and a place to write more. */
 @Composable
@@ -110,6 +119,7 @@ fun ChatContent(
                 lines.isEmpty() -> if (live.live) Text(stringResource(R.string.empty_talk, peer), Modifier.padding(horizontal = Edge, vertical = 20.dp), color = p.quiet)
                 else -> Lines(peer, lines, readByPeer, earlier, remove)
             }
+            if (lines != null) News(peer, lines, live.live)
         }
         HorizontalDivider(color = p.line)
         Composer(draft, failed, send)
@@ -164,6 +174,24 @@ private fun Lines(peer: String, lines: List<Line>, readByPeer: Long, earlier: ()
     LazyColumn(Modifier.fillMaxSize(), list, PaddingValues(horizontal = 16.dp, vertical = 14.dp), reverseLayout = true, horizontalAlignment = Alignment.CenterHorizontally) {
         items(shown, { key(it.line) }) { Bubble(peer, it, times, remove) }
     }
+}
+
+/** Tells a screen reader what arrives while the conversation is open. Android says what changes in a place that is
+    marked for it, not what is new in a list. The place is empty again after a moment, so it is no extra stop. */
+@Composable
+private fun News(peer: String, lines: List<Line>, live: Boolean) {
+    val newest = lines.lastOrNull { it is Line.Stored && !it.mine } as Line.Stored?
+    // What was here when the conversation was opened is no news, and of many that were missed the last is enough.
+    var known by remember { mutableLongStateOf(newest?.id ?: 0) }
+    var news by remember { mutableStateOf<Line.Stored?>(null) }
+    LaunchedEffect(newest?.id, live) {
+        if (!live || newest == null || newest.id <= known) return@LaunchedEffect
+        known = newest.id
+        news = newest
+    }
+    LaunchedEffect(news) { if (news != null) { delay(NEWS_MS); news = null } }
+    val said = news?.let { stringResource(R.string.they, peer, it.body) }
+    Box(Modifier.size(1.dp).semantics { liveRegion = LiveRegionMode.Polite; if (said != null) contentDescription = said })
 }
 
 /** The same before and after the server has the message, so that its outline fills where it stands. */

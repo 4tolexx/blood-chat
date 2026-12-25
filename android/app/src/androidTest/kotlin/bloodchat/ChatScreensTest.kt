@@ -1,8 +1,6 @@
 package bloodchat
 
 import android.net.ConnectivityManager
-import android.net.wifi.WifiManager
-import android.os.Build
 import android.os.ParcelFileDescriptor
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.click
@@ -84,6 +82,20 @@ class ChatScreensTest : ScreenTest() {
         ben.leaves()
     }
 
+    @Test fun aScreenReaderSaysWhatArrivesWhileTheConversationIsOpen() {
+        begin(); ben.connect(); ben.writes(me, "old news"); see("old news")
+        saidAloud { said ->
+            press("old news"); opened()
+            say("Hello"); see("Hello")
+            ben.writes(me, "Hi Ada")
+            await("“Hi Ada” is said") { "${ben.name}: Hi Ada" in said }
+            ben.writes(me, "How are you?")
+            await("and what follows") { "${ben.name}: How are you?" in said }
+            await("it is no extra stop in the conversation") { screen.onAllNodes(hasContentDescription("${ben.name}: How are you?")).fetchSemanticsNodes().none { SemanticsProperties.LiveRegion in it.config } }
+            assertEquals("only what is new, and once each", listOf("${ben.name}: Hi Ada", "${ben.name}: How are you?"), said.toList())
+        }
+    }
+
     @Test fun theLimitIsCountedInBytes() {
         begin(); openTalk(ben.name)
         val long = "👋".repeat(1_024)
@@ -142,11 +154,7 @@ class ChatScreensTest : ScreenTest() {
     }
 
     private val context get() = InstrumentationRegistry.getInstrumentation().targetContext
-    @Suppress("DEPRECATION")
-    private fun wifi(on: Boolean) {
-        if (Build.VERSION.SDK_INT < 29) context.getSystemService(WifiManager::class.java).isWifiEnabled = on
-        else shell("svc wifi ${if (on) "enable" else "disable"}")
-    }
+    private fun wifi(on: Boolean) { shell("svc wifi ${if (on) "enable" else "disable"}") }
 
     private fun shell(command: String) = ParcelFileDescriptor.AutoCloseInputStream(InstrumentationRegistry.getInstrumentation().uiAutomation.executeShellCommand(command)).use { it.readBytes() }
 

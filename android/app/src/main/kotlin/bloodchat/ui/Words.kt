@@ -2,12 +2,14 @@ package bloodchat.ui
 
 import androidx.annotation.StringRes
 import bloodchat.BadServer
+import bloodchat.NotKept
 import bloodchat.R
 import bloodchat.Refused
 
 /** What to say about something that went wrong. */
 @StringRes
 fun problem(e: Exception): Int = when (e) {
+    is NotKept -> R.string.not_kept
     is BadServer -> R.string.bad_server
     is Refused -> when (e.code) {
         "wrong_login" -> R.string.wrong_login
