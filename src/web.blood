@@ -23,6 +23,7 @@ priv const ROUTE_RESET_START: u32 = 18
 priv const ROUTE_RESET: u32 = 19
 priv const ROUTE_DEVICE: u32 = 20
 priv const ROUTE_DEVICE_OPEN: u32 = 21
+priv const ROUTE_EMAIL_AGAIN: u32 = 22
 /// The page's files have the numbers from here on, in the order of `pages`.
 priv const ROUTE_PAGES: u32 = 100
 
@@ -41,7 +42,8 @@ pub struct Site {
     priv origins: Vec<str>
     /// Cookies are bound to exactly this site, and marked `Secure`, so browsers send them over HTTPS only.
     priv secure: bool
-    /// Whether we can send email. Without it, nobody can add an address.
+    /// Whether we can send email. If so, everyone needs a confirmed address before they can chat. Without
+    /// it, nobody can add one.
     priv email: bool
 }
 
@@ -73,6 +75,8 @@ pub struct Gate {
     priv signups: ratelimit.KeyedLimiter<str>
     /// Addresses that one person asks to confirm.
     priv addings: ratelimit.KeyedLimiter<str>
+    /// Links that one person asks to be sent once more.
+    priv agains: ratelimit.KeyedLimiter<str>
     /// Guesses at one account from one place: an address, a session or a known device.
     priv guesses: ratelimit.KeyedLimiter<str>
     /// Guesses at one password from all places that aren't known. It is higher, so that guessing from a
@@ -105,6 +109,8 @@ pub fn Gate.new() -> Gate fails { ratelimit.Error } {
         addresses: limiter(ratelimit.Rate.per_minute(120), 40)?,
         signups: limiter(ratelimit.Rate.per_hour(20), 10)?,
         addings: limiter(ratelimit.Rate.per_hour(5), 5)?,
+        // With the first link that makes three, which is what `blood_chat.mail` sends an address in an hour.
+        agains: limiter(ratelimit.Rate.per_hour(2), 2)?,
         guesses: limiter(ratelimit.Rate.per_minute(5), 5)?,
         names: limiter(ratelimit.Rate.per_minute(30), 30)?,
         sockets: limiter(ratelimit.Rate.per_minute(60), 120)?,
@@ -171,6 +177,7 @@ pub layer Web(
         b.add(.Get, "/ways", ROUTE_WAYS)?
         b.add(.Get, "/email", ROUTE_ADDRESS)?
         b.add(.Post, "/email", ROUTE_EMAIL, body)?
+        b.add(.Post, "/email/again", ROUTE_EMAIL_AGAIN, body)?
         b.add(.Post, "/email/confirm", ROUTE_EMAIL_CONFIRM, body)?
         b.add(.Post, "/forgot", ROUTE_FORGOT, body)?
         b.add(.Post, "/reset/start", ROUTE_RESET_START, body)?
@@ -265,7 +272,6 @@ priv struct RecoveryForm {
     recovery: blood_chat.auth.NewRecovery
 }
 
-/// An empty `email` removes the address.
 @derive(std.Json)
 priv struct EmailForm {
     secret: str
@@ -298,20 +304,25 @@ priv struct ResetView {
 @derive(std.Json, Copy)
 priv struct WaysView { email: bool }
 
-/// The confirmed address of whoever asks, or "".
+/// The confirmed address of whoever asks, and the one that waits to be confirmed. Either can be "".
 @derive(std.Json)
-priv struct EmailView { email: str }
+priv struct EmailView {
+    email: str
+    asked: str
+}
 
 @derive(std.Json)
 priv struct UserView {
     id: i64
     username: str
+    must_confirm: bool
 }
 
 @derive(std.Json)
 priv struct LoginView {
     id: i64
     username: str
+    must_confirm: bool
     key_version: i64
     sealed_key: str
 }
@@ -327,6 +338,8 @@ priv enum Turndown {
     NotLoggedIn
     /// This server sends no email.
     NoEmail
+    /// It does, so an account needs an address.
+    NeedsEmail
     /// This person has asked to confirm too many addresses.
     TooManyEmails
 }
@@ -401,6 +414,7 @@ priv fn respond(
             Turndown.Busy => refuse(503, "busy", "try again in a moment")
             Turndown.NotLoggedIn => refuse(401, "not_logged_in", "log in first")
             Turndown.NoEmail => refuse(404, "no_email", "this server sends no email")
+            Turndown.NeedsEmail => refuse(422, "email_required", "an account needs an email address")
             Turndown.TooManyEmails => refuse(429, "too_many_emails", "try again in an hour").with_header("Retry-After", "3600")
             blood_chat.auth.Refusal.BadUsername => refuse(422, "bad_username", "use 3 to 32 letters, digits or underscores")
             blood_chat.auth.Refusal.BadKeys => refuse(422, "bad_keys", "a salt, secret, sealed key or setting is not allowed")
@@ -419,6 +433,7 @@ priv fn respond(
         return .Reply(refuse(401, "not_logged_in", "log in first"))
     }
     if route == ROUTE_WS {
+        if must_confirm(site, user.id)? { return .Reply(refuse(403, "email_unconfirmed", "confirm your email address first")) }
         let now = std.sys.Clock.now()
         if !gate.with_mutex({ mut g => counts(mut g.sockets, "${user.id}", now) }) {
             note(gate, "too many connections, ${user.username}, $address")
@@ -426,8 +441,13 @@ priv fn respond(
         }
         return .Upgrade { user_id: user.id, group: blood_chat.auth.session_group(token), expires_at: user.expires_at }
     }
-    if route == ROUTE_ADDRESS { return .Reply(private(http.Response.json(200, EmailView { email: blood_chat.store.address_of(user.id)? ?? "" }))) }
-    .Reply(private(http.Response.json(200, UserView { id: user.id, username: user.username })))
+    if route == ROUTE_ADDRESS { return .Reply(private(http.Response.json(200, EmailView { email: blood_chat.store.address_of(user.id)? ?? "", asked: blood_chat.store.asked_address(user.id)? ?? "" }))) }
+    .Reply(private(http.Response.json(200, UserView { id: user.id, username: user.username, must_confirm: must_confirm(site, user.id)? })))
+}
+
+/// Whether someone has to confirm an email address before they can chat.
+priv fn must_confirm(site: Site, user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    site.email && blood_chat.store.address_of(user_id)? is .None
 }
 
 /// What the log says about an answer to an account request, or `.None` when it is nothing out of the ordinary.
@@ -443,7 +463,7 @@ pub fn news(route: u32, status: u16, logged_in: bool) -> Option<str> {
     if route == ROUTE_RECOVERY { return .Some("recovery key changed") }
     if route == ROUTE_RECOVER { return .Some("account recovered") }
     // Uses of links are logged where they happen, because the request doesn't say whose they are.
-    if route == ROUTE_EMAIL { return .Some("email address asked for or removed") }
+    if route == ROUTE_EMAIL { return .Some("email address asked for") }
     .None
 }
 
@@ -563,6 +583,7 @@ priv fn account_request(
             let form = read<RegisterForm>(text)?
             admit(gate, .Signup, "", address, "")?
             if form.email.is_some() && !site.email { fail .NoEmail }
+            if (form.email ?? "") == "" && site.email { fail .NeedsEmail }
             (201u16, blood_chat.auth.register(form.username, form.password, form.recovery, form.email)?, Option<blood_chat.auth.SealedKey>.None)
         } else if route == ROUTE_LOGIN {
             let form = read<SecretForm>(text)?
@@ -595,10 +616,11 @@ priv fn account_request(
         if known is .Some(_) { let _ = end_session(gate, inbox, bell, token)? }
         let id = opened.user.id
         let username = opened.user.username.clone()
+        let must_confirm = must_confirm(site, id)?
         let res = if key is .Some(k) {
-            http.Response.json(status, LoginView { id, username: username.clone(), key_version: k.key_version, sealed_key: k.sealed_key.clone() })
+            http.Response.json(status, LoginView { id, username: username.clone(), must_confirm, key_version: k.key_version, sealed_key: k.sealed_key.clone() })
         } else {
-            http.Response.json(status, UserView { id, username: username.clone() })
+            http.Response.json(status, UserView { id, username: username.clone(), must_confirm })
         }
         let device = if blood_chat.auth.known_device(username, mark)?.is_some() { mark } else { blood_chat.auth.new_device(username)? }
         // The session goes first, for simple clients that take the first cookie there is.
@@ -626,17 +648,20 @@ priv fn account_request(
         let form = read<EmailForm>(text)?
         admit(gate, .Password, user.username, address, here)?
         let _ = blood_chat.auth.check_password(user.username, form.secret)?
-        if form.email == "" {
-            blood_chat.auth.remove_email(user.id)?
-            tell_sessions(inbox, bell, user.id, token, "email")
-            return private(http.Response.no_content())
-        }
         if !site.email { fail .NoEmail }
         if blood_chat.auth.clean_email(form.email) is .None { fail blood_chat.auth.Refusal.BadEmail }
         let now = std.sys.Clock.now()
         if !gate.with_mutex({ mut g => counts(mut g.addings, "${user.id}", now) }) { fail .TooManyEmails }
         // The answer doesn't say whether someone has the address. Its owner is told.
         blood_chat.auth.ask_to_confirm(user.id, form.email, form.by_email)?
+        return private(http.Response.no_content())
+    }
+    if route == ROUTE_EMAIL_AGAIN {
+        if !site.email { fail .NoEmail }
+        admit(gate, .Look, "", address, "")?
+        let now = std.sys.Clock.now()
+        if !gate.with_mutex({ mut g => counts(mut g.agains, "${user.id}", now) }) { fail .TooManyEmails }
+        blood_chat.auth.confirm_again(user.id)?
         return private(http.Response.no_content())
     }
     let form = read<RecoveryForm>(text)?

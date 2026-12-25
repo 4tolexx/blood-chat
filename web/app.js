@@ -2,7 +2,7 @@
 // Text from people only ever goes in through `textContent`.
 import { Chat } from "/chat.js";
 import { BadServer, MIN_PASSWORD, forget, prepare, tidy } from "/keys.js";
-import { Refused, askForLink, changeEmail, changePassword, changeRecovery, checkReset, confirmEmail, emailAddress, logIn, openDevice, recover, reset, sendsEmail, signUp } from "/account.js";
+import { Refused, addresses, askForLink, changeEmail, changePassword, changeRecovery, checkReset, confirmAgain, confirmEmail, logIn, openDevice, recover, reset, sendsEmail, signUp } from "/account.js";
 
 const $ = (id) => document.getElementById(id);
 const MAX_BODY = 4096;
@@ -15,10 +15,10 @@ let open = null;
 let shown = SHOWN;
 /** What the form at the door does: "login", "register", "recover", or "mail", which asks for a link. */
 let doing = "login";
-/** Whether this server sends email. Without that, the page doesn't mention it. */
+/** Whether this server sends email. Then everyone needs an address. Without it, the page doesn't mention any. */
 let mails = false;
-/** The address that this person has just asked for, until they open its link. */
-let asked = "";
+/** Who is logged in but has to confirm an email address before anything else. */
+let confirming = null;
 /** Something to tell the person for a few seconds. */
 let notice = "";
 const drafts = new Map();
@@ -32,6 +32,7 @@ const PROBLEMS = {
   bad_recovery_key: "A recovery key has 8 groups of 4 letters and digits. Check that you have all of it.",
   wrong_recovery: "That username and recovery key don’t match.",
   too_many_attempts: "Too many attempts. Wait a minute, then try again.",
+  email_required: "Enter your email address.",
   bad_email: "That isn’t an email address we can use. Check how it is written.",
   email_taken: "That address already belongs to another account.",
   too_many_emails: "You have asked for too many links. Try again in an hour.",
@@ -52,10 +53,11 @@ function problem(e) {
 
 /** `unsent` counts the messages that a session ended too early for. */
 function showDoor(unsent = 0) {
-  const name = chat?.me;
+  const name = chat?.me ?? confirming;
   chat?.stop();
   chat = open = null;
-  notice = asked = "";
+  confirming = null;
+  notice = "";
   drafts.clear();
   history.replaceState(null, "", location.pathname);
   document.title = "Blood chat";
@@ -66,6 +68,9 @@ function showDoor(unsent = 0) {
   $("recovery").close();
   $("app").hidden = true;
   $("door").hidden = false;
+  $("door").classList.remove("confirming");
+  $("inbox").reset();
+  $("inbox-text").textContent = "";
   if (name) {
     // Whoever was just logged in has an account.
     $("account").reset();
@@ -82,13 +87,80 @@ function enter(user) {
   chat?.stop();
   $("password").value = $("recovery-key").value = $("email").value = "";
   $("account-error").textContent = $("account-done").textContent = "";
+  if (user.must_confirm) return askToConfirm(user.username);
+  confirming = null;
+  $("inbox").reset();
   $("door").hidden = true;
   $("app").hidden = false;
   $("me").textContent = user.username;
-  chat = new Chat(user.username, { changed: drawSoon, ended: showDoor, account: changedElsewhere });
+  chat = new Chat(user.username, { changed: drawSoon, ended: showDoor, unconfirmed: () => askToConfirm(user.username), account: changedElsewhere });
   openFromAddress();
   showAddress();
 }
+
+// Confirming the address, without which nobody can chat.
+
+function askToConfirm(name) {
+  confirming = name;
+  chat = open = null;
+  $("app").hidden = true;
+  $("door").hidden = false;
+  $("door").classList.add("confirming");
+  $("inbox-error").textContent = $("inbox-done").textContent = "";
+  showAsked().then(() => { if (confirming && !$("link").open) $("inbox-title").focus(); });
+}
+
+/** Says where the link went. An account from before addresses were needed has none, and is asked for one. */
+async function showAsked() {
+  const who = confirming, asked = (await addresses())?.asked;
+  if (who !== confirming) return;
+  const none = asked === "";
+  $("inbox-title").textContent = none ? "Add your email address" : "Check your inbox";
+  $("inbox-text").textContent = none ? "Every account needs one now, so that you can get back in if you forget your password. We send a link there to confirm it. Nobody else sees your address."
+    : `We sent an email to ${asked ?? "you"}. Open the link in it to confirm your address, and you can start. No email? Check the spam folder.`;
+  $("inbox-again").hidden = $("inbox-other").hidden = none;
+  $("inbox-new").hidden = !none;
+}
+
+/** The link can be opened anywhere, such as on a phone, so look whether it was. */
+async function lookAgain() {
+  const who = confirming;
+  if (!who) return;
+  const res = await fetch("/me").catch(() => null), user = res?.ok ? await res.json().catch(() => null) : null;
+  if (who !== confirming) return;
+  if (res?.status === 401 || (user && user.username !== who)) showDoor();
+  else if (user && !user.must_confirm) enter(user);
+}
+setInterval(() => { if (document.visibilityState === "visible") lookAgain(); }, 3000);
+
+/** Does what a button of this form says, with its answer below. */
+async function atInbox(work) {
+  const buttons = [$("inbox-again"), $("inbox-send"), $("inbox-logout")];
+  for (const b of buttons) b.disabled = true;
+  $("inbox-error").textContent = $("inbox-done").textContent = "";
+  try { $("inbox-done").textContent = (await work()) ?? ""; }
+  catch (e) { $("inbox-error").textContent = e.code === "wrong_login" ? "That isn’t your password." : problem(e); }
+  finally { for (const b of buttons) b.disabled = false; }
+}
+
+$("inbox-again").onclick = () => atInbox(async () => { await confirmAgain(); return "Another link is on its way. The one before still works, too."; });
+$("inbox-other").onclick = () => { $("inbox-new").hidden = false; $("inbox-again").hidden = $("inbox-other").hidden = true; $("inbox-email").focus(); };
+$("inbox").onsubmit = (e) => {
+  e.preventDefault();
+  atInbox(async () => {
+    const email = $("inbox-email").value.trim();
+    await changeEmail(confirming, $("inbox-password").value, email);
+    $("inbox").reset();
+    await showAsked();
+    return `We sent a link to ${email}.`;
+  });
+};
+$("inbox-logout").onclick = () => atInbox(async () => {
+  const status = await fetch("/logout", { method: "POST" }).then((r) => r.status, () => 0);
+  if (status !== 204) throw new Refused("offline");
+  await forget().catch(() => {});
+  showDoor();
+});
 
 function setDoing(what) {
   doing = what;
@@ -110,6 +182,7 @@ function setDoing(what) {
   for (const e of document.querySelectorAll(".recovering")) e.hidden = !recovering;
   for (const e of document.querySelectorAll(".joining")) e.hidden = what !== "register" || !mails;
   $("recovery-key").required = recovering;
+  $("email").required = what === "register" && mails;
   $("forgot-way").hidden = !login;
   $("mail-way").hidden = !recovering || !mails;
   $("locked-way").hidden = true;
@@ -133,10 +206,7 @@ $("account").onsubmit = async (e) => {
     const user = doing === "login" ? await logIn(name, password)
       : doing === "register" ? await signUp(name, password, email, showRecoveryKey)
       : await recover(name, $("recovery-key").value, password, showRecoveryKey);
-    if (!user) return;
-    asked = email;
-    enter(user);
-    if (email) notify(`We sent a link to ${email}. Your address counts once you open it.`, 30_000);
+    if (user) enter(user);
   } catch (e) {
     $("account-error").textContent = problem(e);
     // Others may have used up the tries for this name.
@@ -192,7 +262,8 @@ async function follow({ what, token }) {
     show("Confirm your email address", "You can then log in with it, and set a new password if you forget yours.", "Confirm my address");
     act = async () => {
       const username = await confirmEmail(token);
-      done("Your address is confirmed", `It belongs to the account ${username} now.`);
+      done("Your address is confirmed", `It belongs to the account ${username} now.${chat || confirming ? "" : " Go back to where you signed up, or log in here."}`);
+      lookAgain();
     };
   } else if (what === "device") {
     show("Log in here again", "This browser gets tries of its own at your password, whatever others do. You still need the password.", "Let me try here");
@@ -269,7 +340,7 @@ $("settings").onclose = () => { $("change").reset(); $("settings-error").textCon
 
 $("change").onsubmit = async (e) => {
   e.preventDefault();
-  const buttons = [$("change-password"), $("change-recovery"), $("change-email"), $("remove-email")];
+  const buttons = [$("change-password"), $("change-recovery"), $("change-email")];
   const old = $("old-password").value, email = $("new-email").value.trim();
   $("settings-error").textContent = $("settings-done").textContent = "";
   for (const b of buttons) b.disabled = true;
@@ -280,14 +351,7 @@ $("change").onsubmit = async (e) => {
     } else if (e.submitter === $("change-email")) {
       if (!email) throw new Refused("bad_email");
       await changeEmail(chat.me, old, email);
-      asked = email;
-      $("suggest").hidden = true;
-      done = `We sent a link to ${email}. The address counts once you open it.`;
-    } else if (e.submitter === $("remove-email")) {
-      await changeEmail(chat.me, old, "");
-      asked = "";
-      await showAddress();
-      done = "Your address is removed. Only your recovery key replaces a forgotten password now.";
+      done = `We sent a link to ${email}. It replaces your address once you open it.`;
     } else {
       await changePassword(chat.me, old, $("new-password").value);
       done = "Your password is changed. You are logged out everywhere else.";
@@ -302,25 +366,14 @@ $("change").onsubmit = async (e) => {
   }
 };
 
-/** Shows the confirmed address under "Account", and suggests adding one to whoever has none. */
+/** Shows the confirmed address under "Account". */
 async function showAddress() {
   if (!mails) return;
-  const here = chat, address = await emailAddress();
-  if (address === null || here !== chat) return;
+  const here = chat, email = (await addresses())?.email;
+  if (!email || here !== chat) return;
   $("email-part").hidden = false;
-  $("email-now").textContent = address ? `Your email address is ${address}. You can log in with it, and set a new password if you forget yours.` : "You have no email address here. With one you can set a new password if you forget yours.";
-  $("remove-email").hidden = !address;
-  $("suggest").hidden = address !== "" || asked !== "" || declined();
+  $("email-now").textContent = `Your email address is ${email}. You can log in with it, and set a new password if you forget yours.`;
 }
-
-const DECLINED = "no-email";
-function declined() { try { return localStorage.getItem(DECLINED) !== null; } catch { return false; } }
-$("suggest-add").onclick = () => { $("settings-open").click(); $("old-password").focus(); };
-$("suggest-not").onclick = () => {
-  $("suggest").hidden = true;
-  // Without a place to remember it, the page asks again next time.
-  try { localStorage.setItem(DECLINED, "1"); } catch { /* see above */ }
-};
 
 /** Another device, or a link in an email, changed a way into the account. */
 function changedElsewhere(what) {
@@ -542,6 +595,7 @@ function el(tag, props, ...children) {
 // Coming back to the tab, or back online.
 
 document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") lookAgain();
   if (!chat || document.visibilityState !== "visible") return;
   chat.wake();
   draw();

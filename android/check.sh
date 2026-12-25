@@ -51,10 +51,19 @@ on() {
   echo "$server" >"$work/$api.server"
   until grep -q "listening on" "$work/$api.log"; do kill -0 "$server" || return 1; sleep 0.1; done
   there=$(sed -n 's/.*listening on http:.*:\([0-9]*\).*/\1/p' "$work/$api.log")
+  # And one that sends email, with a door to the links it sent.
+  (cd .. && exec node android/email-server.mjs "$work/$api-email.db") >"$work/$api-email.log" 2>&1 & emailing=$!
+  echo "$emailing" >"$work/$api-email.server"
+  until grep -qE '^[0-9]+ [0-9]+$' "$work/$api-email.log"; do kill -0 "$emailing" || return 1; sleep 0.1; done
+  read -r email links <<EOF
+$(grep -E '^[0-9]+ [0-9]+$' "$work/$api-email.log")
+EOF
   "$adb" -s "$serial" uninstall dev.bloodchat.app >/dev/null 2>&1 || :
   "$adb" -s "$serial" install -r -t app/build/outputs/apk/debug/app-debug.apk >/dev/null || return 1
   "$adb" -s "$serial" install -r -t app/build/outputs/apk/androidTest/debug/app-debug-androidTest.apk >/dev/null || return 1
   "$adb" -s "$serial" reverse tcp:3000 "tcp:$there" >/dev/null || return 1
+  "$adb" -s "$serial" reverse tcp:3001 "tcp:$email" >/dev/null || return 1
+  "$adb" -s "$serial" reverse tcp:3002 "tcp:$links" >/dev/null || return 1
   # Its pictures are for people: see shots.sh.
   "$adb" -s "$serial" shell am instrument -w -e notClass bloodchat.ShotsTest dev.bloodchat.app.test/bloodchat.TestRunner || return 1
   # The command itself succeeds whatever the tests say, so the caller looks for "OK (".

@@ -33,6 +33,8 @@ sealed interface LinkEvent {
     data class Closed(val code: Int?) : LinkEvent
     /** The server doesn't know our session. */
     data object NotLoggedIn : LinkEvent
+    /** The server doesn't let us in, most likely because it wants a confirmed email address first. */
+    data object Unconfirmed : LinkEvent
 }
 
 /** Begins to connect. What happens then is told in order, from any thread. */
@@ -47,11 +49,13 @@ data class Live(val connected: Boolean = false, val live: Boolean = false, val f
  * nothing about screens: messages go into `store`, and what is happening right now into `state`.
  *
  * One coroutine in `scope` does everything, one thing after the other, so nothing here needs a lock. `ended` runs
- * in it when the session is over, and nothing touches the store after that except `send`.
+ * in it when the session is over, and nothing touches the store after that except `send`. `unconfirmed` runs each
+ * time the server refuses the connection, which it does until an email address is confirmed.
  */
 class Chat(
     private val me: String, private val store: ChatStore, private val connector: Connector, private val scope: CoroutineScope,
     private val now: () -> Long = System::currentTimeMillis, private val jitter: () -> Double = Random::nextDouble, private val ended: suspend () -> Unit,
+    private val unconfirmed: () -> Unit = {},
 ) {
     private val shown = MutableStateFlow(Live())
     val state: StateFlow<Live> = shown.asStateFlow()
@@ -164,6 +168,8 @@ class Chat(
             is LinkEvent.Text -> receive(event.text)
             is LinkEvent.Closed -> if (event.code == 4001) finish() else { drop(); retry() }
             LinkEvent.NotLoggedIn -> finish()
+            // Something on the way can say the same, so go on until whoever asks the server stops us.
+            LinkEvent.Unconfirmed -> { drop(); retry(); unconfirmed() }
         }
     }
 

@@ -19,7 +19,7 @@ class OkHttpConnector(private val server: Server) : Connector {
                 events(LinkEvent.Closed(code))
             }
             override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) =
-                events(if (response?.code == 401) LinkEvent.NotLoggedIn else LinkEvent.Closed(null))
+                events(when (response?.code) { 401 -> LinkEvent.NotLoggedIn; 403 -> LinkEvent.Unconfirmed; else -> LinkEvent.Closed(null) })
         })
         return object : Link {
             override fun send(text: String) { socket.send(text) }

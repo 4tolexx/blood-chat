@@ -27,6 +27,8 @@ sealed interface Who {
     /** `last` is whose session ended without them asking for it, with `unsent` messages still waiting. */
     data class Nobody(val last: String? = null, val unsent: Int = 0) : Who
     data class Someone(val session: Session) : Who
+    /** Someone who is logged in, but has to confirm an email address before anything else. */
+    data class Confirming(val name: String) : Who
     /** The phone couldn't open what it has stored, perhaps because it is full. */
     data object Stuck : Who
 }
@@ -62,8 +64,8 @@ class App(internal val context: Context, client: OkHttpClient) {
 
     private fun current() = (someone.value as? Who.Someone)?.session
 
-    /** Finds out who is logged in. Call it after logging in. */
-    suspend fun look() = changing.withLock {
+    /** Finds out who is logged in. Call it after logging in, with what the server said about their address. */
+    suspend fun look(mustConfirm: Boolean = false) = changing.withLock {
         val name = withContext(Dispatchers.IO) { vault.username()?.takeIf { vault.session() != null } }
         val before = current()
         if (name != null && name == before?.me) return@withLock
@@ -73,7 +75,7 @@ class App(internal val context: Context, client: OkHttpClient) {
             // The app may have ended while it was forgetting someone.
             RoomStore.deleteMessages(context)
             Who.Nobody()
-        } else try {
+        } else if (mustConfirm) Who.Confirming(name) else try {
             Who.Someone(Session.open(this, name))
         } catch (e: CancellationException) { throw e } catch (e: Exception) {
             Log.w("BloodChat", "Can't open the store: ${e.javaClass.simpleName}")
@@ -98,6 +100,31 @@ class App(internal val context: Context, client: OkHttpClient) {
         session.over = true
         scope.launch { if (!loggingOut) finish(session, asked = false) }
     }
+
+    /** The server refused the connection. Asks it why, because something on the way can refuse one, too. */
+    internal fun unconfirmed(session: Session) {
+        scope.launch {
+            val user = try { server.me() } catch (_: Refused) { null } catch (_: BadServer) { null }
+            if (user?.must_confirm != true) return@launch
+            changing.withLock {
+                if (current() !== session) return@withLock
+                session.close()
+                session.store.close()
+                someone.value = Who.Confirming(session.me)
+            }
+        }
+    }
+
+    /** Whether the person has opened the link meanwhile, perhaps on another device. Goes on if so. */
+    suspend fun lookAgain() {
+        val user = server.me()
+        if (user?.must_confirm == true || someone.value !is Who.Confirming) return
+        if (user == null) vault.erase()
+        look()
+    }
+
+    /** Logs out someone who hasn't confirmed their address. */
+    suspend fun leave() { account.logOut(); look() }
 
     private suspend fun finish(session: Session, asked: Boolean) = withContext(NonCancellable) {
         changing.withLock {

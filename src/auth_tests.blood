@@ -190,6 +190,19 @@ test "an address logs in only once confirmed, and nothing shows whose it is" {
     }
 }
 
+test "a link to confirm an address can be sent again until it is confirmed" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        let waiting = "SELECT count(*) FROM mail_queue WHERE kind = 'confirm' AND address = 'ben@x.org'"
+        let ada = ada_with_address()?.user.id
+        let ben = register("ben", new_password(3), new_recovery(4), .Some("Ben@x.org"))?.user.id
+        confirm_again(ben)?
+        assert sql.scalar<i64>(waiting, [])? == 2
+        let _ = confirm_email(new_link(blood_chat.store.CONFIRM, ben, "ben@x.org")?)?
+        for done in [ada, ben] { confirm_again(done)? }
+        assert sql.scalar<i64>("SELECT count(*) FROM mail_queue", [])? == 0
+    }
+}
+
 test "one salt for name and address is refused" {
     provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
         blood_chat.store.migrate()?
@@ -225,7 +238,7 @@ test "a link works once, for its own purpose, for 30 minutes, and while its addr
         assert is_dead(blood_chat.store.RESET, late)?
 
         // Even one that was somehow left behind.
-        let _ = blood_chat.store.set_address(ada, .Some("new@x.org"), now_ms())?
+        let _ = blood_chat.store.set_address(ada, "new@x.org", now_ms())?
         assert is_dead(blood_chat.store.RESET, new_link(blood_chat.store.RESET, ada, "ada@x.org")?)?
         assert !is_dead(blood_chat.store.RESET, new_link(blood_chat.store.RESET, ada, "new@x.org")?)?
     }

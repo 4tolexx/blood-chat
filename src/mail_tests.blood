@@ -33,7 +33,7 @@ priv fn ada_and_ben() -> Office needs { sql.Db } fails { sql.Error, ratelimit.Er
     for name in ["ada", "ben"] {
         let _ = blood_chat.store.add_account(name, blood_chat.store.Passwords { by_name: half.clone(), by_email: .None }, blood_chat.store.Recovery { secret_hash: [1], sealed_key: [1] }, .None, 0)?
     }
-    let _ = blood_chat.store.set_address(1, .Some("ada@x.org"), 0)?
+    let _ = blood_chat.store.set_address(1, "ada@x.org", 0)?
     Office.new(SITE, "chat@example.com")?
 }
 
@@ -150,7 +150,7 @@ test "a link doesn't go out to an address that has changed since, but the news o
     provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
         let office = ada_and_ben()?
         blood_chat.store.queue_mail(blood_chat.store.RESET, 1, "old@x.org", blood_chat.auth.now_ms())?
-        assert blood_chat.store.set_address(1, .Some("new@x.org"), blood_chat.auth.now_ms())?
+        assert blood_chat.store.set_address(1, "new@x.org", blood_chat.auth.now_ms())?
         blood_chat.store.queue_mail(blood_chat.store.RESET, 1, "old@x.org", blood_chat.auth.now_ms())?
         let sent = round(mut office, [], [])?.letters
         assert sent.len() == 1 && sent[0].to == "ada@x.org" && sent[0].text.contains("no longer belongs to your account \"ada\"")

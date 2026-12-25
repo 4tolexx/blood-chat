@@ -36,6 +36,8 @@ import bloodchat.ui.AccountModel
 import bloodchat.ui.AccountScreen
 import bloodchat.ui.BloodTheme
 import bloodchat.ui.ChatScreen
+import bloodchat.ui.ConfirmModel
+import bloodchat.ui.ConfirmScreen
 import bloodchat.ui.DoorModel
 import bloodchat.ui.DoorScreen
 import bloodchat.ui.Edge
@@ -67,6 +69,7 @@ private fun Screens(app: App) {
                 if (now.unsent > 0) pluralStringResource(R.plurals.ended_unsent, now.unsent, now.unsent, it) else stringResource(R.string.logged_out)
             })
             is Who.Someone -> key(now.session) { Inside(app, now.session) }
+            is Who.Confirming -> ConfirmScreen(viewModel(key = "confirm ${now.name}") { ConfirmModel(app) })
             Who.Stuck -> Stuck(app)
         }
     }

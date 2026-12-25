@@ -10,6 +10,7 @@ import androidx.compose.runtime.setValue
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import bloodchat.App
+import bloodchat.BadServer
 import bloodchat.R
 import bloodchat.Refused
 import bloodchat.Session
@@ -63,36 +64,88 @@ abstract class Asking : ViewModel() {
 enum class Doing { LogIn, Register, Recover }
 
 /** Getting in. */
-class DoorModel(private val app: App) : Asking() {
+class DoorModel(private val app: App, mails: Boolean? = null) : Asking() {
     var doing by mutableStateOf(Doing.LogIn)
         private set
+    /** Whether the server sends email, and so wants an address. Null until it has said so. */
+    var mails by mutableStateOf(mails)
+        private set
     val name = TextFieldState()
+    val email = TextFieldState()
     val password = TextFieldState()
     val recoveryKey = TextFieldState()
+
+    init { learn() }
+
+    private fun learn() { viewModelScope.launch { mails = mails ?: try { app.server.sendsEmail() } catch (_: Refused) { null } catch (_: BadServer) { null } } }
 
     fun turnTo(what: Doing) {
         if (busy) return
         doing = what
         error = null
+        learn()
         if (what == Doing.Recover) password.clearText()
     }
 
     fun enter() = ask {
-        val (name, password) = name.written to password.written
+        val (name, email, password) = Triple(name.written, email.written, password.written)
         val show: suspend (String) -> Boolean = { show(cleanName(name), it) }
         val user = when (doing) {
             Doing.LogIn -> app.account.logIn(name, password)
-            Doing.Register -> app.account.signUp(name, password, show)
+            Doing.Register -> {
+                val wanted = mails ?: app.server.sendsEmail().also { mails = it }
+                app.account.signUp(name, password, if (wanted) email else null, show)
+            }
             Doing.Recover -> app.account.recover(name, recoveryKey.written, password, show)
         }
         if (user != null) {
             this.name.clearText()
+            this.email.clearText()
             this.password.clearText()
             recoveryKey.clearText()
             doing = Doing.LogIn
-            app.look()
+            app.look(user.must_confirm)
         }
     }
+}
+
+/** Confirming an email address, without which nobody can chat. */
+class ConfirmModel(private val app: App) : Asking() {
+    /** The address that a link was sent to, "" when there is none yet, and null until we know. */
+    var asked by mutableStateOf<String?>(null)
+        private set
+    /** Typing another address. */
+    var changing by mutableStateOf(false)
+        private set
+    val email = TextFieldState()
+    val password = TextFieldState()
+    @get:StringRes var done by mutableStateOf<Int?>(null)
+        private set
+
+    /** Looks at the server, which is how we hear of a link that was opened elsewhere. Without an answer, the next look will do. */
+    suspend fun look() {
+        try {
+            if (asked == null) asked = app.server.addresses().asked
+            app.lookAgain()
+        } catch (_: Refused) { } catch (_: BadServer) { }
+    }
+
+    fun turnToChange() { if (!busy) { changing = true; error = null; done = null } }
+
+    fun again() { done = null; ask { app.account.confirmAgain(); done = R.string.sent_again } }
+
+    fun change() {
+        done = null
+        ask({ if (it is Refused && it.code == "wrong_login") R.string.wrong_yours else problem(it) }) {
+            app.account.changeEmail(password.written, email.written)
+            asked = app.server.addresses().asked
+            email.clearText(); password.clearText()
+            changing = false
+            done = R.string.sent
+        }
+    }
+
+    fun logOut() { done = null; ask({ if (it is Refused) R.string.log_out_failed else problem(it) }) { app.leave() } }
 }
 
 enum class Changing { Nothing, Password, Recovery }

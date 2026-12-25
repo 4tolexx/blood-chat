@@ -126,7 +126,7 @@ test "the log hears of failures and of changes to an account, and of nothing els
     assert news(ROUTE_LOGIN, 429, false) == .Some("too many attempts")
     assert news(ROUTE_REGISTER, 201, false) == .Some("account created")
     assert news(ROUTE_PASSWORD, 204, true) == .Some("password changed")
-    assert news(ROUTE_EMAIL, 204, true) == .Some("email address asked for or removed")
+    assert news(ROUTE_EMAIL, 204, true) == .Some("email address asked for")
     assert news(ROUTE_EMAIL, 401, true) == .Some("wrong password")
     for quiet in [news(ROUTE_LOGIN, 200, false), news(ROUTE_UNLOCK, 200, true), news(ROUTE_REGISTER, 409, false), news(ROUTE_RECOVER_START, 200, false)] {
         assert quiet is .None

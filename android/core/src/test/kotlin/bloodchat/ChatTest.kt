@@ -36,8 +36,9 @@ class ChatTest {
         val wires = mutableListOf<Wire>()
         val openedAt = mutableListOf<Long>()
         var ended = 0
+        var unconfirmed = 0
         val chat = Chat("ada", store, { events -> openedAt += test.currentTime; Wire(events).also { wires += it } }, test.backgroundScope,
-            { test.currentTime }, { jitter }, { ended++ })
+            { test.currentTime }, { jitter }, { ended++ }, { unconfirmed++ })
         val wire get() = wires.last()
         val now get() = chat.state.value
 
@@ -252,6 +253,15 @@ class ChatTest {
             assertEquals(1, p.ended)
             assertEquals(1, p.wires.size)
         }
+    }
+
+    @Test fun `a refused connection is told each time, and tried again`() = phone { p ->
+        p.start(); p.happens(LinkEvent.Unconfirmed)
+        assertEquals(1, p.unconfirmed)
+        p.after(500); p.happens(LinkEvent.Unconfirmed)
+        assertEquals(2, p.unconfirmed); assertEquals(0, p.ended)
+        p.after(1_000); p.open(); p.synced()
+        assertEquals(true, p.now.live)
     }
 
     @Test fun `too many connections only means waiting longer`() = phone { p ->

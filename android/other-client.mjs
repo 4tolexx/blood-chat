@@ -25,7 +25,9 @@ if (what === "signup") {
   await ask("/register", { username, password: await keys.passwordFor(rest[0], key, username, 1), recovery: await keys.recoveryFor(recovery, key, username, 1) });
 } else if (what === "login") {
   const opener = await keys.fromPassword(rest[0], await ask("/login/start", { username }));
-  key = await keys.unseal(await ask("/login", { username, secret: opener.secret }), opener, username);
+  const answer = await ask("/login", { username, secret: opener.secret });
+  // NAME can be an email address, too.
+  key = await keys.unseal(answer, opener, answer.username);
 } else {
   const opener = await keys.fromRecoveryKey(rest[0]);
   const answer = await ask("/recover/start", { username, secret: opener.secret });

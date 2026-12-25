@@ -32,10 +32,17 @@ internal fun <T> read(what: DeserializationStrategy<T>, text: String): T =
     try { json.decodeFromString(what, text) } catch (_: SerializationException) { throw BadServer("an answer we can't read") }
 
 /** The server said no, or we did before asking it. `code` says why: PROTOCOL.md has the server's, and
-    ours are `offline`, `short_password` and `bad_recovery_key`. */
+    ours are `offline`, `short_password` and `bad_recovery_key`. Of the server's, `email_required` and
+    `bad_email` can come from us, too. */
 class Refused(val code: String) : Exception(code)
 
-@Serializable data class User(val id: Long, val username: String)
+/** With `must_confirm`, this person can't chat before they confirm an email address. */
+@Serializable data class User(val id: Long, val username: String, val must_confirm: Boolean = false)
+
+/** The confirmed address, and the one that waits to be confirmed. Each can be "". */
+@Serializable data class Addresses(val email: String, val asked: String)
+
+@Serializable private class Ways(val email: Boolean)
 
 @Serializable private class Problem(val code: String)
 
@@ -67,6 +74,11 @@ class Server(val base: HttpUrl, private val vault: Vault, client: OkHttpClient) 
     /** Whose session this is, or null when there is none any more. */
     suspend fun me(): User? =
         try { read(User.serializer(), call("me", null)) } catch (e: Refused) { if (e.code == "not_logged_in") null else throw e }
+
+    /** Whether this server sends email. Then everyone needs an address. */
+    suspend fun sendsEmail(): Boolean = read(Ways.serializer(), call("ways", null)).email
+
+    suspend fun addresses(): Addresses = read(Addresses.serializer(), call("email", null))
 
     private suspend fun call(path: String, body: RequestBody?): String {
         val request = Request.Builder().url(base.newBuilder().addPathSegments(path).build()).apply { if (body != null) post(body) }.build()

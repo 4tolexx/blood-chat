@@ -9,17 +9,18 @@ Bodies are JSON and need `Content-Type: application/json`. Bytes are written as 
 | Request | Body | Success |
 |---|---|---|
 | `POST /register/start` | `{"username"}` | 204: the name is allowed and free right now |
-| `POST /register` | `{"username","password":PASSWORD,"recovery":RECOVERY,"email"?}` | 201, `{"id","username"}`, sets the cookie |
+| `POST /register` | `{"username","password":PASSWORD,"recovery":RECOVERY,"email":...}` | 201, `{"id","username"}`, sets the cookie |
 | `POST /login/start` | `{"username"}`, a username or an email address | 200, `{"salt","memory_kib","passes"}` |
 | `POST /login` | `{"username","secret"}`, the same one | 200, `{"id","username","key_version","sealed_key"}`, sets the cookie. `username` is always the username |
 | `POST /recover/start` | `{"username","secret"}`, the secret of the recovery key | 200, `{"key_version","sealed_key"}` |
 | `POST /recover` | `{"username","secret","password":PASSWORD,"recovery":RECOVERY}`, the secret of the old recovery key | 200, `{"id","username"}`, sets the cookie. Every older session ends |
-| `GET /ways` | none | 200, `{"email"}`: whether this server sends email. If not, what needs it gets a 404 `no_email` |
+| `GET /ways` | none | 200, `{"email"}`: whether this server sends email. If so, every account needs a confirmed address. If not, nobody can have one, and what needs email gets a 404 `no_email` |
 | `POST /forgot` | `{"username"}`, a username or an email address | 204. A link for a new password is on its way, if that account has a confirmed address |
 | `POST /device` | the same | 204. The same for a link that lets a browser try the password again |
 | `POST /logout` | none | 204, clears the cookie |
-| `GET /me` | none | 200, `{"id","username"}` |
-| `GET /email` | none, but a session | 200, `{"email"}`: the confirmed address, or `""` |
+| `GET /me` | none | 200, `{"id","username","must_confirm"}` |
+| `GET /email` | none, but a session | 200, `{"email","asked"}`: the confirmed address, and one that waits to be confirmed. Each can be `""` |
+| `POST /email/again` | `{}`, and a session | 204. One more link to the address that waits, if there is one |
 
 These also need a session, and the secret of the current password, because a session alone could be someone at an unlocked screen:
 
@@ -28,7 +29,7 @@ These also need a session, and the secret of the current password, because a ses
 | `POST /unlock` | `{"secret"}` | 200, `{"key_version","sealed_key"}` |
 | `POST /password` | `{"secret","password":PASSWORD}` | 204. Every other session ends |
 | `POST /recovery` | `{"secret","recovery":RECOVERY}` | 204. The old recovery key stops working |
-| `POST /email` | `{"secret","email","by_email":BY_EMAIL?}` | 204. The address is sent a link to confirm it. An empty `email` removes the one there is |
+| `POST /email` | `{"secret","email","by_email":BY_EMAIL?}` | 204. The address is sent a link to confirm it, and replaces the one there is once that is opened |
 
 These need the token of a link from an email. "Email" says more:
 
@@ -47,18 +48,22 @@ These need the token of a link from an email. "Email" says more:
 - A client that reconnects with a stored cookie should ask `GET /me` first whether it is still the same person: another tab may have changed the cookie.
 - A username is 3 to 32 letters, digits or underscores. Case is ignored, and the server always answers in lowercase.
 - `/login/start` answers for a name or an address nobody has too, with a salt that stays the same. `/register` does say whether a name is taken.
-- Failures are `{"code","message"}`: 400 `bad_request`, 401 `wrong_login`, `wrong_recovery` or `not_logged_in`, 403 `bad_origin`, 404 `no_email`, 409 `username_taken` or `email_taken`, 410 `bad_link`, 415 `not_json`, 422 `bad_username`, `bad_email` or `bad_keys`, 429 `too_many_attempts` or `too_many_emails` with `Retry-After` in seconds, 500 `server_error`, 503 `busy`.
+- Failures are `{"code","message"}`: 400 `bad_request`, 401 `wrong_login`, `wrong_recovery` or `not_logged_in`, 403 `bad_origin` or `email_unconfirmed`, 404 `no_email`, 409 `username_taken` or `email_taken`, 410 `bad_link`, 415 `not_json`, 422 `bad_username`, `email_required`, `bad_email` or `bad_keys`, 429 `too_many_attempts` or `too_many_emails` with `Retry-After` in seconds, 500 `server_error`, 503 `busy`.
 - Requests are limited for each client address, and new accounts more strictly. Every request with a `secret` counts as a guess, and guesses are limited for each name as well. Those from a running session of that name, or with its `device` cookie, count apart from everyone else's. Guesses at a recovery key count for each address only. A server behind a proxy takes the address from the end of `X-Forwarded-For`, which the proxy adds. For IPv6 the first 64 bits count, and the first 48 for new accounts. Opening chat connections is limited for each person.
 
 ### Email
 
-An address is optional and private: no other person can see it or be found by it.
+On a server that sends email, every account has an address. It is private: no other person can see it or be found by it.
+
+- **Nobody chats before their address is confirmed.** Until then the answers to `/register`, `/login`, `/recover`, `/reset` and `/me` have `"must_confirm":true`, and `/ws` answers 403 `email_unconfirmed`. Everything about the account works: logging in and out, sending the link again, and correcting the address. Messages from others wait. A client can't be told when the link is opened, which may happen on another device, so it asks `/me` every few seconds.
+- `/register` without an address gets a 422 `email_required`. On a server that sends no email, `email` is left out or `null`. An account from such a time has `must_confirm` too, with nothing in `asked`, and is asked for an address.
+- An address can be changed but not removed. The old one counts until the new one is confirmed.
 
 - It counts only once its link is opened. Until then it logs nobody in, and anyone else may confirm it first. The answers don't say whether an address is known: its owner is told by email instead. Only whoever holds a link to it can get `email_taken`.
 - Links look like `https://chat.example.com/#confirm=TOKEN`, `#reset=TOKEN` or `#device=TOKEN`. What stands after the `#` never reaches a server or its log. A client should take the token out of the address at once, and ask before it uses one, because mail scanners open links.
-- A link works once, for its own purpose and for 30 minutes. Any later one works beside it. A new password, a reset, a recovery and a new or removed address take back all of an account's links. Asking to confirm another address takes back the last one to confirm. Whatever is wrong with a link, the answer is `bad_link`.
+- A link works once, for its own purpose and for 30 minutes. Any later one works beside it. A new password, a reset, a recovery and a new address take back all of an account's links. Asking to confirm another address takes back the links to the one before. Whatever is wrong with a link, the answer is `bad_link`.
 - **Reset.** `key_version` says which account key the new password and recovery key hold. A client that still has the key of the version that `/reset/start` names uses that key and sends that version. Any other makes a new account key and sends a version one higher. The recovery key is always a new one.
-- An address gets 3 links an hour of each kind. Beyond that, asking changes nothing, and the answer stays 204. One person can ask to confirm 5 addresses an hour.
+- An address gets 3 links an hour of each kind. Beyond that, asking changes nothing, and the answer stays 204. One person can ask to confirm 5 addresses an hour, and for 2 more links with `/email/again`.
 
 ### Keys
 
@@ -148,7 +153,7 @@ When your connection ends, you no longer know who is online.
 
 ### Changes to the account
 
-`account{changed}` says that a way into this account was changed elsewhere, so that the owner notices when it wasn't them. `changed` is `recovery` for a new recovery key, or `email` for an address that was confirmed or removed. It goes to every connection of the person except those of the session that made the change. After a new password there is no such message, because every other session ends.
+`account{changed}` says that a way into this account was changed elsewhere, so that the owner notices when it wasn't them. `changed` is `recovery` for a new recovery key, or `email` for a new address. It goes to every connection of the person except those of the session that made the change. After a new password there is no such message, because every other session ends.
 
 ### Errors
 

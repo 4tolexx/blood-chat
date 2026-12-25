@@ -11,10 +11,13 @@ const val MIN_PASSWORD = 15
 @Serializable private class Name(val username: String)
 @Serializable private class Secret(val secret: String)
 @Serializable private class NamedSecret(val username: String, val secret: String)
-@Serializable private class Registration(val username: String, val password: PasswordKeys, val recovery: RecoveryKeys)
+@Serializable private class Registration(val username: String, val password: PasswordKeys, val recovery: RecoveryKeys, val email: String?)
+@Serializable private class NewEmail(val secret: String, val email: String, val by_email: EmailKeys)
 @Serializable private class Recovery(val username: String, val secret: String, val password: PasswordKeys, val recovery: RecoveryKeys)
 @Serializable private class NewPassword(val secret: String, val password: PasswordKeys)
 @Serializable private class NewRecovery(val secret: String, val recovery: RecoveryKeys)
+
+private val EMAIL = Regex("[^\\s@]+@[^\\s@]+\\.[^\\s@]+")
 
 /** Names are kept in small letters, and the keys are bound to the name, so it has to be the same here. */
 fun cleanName(name: String): String = name.trim().lowercase()
@@ -26,26 +29,32 @@ fun cleanName(name: String): String = name.trim().lowercase()
  * `showKey` gets a new recovery key and answers whether the person has saved it. If not, nothing happens.
  */
 class Account(private val server: Server, private val keys: Keys, private val vault: Vault) {
-    /** Null when the person didn't save the recovery key. */
-    suspend fun signUp(name: String, password: String, showKey: suspend (String) -> Boolean): User? {
+    /** Null when the person didn't save the recovery key. `email` is sent a link to confirm it. A server that sends
+        no email takes none, and any other needs one. */
+    suspend fun signUp(name: String, password: String, email: String? = null, showKey: suspend (String) -> Boolean): User? {
         val username = cleanName(name)
         checkLength(password)
+        // The server knows better, but by then the person would have saved a recovery key for nothing.
+        if (email != null) checkEmail(email)
         server.ask("register/start", json.encodeToString(Name(username)))
         val recoveryKey = keys.newRecoveryKey()
         if (!showKey(recoveryKey)) return null
         val key = keys.newAccountKey()
-        val form = slowly { Registration(username, keys.passwordFor(password, key, username, 1), keys.recoveryFor(recoveryKey, key, username, 1)) }
+        val form = slowly { Registration(username, keys.passwordFor(password, key, username, 1), keys.recoveryFor(recoveryKey, key, username, 1), email?.trim()) }
         return enter(username, KeptKey(key, 1)) { read(User.serializer(), server.ask("register", json.encodeToString(form))) }
     }
 
+    /** `name` is a username or a confirmed email address. */
     suspend fun logIn(name: String, password: String): User {
-        val username = cleanName(name)
-        val opener = opener(username, password)
+        val typed = cleanName(name)
+        val opener = opener(typed, password)
         return wholly {
-            val answer = server.ask("login", json.encodeToString(NamedSecret(username, opener.secret)))
+            val answer = server.ask("login", json.encodeToString(NamedSecret(typed, opener.secret)))
             try {
                 val sealed = read(SealedKey.serializer(), answer)
-                val user = ours(read(User.serializer(), answer), username)
+                // Only behind an address may there be another name than the one that was typed.
+                val user = read(User.serializer(), answer).let { if ('@' in typed) it else ours(it, typed) }
+                val username = user.username
                 vault.keepKey(username, KeptKey(open(sealed, opener, username), sealed.key_version))
                 user
             } catch (e: BadServer) { leave(); throw e } catch (e: NotKept) { leave(); throw e }
@@ -83,6 +92,17 @@ class Account(private val server: Server, private val keys: Keys, private val va
         wholly { server.ask("recovery", json.encodeToString(form)) }
         return true
     }
+
+    /** Asks to make `email` the address of the account. It is sent a link, and counts once that is opened. */
+    suspend fun changeEmail(password: String, email: String) {
+        checkEmail(email)
+        val (username, secret, kept) = unlock(password)
+        val form = slowly { NewEmail(secret, email.trim(), keys.emailKeysFor(password, kept.key, username, kept.version)) }
+        server.ask("email", json.encodeToString(form))
+    }
+
+    /** Sends one more link to the address that waits to be confirmed. */
+    suspend fun confirmAgain() { server.ask("email/again", "{}") }
 
     /** Ends the session, and then forgets it here. Fails, with nothing changed, when the server can't be reached. */
     suspend fun logOut() = wholly {
@@ -125,6 +145,8 @@ class Account(private val server: Server, private val keys: Keys, private val va
 
     /** Only this side ever sees the password, so nobody else can check it. */
     private fun checkLength(password: String) { if (password.codePointCount(0, password.length) < MIN_PASSWORD) throw Refused("short_password") }
+
+    private fun checkEmail(email: String) { if (!EMAIL.matches(email.trim())) throw Refused(if (email.isBlank()) "email_required" else "bad_email") }
 
     /** Argon2id takes a moment and much memory. */
     private suspend fun <T> slowly(work: () -> T): T = withContext(Dispatchers.Default) { work() }

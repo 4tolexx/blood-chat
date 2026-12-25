@@ -19,7 +19,7 @@ class Session private constructor(private val app: App, val me: String, val stor
     private val life = SupervisorJob()
     // A phone without space can't store or read. That shouldn't end the app, and the log gets the kind of trouble only.
     val scope = CoroutineScope(life + Dispatchers.Default + CoroutineExceptionHandler { _, e -> Log.w("BloodChat", "Failed: ${e.javaClass.simpleName}") })
-    val chat = Chat(me, store, OkHttpConnector(app.server), scope, ended = { app.ended(this) })
+    val chat = Chat(me, store, OkHttpConnector(app.server), scope, ended = { app.ended(this) }, unconfirmed = { app.unconfirmed(this) })
     /** Null until they are read. */
     val talks: StateFlow<List<Talk>?> = store.talks().stateIn(scope, SharingStarted.WhileSubscribed(5_000), null)
     private val models = HashMap<String, ChatModel>()

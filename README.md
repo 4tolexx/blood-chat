@@ -3,7 +3,8 @@
 A person-to-person chat server and its web page, written in [Blood](https://github.com/anomalyco/blood), and an Android app. The server is one program with one SQLite file and needs no other services.
 
 - Accounts, one-to-one messages and saved history
-- The password never leaves the browser or the phone. A recovery key replaces a forgotten one, or a link by email if the server has an email service
+- The password never leaves the browser or the phone. A recovery key or a link by email replaces a forgotten one
+- With an email service, everyone confirms an email address before they can chat
 - Messages arrive once and in order, also after a lost connection or a crash of the server
 - Online, writing and read, shared only between people who have both written to each other
 - Several devices for one person
@@ -29,7 +30,7 @@ They are environment variables.
 | `DATABASE` | `chat.db` | The SQLite file. Created when missing, readable by its owner only |
 | `WEB` | `web` | The folder with the page. Read once, at startup |
 | `ORIGIN` | | The address people use, such as `https://chat.example.com`. Without it, only `http://127.0.0.1:PORT` and `http://localhost:PORT` work |
-| `SMTP_PORT` | | The port on this machine that leads to an email service: see "Email". Without it, the server sends no email and the page doesn't speak of it |
+| `SMTP_PORT` | | The port on this machine that leads to an email service: see "Email". Without it, nobody needs an email address, which is meant for development |
 | `SMTP_USER` | | The login at the email service. Without it, the server doesn't log in there |
 | `SMTP_PASSWORD_FILE` | | A file with the password for it. Keep it readable by its owner only |
 | `MAIL_FROM` | `SMTP_USER` | The address that emails come from |
@@ -55,7 +56,7 @@ sudo cp deploy/Caddyfile /etc/caddy/Caddyfile && sudo systemctl reload caddy
 
 ### Email
 
-With an email service, people can add an address, log in with it and set a new password by a link. The server speaks plain SMTP, and only to its own machine. Another program makes the secure connection and checks the certificate, because Blood's TLS is unaudited. `deploy/stunnel.conf` does that with stunnel, for Gmail:
+With an email service, everyone has to confirm an address before they can chat. They can log in with it and set a new password by a link. Accounts made before that are asked for an address the next time they are used. The server speaks plain SMTP, and only to its own machine. Another program makes the secure connection and checks the certificate, because Blood's TLS is unaudited. `deploy/stunnel.conf` does that with stunnel, for Gmail:
 
 ```sh
 sudo apt install stunnel4
@@ -69,7 +70,7 @@ Then take the `#` away from the two lines for email in `blood-chat.service`, and
 
 Keep the port below 1024. While stunnel is down, any program on the machine could listen on a higher one, and would be given the password.
 
-Emails wait in the database until they are sent, and are given up after a day. The log says when one has to wait, and why.
+Emails wait in the database until they are sent, and are given up after a day. **While the email service is down, nobody new can start to chat.** Everyone else can. The log says when one has to wait, and why.
 
 **Backups.** Copying the file of a running server can give a broken copy. This gives a good one, without stopping anything:
 
@@ -113,7 +114,7 @@ A build for other people needs a public address: `./gradlew :app:assembleRelease
 | Guesses at one name's password or recovery key | 5 a minute from one address. At the password also 30 from all, but a browser that was logged in as that person before has its own 5 |
 | New accounts from one address, or one /48 of IPv6 | 10 at once, then 20 an hour |
 | Links by email to one address | 3 an hour of each kind. They work once and for 30 minutes |
-| Addresses one person asks to confirm | 5 an hour |
+| Addresses one person asks to confirm | 5 an hour, and 2 more links to the last one |
 | Requests about accounts from one address | 40 at once, then 120 a minute. A login takes two |
 | Silent connection | Pinged after 30 seconds, dropped after 60 |
 
@@ -168,7 +169,7 @@ The Android app has a check of its own, so that work on the server needs no Andr
 android/check.sh      # on Android 17 and 12 side by side; android/check.sh 31 on Android 12 only
 ```
 
-It starts the emulators that aren't running, and installs the app there from scratch. Besides its own tests it runs `android/whole.mjs`, which uses the app from outside like a person: it kills the app five times and the server twice during 100 messages, and then looks for the password, the keys and the cookie in the app's files and in the log.
+It starts the emulators that aren't running, and installs the app there from scratch. Each gets two servers: one without email, and `android/email-server.mjs`, which sends email and hands the links to the tests. Besides its own tests it runs `android/whole.mjs`, which uses the app from outside like a person: it kills the app five times and the server twice during 100 messages, and then looks for the password, the keys and the cookie in the app's files and in the log.
 
 To add a kind of message: add it to `PROTOCOL.md`, then to the enums in `src/protocol.blood`. The compiler then points at the places in `src/hub.blood` that have to handle it. To change the database, add a migration to `src/store.blood` and never edit an old one. Before relying on a new SQL statement, time it on a large table: Blood's SQLite plans some of them badly, and `NOTES.md` says which.
 

@@ -11,8 +11,8 @@ import org.junit.rules.ExternalResource
 
 private val PROJECT = File("../..").canonicalFile
 
-/** The Blood server itself, on a free port and with a database that goes away afterwards. */
-class RealServer : ExternalResource() {
+/** The Blood server itself, on a free port and with a database that goes away afterwards. With an `inbox` it sends email there. */
+class RealServer(private val inbox: Inbox? = null) : ExternalResource() {
     private val folder: File = Files.createTempDirectory("bloodchat").toFile()
     private var process: Process? = null
     private var port = 0
@@ -25,7 +25,8 @@ class RealServer : ExternalResource() {
         check(program.canExecute()) { "There is no server to test with. Run `blood build` in $PROJECT first." }
         val log = folder.resolve("server.log")
         process = ProcessBuilder(program.path).directory(PROJECT).redirectErrorStream(true).redirectOutput(log)
-            .apply { environment() += mapOf("PORT" to "$port", "DATABASE" to folder.resolve("chat.db").path) }.start()
+            .apply { environment() += mapOf("PORT" to "$port", "DATABASE" to folder.resolve("chat.db").path)
+                if (inbox != null) environment() += mapOf("SMTP_PORT" to "${inbox.port}", "MAIL_FROM" to "chat@example.com") }.start()
         val heard = Regex("listening on (http\\S+)")
         val until = System.nanoTime() + SECONDS.toNanos(10)
         while (true) {

@@ -23,6 +23,8 @@ import bloodchat.ui.AccountModel
 import bloodchat.ui.AccountScreen
 import bloodchat.ui.BloodTheme
 import bloodchat.ui.Changing
+import bloodchat.ui.ConfirmContent
+import bloodchat.ui.ConfirmModel
 import bloodchat.ui.Doing
 import bloodchat.ui.DoorModel
 import bloodchat.ui.DoorScreen
@@ -63,14 +65,16 @@ class ShotsTest {
     private val refused = listOf(line(1, 9, true, "Hi Ben"), Line.Waiting("b", "Is this you?", now, "no_such_user"))
 
     private val screens: List<Pair<String, @Composable () -> Unit>> = run {
-        val register = DoorModel(app).apply { turnTo(Doing.Register); name.setTextAndPlaceCursorAtEnd("ada"); password.setTextAndPlaceCursorAtEnd("correct horse battery") }
+        val register = DoorModel(app, mails = true).apply { turnTo(Doing.Register); name.setTextAndPlaceCursorAtEnd("ada"); email.setTextAndPlaceCursorAtEnd("ada@example.org"); password.setTextAndPlaceCursorAtEnd("correct horse battery") }
         val recover = DoorModel(app).apply { turnTo(Doing.Recover) }
         val shown = ShownKey("0123-4567-89AB-CDEF-GHJK-MNPQ-RSTV-WXYZ", "ada")
         val changing = AccountModel(app, session).apply { turnTo(Changing.Password) }
         listOf(
-            "door" to { DoorScreen(DoorModel(app)) },
+            "door" to { DoorScreen(DoorModel(app, mails = true)) },
             "register" to { DoorScreen(register) },
             "recover" to { DoorScreen(recover) },
+            "confirm" to { ConfirmContent(ConfirmModel(app), "ada@example.org") },
+            "confirm-add" to { ConfirmContent(ConfirmModel(app), "") },
             "key" to { RecoveryKeyContent(shown) },
             "key-shown" to { RecoveryKeyContent(shown, startRevealed = true) },
             "account" to { AccountScreen("ada", AccountModel(app, session)) {} },

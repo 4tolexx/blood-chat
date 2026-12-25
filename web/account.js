@@ -38,7 +38,7 @@ async function open(answer, opener, username) {
 const remember = (username, key, version) => keep(username, key, version).catch((e) => console.warn("The account key isn't kept in this browser.", e));
 
 /** `showKey` gets the new recovery key and answers whether the person has saved it. If not, nothing happens.
-    `email` may be empty. Otherwise it is sent a link, and counts once that is opened. */
+    `email` is sent a link, and counts once that is opened. A server that sends no email takes none. */
 export async function signUp(name, password, email, showKey) {
   const username = clean(name);
   checkLength(password);
@@ -109,13 +109,17 @@ export async function changeRecovery(username, password, showKey) {
 
 // Email.
 
-/** The confirmed address of whoever is logged in, "" for none, or null when we can't tell. */
-export const emailAddress = () => fetch("/email").then((r) => (r.ok ? r.json() : null)).then((a) => a?.email ?? null, () => null);
+/** Of whoever is logged in: `email` is the confirmed address and `asked` the one that waits to be confirmed.
+    Each can be "". Null when we can't tell. */
+export const addresses = () => fetch("/email").then((r) => (r.ok ? r.json() : null)).catch(() => null);
 
-/** Asks to make `email` the address of the account, or removes the one it has when `email` is empty. */
+/** Sends one more link to the address that waits. */
+export const confirmAgain = () => ask("/email/again", {});
+
+/** Asks to make `email` the address of the account. It is sent a link. */
 export async function changeEmail(username, password, email) {
   const { secret, key, version } = await unlock(username, password);
-  await ask("/email", { secret, email: email.trim(), by_email: email.trim() ? await half(password, key, username, version) : null });
+  await ask("/email", { secret, email: email.trim(), by_email: await half(password, key, username, version) });
 }
 
 /** Asks for a link by email: "forgot" for a new password, "device" to try the old one here after others used

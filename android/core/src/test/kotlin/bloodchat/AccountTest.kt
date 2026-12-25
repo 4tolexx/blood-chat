@@ -26,7 +26,7 @@ class AccountTest {
         val account = Account(server, Keys(NativeArgon2id), vault)
         var shown: String? = null
         val writeDown: suspend (String) -> Boolean = { shown = it; true }
-        suspend fun signUp(name: String, password: String = PASSWORD) = account.signUp(name, password, writeDown)
+        suspend fun signUp(name: String, password: String = PASSWORD) = account.signUp(name, password, showKey = writeDown)
         fun key(name: String) = vault.key(name)!!.key.toHexString()
     }
 

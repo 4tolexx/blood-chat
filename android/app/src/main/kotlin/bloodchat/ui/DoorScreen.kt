@@ -48,8 +48,13 @@ fun DoorScreen(model: DoorModel, notice: String? = null) {
                 Text(stringResource(R.string.motto), Modifier.padding(top = 6.dp), color = p.quiet, style = type.motto)
                 Spacer(Modifier.height(28.dp))
 
-                Field(stringResource(R.string.username), model.name, enabled = !model.busy, options = plain,
+                Field(stringResource(if (model.doing == Doing.LogIn && model.mails == true) R.string.username_or_email else R.string.username), model.name, enabled = !model.busy, options = plain,
                     holds = if (model.doing == Doing.Register) ContentType.NewUsername else ContentType.Username)
+                if (model.doing == Doing.Register && model.mails == true) {
+                    Spacer(Modifier.height(18.dp))
+                    Field(stringResource(R.string.email), model.email, enabled = !model.busy, options = plain.copy(keyboardType = KeyboardType.Email), holds = ContentType.EmailAddress)
+                    Text(stringResource(R.string.hint_email), Modifier.padding(top = 10.dp), color = p.quiet, style = type.small)
+                }
                 if (model.doing == Doing.Recover) {
                     Spacer(Modifier.height(18.dp))
                     Field(stringResource(R.string.recovery_key), model.recoveryKey, enabled = !model.busy,

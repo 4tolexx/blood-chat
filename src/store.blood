@@ -141,6 +141,9 @@ priv const EMAIL: str = """
     );
     """
 
+/// The address that someone has asked to confirm and hasn't yet, so that they can see it and ask again.
+priv const ASKED: str = "CREATE TABLE asked_emails (user_id INTEGER PRIMARY KEY REFERENCES users(id), address TEXT NOT NULL);"
+
 /// Emails with a link that does something. The rest only tell about a change that was made.
 pub const CONFIRM: str = "confirm"
 pub const RESET: str = "reset"
@@ -216,6 +219,7 @@ priv fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 5, name: "keys", up: KEYS },
         sql.Migration { version: 6, name: "strangers", up: STRANGERS },
         sql.Migration { version: 7, name: "email", up: EMAIL },
+        sql.Migration { version: 8, name: "asked emails", up: ASKED },
     ]
 }
 
@@ -241,7 +245,7 @@ pub fn add_account(username: str, password: Passwords, recovery: Recovery, addre
             let id = sql"INSERT INTO users(username, created_at) VALUES($username, $now_ms) RETURNING id".scalar<i64>()?
             put_password(id, password)?
             put_recovery(id, recovery)?
-            if address is .Some(a) { queue_mail(CONFIRM, id, a, now_ms)? }
+            if address is .Some(a) { put_asked(id, a)?; queue_mail(CONFIRM, id, a, now_ms)? }
             id
         }
     })?
@@ -358,27 +362,38 @@ pub fn confirmed(name: str) -> Option<Confirmed> needs { sql.Db } fails { sql.Er
     sql"SELECT u.id, e.address FROM users u JOIN emails e ON e.user_id = u.id WHERE u.username = $name".query_opt<Confirmed>()?
 }
 
-/// Sends `address` a link that will make it the user's. What waits for another address no longer counts.
+/// The address the user has asked for and not confirmed.
+pub fn asked_address(user_id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT address FROM asked_emails WHERE user_id = $user_id".scalar_opt<str>()?
+}
+
+priv fn put_asked(user_id: i64, address: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO asked_emails(user_id, address) VALUES($user_id, $address) ON CONFLICT(user_id) DO UPDATE SET address = excluded.address".exec()?
+}
+
+/// Sends `address` a link that will make it the user's. Links to any other address no longer count. Earlier
+/// ones to this one do, because the new one may arrive late, or not at all when there were too many.
 pub fn ask_to_confirm(user_id: i64, address: str, password: Option<Password>, now_ms: i64) needs { sql.Db } fails { sql.Error } {
     sql.tx_write({ mut t =>
         provide { sql.InTx(t.id()) } {
             if password is .Some(p) { put_email_password(user_id, p)? }
-            cancel(user_id, .Some(CONFIRM))?
+            cancel(user_id, .Some(address.clone()))?
+            put_asked(user_id, address)?
             queue_mail(CONFIRM, user_id, address, now_ms)?
         }
     })?
 }
 
-/// Sets the confirmed address of a user, or removes it, and tells the one it replaces. Answers false,
+/// Sets the confirmed address of a user, and tells the one it replaces. Answers false,
 /// having done nothing, when someone else has confirmed the address meanwhile.
-pub fn set_address(user_id: i64, address: Option<str>, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+pub fn set_address(user_id: i64, address: str, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
     sql.tx_write({ mut t =>
         provide { sql.InTx(t.id()) } {
-            if address is .Some(a) && owner_of(a)? is .Some(other) && other.id != user_id { return false }
-            let old = address_of(user_id)?
-            if old is .Some(o) && address != old { queue_mail(ADDRESS_GONE, user_id, o, now_ms)? }
+            if owner_of(address)? is .Some(other) && other.id != user_id { return false }
+            if address_of(user_id)? is .Some(o) && o != address { queue_mail(ADDRESS_GONE, user_id, o, now_ms)? }
             let _ = sql"DELETE FROM emails WHERE user_id = $user_id".exec()?
-            if address is .Some(a) { let _ = sql"INSERT INTO emails(user_id, address) VALUES($user_id, $a)".exec()? }
+            let _ = sql"INSERT INTO emails(user_id, address) VALUES($user_id, $address)".exec()?
+            let _ = sql"DELETE FROM asked_emails WHERE user_id = $user_id".exec()?
             // Links that went to the old address, too.
             cancel_links(user_id)?
             true
@@ -461,13 +476,15 @@ pub fn remove_link(token_hash: Vec<u8>) needs { sql.Db } fails { sql.Error } {
 /// got in before could finish what they began.
 priv fn cancel_links(user_id: i64) needs { sql.Db } fails { sql.Error } { cancel(user_id, .None)? }
 
-/// The same for the links of one kind.
-priv fn cancel(user_id: i64, only: Option<str>) needs { sql.Db } fails { sql.Error } {
-    let sent = sql"SELECT id, kind FROM mail_tokens INDEXED BY mail_tokens_by_user WHERE user_id = $user_id".query_as<OfKind>()?
-    for r in sent { if (only ?? r.kind) == r.kind { remove_link_row(r.id)? } }
-    let waiting = sql"SELECT id, kind FROM mail_queue INDEXED BY mail_queue_by_user WHERE user_id = $user_id".query_as<OfKind>()?
-    for r in waiting { if has_link(r.kind) && (only ?? r.kind) == r.kind { remove_mail(r.id)? } }
+/// With an address in `but`, only the links to confirm any other one.
+priv fn cancel(user_id: i64, but: Option<str>) needs { sql.Db } fails { sql.Error } {
+    let sent = sql"SELECT id, kind, address FROM mail_tokens INDEXED BY mail_tokens_by_user WHERE user_id = $user_id".query_as<SomeLink>()?
+    for r in sent { if r.goes(but) { remove_link_row(r.id)? } }
+    let waiting = sql"SELECT id, kind, address FROM mail_queue INDEXED BY mail_queue_by_user WHERE user_id = $user_id".query_as<SomeLink>()?
+    for r in waiting { if has_link(r.kind) && r.goes(but) { remove_mail(r.id)? } }
 }
+
+priv fn SomeLink.goes(l: SomeLink, but: Option<str>) -> bool { if but is .Some(a) { l.kind == CONFIRM && l.address != a } else { true } }
 
 pub fn has_link(kind: str) -> bool { kind == CONFIRM || kind == RESET || kind == DEVICE }
 
@@ -476,9 +493,10 @@ priv fn remove_link_row(id: i64) needs { sql.Db } fails { sql.Error } {
 }
 
 @derive(sql.Row)
-priv struct OfKind {
+priv struct SomeLink {
     id: i64
     kind: str
+    address: str
 }
 
 @derive(sql.Row)

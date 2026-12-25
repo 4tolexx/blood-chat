@@ -15,12 +15,14 @@ export class Chat {
   /**
    * `changed` runs after anything a person could see has changed. `ended` runs when the session is over
    * and gets the number of messages still unsent, which wait in this tab until `me` logs in here again.
+   * `unconfirmed` runs when the server wants a confirmed email address first. Unsent messages wait then, too.
    * `account` runs when a way into the account was changed elsewhere, and gets which: "recovery" or "email".
    */
-  constructor(me, { changed, ended, account }) {
+  constructor(me, { changed, ended, unconfirmed, account }) {
     this.me = me;
     this.changed = changed;
     this.ended = ended;
+    this.unconfirmed = unconfirmed;
     this.account = account;
     /** Name of the other person -> messages, oldest first, with those not yet stored at the end. */
     this.talks = new Map();
@@ -114,11 +116,12 @@ export class Chat {
     // The browser sends whatever session it has now, and another tab may have logged in as someone
     // else since. It also doesn't say why it refused a WebSocket. So ask first who we are.
     this.checking = true;
-    const { status, name } = await whoAmI();
+    const { status, name, mustConfirm } = await whoAmI();
     this.checking = false;
     if (this.stopped) return;
     if (status === 401 || (name && name !== this.me)) return this.end();
     if (!name) return this.retry();
+    if (mustConfirm) { this.stop(); return this.unconfirmed(); }
     const socket = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws`);
     this.socket = socket;
     this.expectReply();
@@ -322,7 +325,8 @@ export class Chat {
 async function whoAmI() {
   try {
     const r = await fetch("/me", { signal: AbortSignal.timeout(REPLY_MS) });
-    return { status: r.status, name: r.ok ? (await r.json()).username : undefined };
+    const user = r.ok ? await r.json() : {};
+    return { status: r.status, name: user.username, mustConfirm: user.must_confirm === true };
   } catch { return { status: 0 }; }
 }
 

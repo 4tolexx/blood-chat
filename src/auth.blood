@@ -259,12 +259,13 @@ pub fn ask_to_confirm(user_id: i64, email: str, by_email: Option<ByEmail>) needs
 
 pub fn confirm_email(token: str) -> blood_chat.store.User needs { sql.Db, std.sys.Clock } fails { Refusal, sql.Error } {
     let l = check_link(blood_chat.store.CONFIRM, token)?
-    if !blood_chat.store.set_address(l.user_id, .Some(l.address.clone()), now_ms())? { fail .EmailTaken }
+    if !blood_chat.store.set_address(l.user_id, l.address, now_ms())? { fail .EmailTaken }
     blood_chat.store.User { id: l.user_id, username: l.username }
 }
 
-pub fn remove_email(user_id: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    let _ = blood_chat.store.set_address(user_id, .None, now_ms())?
+/// Sends one more link to the address that someone has asked for and not confirmed, if there is one.
+pub fn confirm_again(user_id: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    if blood_chat.store.asked_address(user_id)? is .Some(a) { blood_chat.store.queue_mail(blood_chat.store.CONFIRM, user_id, a, now_ms())? }
 }
 
 /// A new password and recovery key for whoever has a link to reset them. They hold the account key of

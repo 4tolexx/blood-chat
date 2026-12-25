@@ -19,6 +19,9 @@ fun problem(e: Exception): Int = when (e) {
         "bad_recovery_key" -> R.string.bad_recovery_key
         "wrong_recovery" -> R.string.wrong_recovery
         "too_many_attempts" -> R.string.too_many_attempts
+        "email_required" -> R.string.email_required
+        "bad_email" -> R.string.bad_email
+        "too_many_emails" -> R.string.too_many_emails
         "offline" -> R.string.offline
         "not_logged_in" -> R.string.logged_out
         else -> R.string.server_error

@@ -93,6 +93,12 @@ class KeysTest {
     @Test fun `a new password uses a new salt and settings we would accept`() {
         val key = keys.newAccountKey()
         val (a, b) = List(2) { keys.passwordFor("correct horse", key, "ada", 1) }
+        // The half for the address opens the same key, and has nothing in common with the other one.
+        val half = a.by_email
+        assertNotEquals(a.salt, half.salt); assertNotEquals(a.secret, half.secret)
+        val other = keys.fromPassword("correct horse", PasswordSettings(half.salt, a.memory_kib, a.passes))
+        assertEquals(half.secret, other.secret)
+        assertArrayEquals(key, keys.unseal(SealedKey(1, half.sealed_key), other, "ada"))
         assertNotEquals(a.salt, b.salt); assertNotEquals(a.secret, b.secret); assertNotEquals(a.sealed_key, b.sealed_key)
         assertEquals(65_536L to 3L, a.memory_kib to a.passes)
         val opener = keys.fromPassword("correct horse", PasswordSettings(a.salt, a.memory_kib, a.passes))

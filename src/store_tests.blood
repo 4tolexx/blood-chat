@@ -275,17 +275,35 @@ test "an address counts once it is confirmed, for one account, and the old one h
         ask_to_confirm(2, "a@x.org", .None, 0)?
         assert address_of(1)? is .None && owner_of("a@x.org")? is .None && password_by_email("a@x.org")? is .None
         assert waiting()? == ["confirm a@x.org", "confirm a@x.org"]
-        assert set_address(1, .Some("a@x.org"), 0)?
-        assert !set_address(2, .Some("a@x.org"), 0)?
+        assert set_address(1, "a@x.org", 0)?
+        assert !set_address(2, "a@x.org", 0)?
         assert owner_of("a@x.org")? == .Some(User { id: 1, username: "ada" }) && address_of(2)? is .None
         assert (password_by_email("a@x.org")? ?? return assert false).secret_hash == [9]
         // Confirming takes back the account's own links, and nobody else's.
         assert waiting()? == ["confirm a@x.org"]
-        assert set_address(1, .Some("a@x.org"), 0)? && waiting()?.len() == 1
-        assert set_address(1, .Some("b@x.org"), 0)?
-        assert set_address(1, .None, 0)?
-        assert waiting()? == ["confirm a@x.org", "address gone a@x.org", "address gone b@x.org"]
-        assert set_address(2, .Some("a@x.org"), 0)?
+        assert set_address(1, "a@x.org", 0)? && waiting()?.len() == 1
+        assert set_address(1, "b@x.org", 0)?
+        assert waiting()? == ["confirm a@x.org", "address gone a@x.org"]
+        assert set_address(2, "a@x.org", 0)?
+    }
+}
+
+test "an address that was asked for is remembered until it is confirmed, and only links to another one are taken back" {
+    provide { sql.sqlite.Memory } {
+        three_users()?
+        let dee = add_account("dee", password(1), recovery(1), .Some("d@x.org"), 0)?
+        assert asked_address(dee)? == .Some("d@x.org") && asked_address(1)? is .None
+        add_link(CONFIRM, [1], dee, "d@x.org", 1000, 0)?
+        add_link(RESET, [2], dee, "d@x.org", 1000, 0)?
+        ask_to_confirm(dee, "d@x.org", .None, 0)?
+        assert waiting()? == ["confirm d@x.org", "confirm d@x.org"] && link(CONFIRM, [1], 0)? is .Some(_)
+        ask_to_confirm(dee, "e@x.org", .None, 0)?
+        assert waiting()? == ["confirm e@x.org"] && link(CONFIRM, [1], 0)? is .None && link(RESET, [2], 0)? is .Some(_)
+        assert asked_address(dee)? == .Some("e@x.org")
+        // A new password takes back the links, but the address can still be asked for once more.
+        change_password(dee, password(5), [], 0)?
+        assert waiting()?.len() == 0 && asked_address(dee)? == .Some("e@x.org")
+        assert set_address(dee, "e@x.org", 0)? && asked_address(dee)? is .None
     }
 }
 
@@ -294,7 +312,7 @@ test "every change to a way in is told to the confirmed address, and takes back 
         three_users()?
         change_password(1, password(5), [], 0)?
         assert waiting()?.len() == 0
-        let _ = set_address(1, .Some("a@x.org"), 0)?
+        let _ = set_address(1, "a@x.org", 0)?
         for round in 0..3 {
             for kind in [CONFIRM, RESET, DEVICE] {
                 add_link(kind, std.bytes.of_str("$kind$round"), 1, "a@x.org", 1000, 0)?
@@ -326,7 +344,7 @@ test "a link is good for its purpose and its time, and old ones are cleared away
 test "a password without its part for the address stops the old one there too" {
     provide { sql.sqlite.Memory } {
         three_users()?
-        let _ = set_address(1, .Some("a@x.org"), 0)?
+        let _ = set_address(1, "a@x.org", 0)?
         assert (password_by_email("a@x.org")? ?? return assert false).secret_hash == [101]
         change_password(1, Passwords { by_name: half(5), by_email: .None }, [], 0)?
         assert password_by_email("a@x.org")? is .None

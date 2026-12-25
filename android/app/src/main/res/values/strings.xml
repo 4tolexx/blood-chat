@@ -5,6 +5,9 @@
     <string name="motto">Red goes out. Blue comes back.</string>
 
     <string name="username">Username</string>
+    <string name="username_or_email">Username or email</string>
+    <string name="email">Email address</string>
+    <string name="hint_email">We send a link there to confirm it. Nobody else sees your address.</string>
     <string name="password">Password</string>
     <string name="new_password">New password</string>
     <string name="recovery_key">Recovery key</string>
@@ -28,6 +31,9 @@
     <string name="bad_recovery_key">A recovery key has 8 groups of 4 letters and digits. Check that you have all of it.</string>
     <string name="wrong_recovery">That username and recovery key don’t match.</string>
     <string name="too_many_attempts">Too many attempts. Wait a minute, then try again.</string>
+    <string name="email_required">Enter your email address.</string>
+    <string name="bad_email">That isn’t an email address we can use. Check how it is written.</string>
+    <string name="too_many_emails">You have asked for too many links. Try again in an hour.</string>
     <string name="offline">Can’t reach the server. Check your connection and try again.</string>
     <string name="logged_out">You are logged out. Log in again.</string>
     <string name="bad_server">The server’s answer doesn’t fit your account, so we stopped to keep your keys safe. Nothing was changed. Try again later.</string>
@@ -35,8 +41,20 @@
     <string name="server_error">Something went wrong on the server. Try again.</string>
     <string name="app_error">Something went wrong in this app. Try again.</string>
 
+    <string name="check_inbox">Check your inbox</string>
+    <string name="check_inbox_text">We sent an email to %1$s. Open the link in it to confirm your address, and you can start. No email? Check the spam folder.</string>
+    <string name="add_email">Add your email address</string>
+    <string name="add_email_text">Every account needs one now, so that you can get back in if you forget your password. We send a link there to confirm it. Nobody else sees your address.</string>
+    <string name="send_again">Send another link</string>
+    <string name="sent_again">Another link is on its way. The one before still works, too.</string>
+    <string name="wrong_address">Wrong address? Change it</string>
+    <string name="your_password">Your password</string>
+    <string name="wrong_yours">That isn’t your password.</string>
+    <string name="send_link">Send me a link</string>
+    <string name="sent">The link is on its way.</string>
+
     <string name="your_recovery_key">Your recovery key</string>
-    <string name="recovery_why">If you forget your password, this key is the only way back into your account. Write it down or put it in your password manager. You won’t see it again.</string>
+    <string name="recovery_why">If you forget your password, this key brings your account back as it was. Write it down or put it in your password manager. You won’t see it again.</string>
     <string name="recovery_hidden">Hidden. Make sure nobody is looking over your shoulder.</string>
     <string name="show_key">Show the key</string>
     <string name="hide_key">Hide the key</string>

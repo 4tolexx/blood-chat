@@ -43,8 +43,6 @@ class DoorTest : ScreenTest() {
 
     @Before fun open() { launch(); see("Blood chat") }
 
-    private fun keyOnScreen() = screen.onNodeWithTag("recovery key").fetchSemanticsNode().config[SemanticsProperties.ContentDescription].single()
-
     private fun shownKey(): String {
         see("Your recovery key")
         press("Show the key")

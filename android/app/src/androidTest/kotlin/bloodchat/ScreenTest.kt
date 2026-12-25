@@ -10,6 +10,7 @@ import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.v2.createEmptyComposeRule
+import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
@@ -33,6 +34,8 @@ abstract class ScreenTest {
 
     protected fun there(text: String) = screen.onAllNodes(hasText(text)).fetchSemanticsNodes().isNotEmpty()
     protected fun see(text: String) = await("“$text” is on the screen") { there(text) }
+    /** A field's label is a description, which `see` doesn't find. */
+    protected fun seeField(label: String) = await("the field “$label” is on the screen") { screen.onAllNodes(hasSetTextAction() and hasContentDescription(label)).fetchSemanticsNodes().isNotEmpty() }
     protected fun gone(text: String) = await("“$text” is gone") { !there(text) }
 
     /** Waits, and when it was for nothing says what was on the screen instead. */
@@ -40,6 +43,7 @@ abstract class ScreenTest {
         val texts = screen.onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.Text)).fetchSemanticsNodes().map { it.config[SemanticsProperties.Text].joinToString("") }
         throw AssertionError("Waited in vain until $what. On the screen: $texts", e)
     }
+    protected fun keyOnScreen() = screen.onNodeWithTag("recovery key").fetchSemanticsNode().config[SemanticsProperties.ContentDescription].single()
     protected fun field(label: String): SemanticsNodeInteraction = screen.onNode(hasSetTextAction() and hasContentDescription(label))
     /** Taps the field first, as a person does. Android 16 sometimes loses the request for the keyboard: see "Not
         verified yet" in NOTES.md. That is logged and doesn't fail the test, which is about something else. */

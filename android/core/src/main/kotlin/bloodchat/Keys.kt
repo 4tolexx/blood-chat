@@ -41,7 +41,11 @@ class BadServer(why: String) : Exception(why)
 @Serializable data class SealedKey(val key_version: Long, val sealed_key: String)
 
 /** What the server gets for a new password. */
-@Serializable data class PasswordKeys(val salt: String, val memory_kib: Long, val passes: Long, val secret: String, val sealed_key: String)
+@Serializable data class PasswordKeys(val salt: String, val memory_kib: Long, val passes: Long, val secret: String, val sealed_key: String, val by_email: EmailKeys)
+
+/** The same password once more, for logging in with an email address. A salt of its own keeps anyone from
+    seeing which username an address belongs to. */
+@Serializable data class EmailKeys(val salt: String, val secret: String, val sealed_key: String)
 
 /** What the server gets for a new recovery key. */
 @Serializable data class RecoveryKeys(val secret: String, val sealed_key: String)
@@ -98,9 +102,15 @@ class Keys(private val argon: Argon2id, private val random: SecureRandom = Secur
 
     /** A new password for `username`, ready for the server. Slow. */
     fun passwordFor(password: String, accountKey: ByteArray, username: String, version: Long): PasswordKeys {
-        val settings = PasswordSettings(bytes(SALT).toHexString(), MEMORY_KIB, PASSES)
-        val got = fromPassword(password, settings)
-        return PasswordKeys(settings.salt, settings.memory_kib, settings.passes, got.secret, seal(accountKey, got, username, version))
+        val (salt, secret, sealed) = emailKeysFor(password, accountKey, username, version)
+        return PasswordKeys(salt, MEMORY_KIB, PASSES, secret, sealed, emailKeysFor(password, accountKey, username, version))
+    }
+
+    /** One half of a password, which is all that a new email address needs. Slow. */
+    fun emailKeysFor(password: String, accountKey: ByteArray, username: String, version: Long): EmailKeys {
+        val salt = bytes(SALT).toHexString()
+        val got = fromPassword(password, PasswordSettings(salt, MEMORY_KIB, PASSES))
+        return EmailKeys(salt, got.secret, seal(accountKey, got, username, version))
     }
 
     /** The same for a recovery key. */

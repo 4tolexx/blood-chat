@@ -19,14 +19,14 @@
     <form id="account" method="post" action="/login">
       <label for="username" id="username-label">Username</label>
       <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required>
+      <label for="email" class="joining" hidden>Email address</label>
+      <input id="email" class="joining" type="text" inputmode="email" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="254" aria-describedby="email-hint" hidden>
+      <p id="email-hint" class="joining" hidden>We send a link there to confirm it. Nobody else sees your address.</p>
       <label for="recovery-key" class="recovering" hidden>Recovery key</label>
       <input id="recovery-key" class="recovering" autocomplete="off" autocapitalize="characters" spellcheck="false" hidden>
       <label for="password" id="password-label">Password</label>
       <input id="password" name="password" type="password" autocomplete="current-password" required aria-describedby="hint">
       <p id="hint" hidden></p>
-      <label for="email" class="joining" hidden>Email address (optional)</label>
-      <input id="email" class="joining" type="text" inputmode="email" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="254" aria-describedby="email-hint" hidden>
-      <p id="email-hint" class="joining" hidden>With one you can set a new password if you forget yours. Nobody else sees it.</p>
       <p id="account-error" class="error" role="alert"></p>
       <p id="account-done" role="status"></p>
       <button id="enter">Log in</button>
@@ -35,6 +35,22 @@
     <p id="other-way"><span id="question">New here?</span> <button id="switch" type="button" class="plain">Create an account</button></p>
     <p id="forgot-way"><button id="forgot" type="button" class="plain">Forgot your password?</button></p>
     <p id="mail-way" hidden><button id="by-mail" type="button" class="plain">No recovery key? Get a link by email</button></p>
+    <form id="inbox">
+      <h2 id="inbox-title" tabindex="-1"></h2>
+      <p id="inbox-text"></p>
+      <button id="inbox-again" type="button">Send another link</button>
+      <button id="inbox-other" type="button" class="plain">Wrong address? Change it</button>
+      <div id="inbox-new" hidden>
+        <label for="inbox-email">Email address</label>
+        <input id="inbox-email" type="text" inputmode="email" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="254" required>
+        <label for="inbox-password">Your password</label>
+        <input id="inbox-password" type="password" autocomplete="current-password" required>
+        <button id="inbox-send">Send me a link</button>
+      </div>
+      <p id="inbox-error" class="error" role="alert"></p>
+      <p id="inbox-done" role="status"></p>
+      <button id="inbox-logout" type="button" class="plain">Log out</button>
+    </form>
   </div>
 </main>
 
@@ -53,11 +69,6 @@
       <p id="find-error" class="error" role="alert"></p>
     </form>
     <ul id="talks"></ul>
-    <div id="suggest" hidden>
-      <p>Add an email address, so that you can set a new password if you forget yours.</p>
-      <button id="suggest-add" type="button" class="plain">Add an address</button>
-      <button id="suggest-not" type="button" class="plain">Not now</button>
-    </div>
     <p id="no-talks" hidden>No conversations yet. Enter someone’s username above to write to them.</p>
   </nav>
 
@@ -97,7 +108,6 @@
       <label for="new-email">New email address</label>
       <input id="new-email" type="text" inputmode="email" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="254">
       <button id="change-email">Send a link to confirm it</button>
-      <button id="remove-email" class="plain" hidden>Remove my address</button>
     </div>
     <p id="settings-error" class="error" role="alert"></p>
     <p id="settings-done" role="status"></p>
