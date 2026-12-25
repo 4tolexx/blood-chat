@@ -501,6 +501,38 @@ const checks = [
     await call("Target.closeTarget", { targetId: ben.targetId });
     await ada.until("offline", "document.getElementById('peer-status').textContent === 'Offline' && !document.querySelector('#talks .online')");
   }],
+  ["a slow network has ten seconds to connect and ten more to answer", async () => {
+    const tab = await Tab.open(await profile());
+    // The page's own chat with its clock ten times as fast, and connections that open and answer when we say.
+    const ends = await tab.eval(`(async () => {
+      const { Chat } = await import("/chat.js");
+      const later = window.setTimeout, plans = [[800, 800], [800, null], [null, null]], ends = [];
+      window.setTimeout = (what, ms) => later(what, ms / 10);
+      window.fetch = async () => Response.json({ username: "slow" });
+      window.WebSocket = class {
+        constructor() {
+          this.n = ends.push(null) - 1;
+          this.from = performance.now();
+          const [opens, answers] = plans[this.n] ?? [null, null];
+          if (opens) later(() => {
+            this.onopen?.();
+            if (answers) later(() => this.onmessage?.({ data: '{"type":"sync_done","last_id":0,"more":false}' }), answers);
+          }, opens);
+        }
+        send() {}
+        close() { ends[this.n] = performance.now() - this.from; }
+      };
+      const chats = plans.map(() => new Chat("slow", { changed() {}, ended() {} }));
+      await new Promise((done) => later(done, 2_300));
+      const live = chats[0].live, seen = ends.slice(0, plans.length);
+      for (const chat of chats) chat.stop();
+      return { live, seen };
+    })()`);
+    assert.deepEqual([ends.live, ends.seen[0]], [true, null], "cut off although each step took only eight seconds");
+    assert.ok(ends.seen[1] >= 1_790 && ends.seen[1] < 2_300, `connected but never answered: ended after ${ends.seen[1]} ms`);
+    assert.ok(ends.seen[2] >= 990 && ends.seen[2] < 1_500, `never connected: ended after ${ends.seen[2]} ms`);
+    await tab.close();
+  }],
   ["the page may run WebAssembly, and still turns no text into code", async () => {
     // Chrome lets its debugger past the page's policy unless told not to.
     const run = async (expression) => (await ada.call("Runtime.evaluate", { expression, awaitPromise: true, returnByValue: true, allowUnsafeEvalBlockedByCSP: false })).result.value;

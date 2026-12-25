@@ -121,6 +121,8 @@ export class Chat {
     this.socket = socket;
     this.expectReply();
     socket.onopen = () => {
+      // Connecting and answering have ten seconds each, or a slow network would never get through.
+      this.answered();
       this.connected = true;
       // Unsent messages go before the sync, so that its answer can't show them a second time.
       for (const m of this.outbox.values()) this.post(m);
@@ -139,8 +141,7 @@ export class Chat {
     const socket = this.socket;
     this.socket = null;
     this.connected = this.live = this.syncing = false;
-    clearTimeout(this.overdue);
-    this.overdue = null;
+    this.answered();
     this.online.clear();
     for (const timer of this.leaving.values()) clearTimeout(timer);
     this.leaving.clear();
@@ -171,6 +172,11 @@ export class Chat {
     this.overdue ??= setTimeout(() => { this.drop(); this.retry(); }, REPLY_MS);
   }
 
+  answered() {
+    clearTimeout(this.overdue);
+    this.overdue = null;
+  }
+
   transmit(message) {
     this.socket.send(JSON.stringify(message));
     this.expectReply();
@@ -196,8 +202,7 @@ export class Chat {
   // What the server says.
 
   receive(msg) {
-    clearTimeout(this.overdue);
-    this.overdue = null;
+    this.answered();
     this.failures = 0;
     this.heardAt = Date.now();
     switch (msg.type) {
