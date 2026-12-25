@@ -11,6 +11,7 @@ import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Mailbox, linkOf } from "../conformance/mailbox.mjs";
+import { Google, ID, SECRET } from "../conformance/google.mjs";
 import { fromPassword, fromRecoveryKey, prepare } from "../web/keys.js";
 
 if (typeof WebSocket === "undefined") { console.error(`This needs Node 22 or later. This is Node ${process.version}.`); process.exit(2); }
@@ -43,11 +44,13 @@ const port = await new Promise((done) => {
   const s = net.createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => done(p)); });
 });
 const site = `http://127.0.0.1:${port}`;
+const google = await Google.open();
+writeFileSync(join(work, "google-secret"), `${SECRET}\n`);
 const mailbox = await Mailbox.open(), SMTP_PASSWORD = "abcd efgh ijkl mnop";
 writeFileSync(join(work, "smtp-password"), `${SMTP_PASSWORD}\n`);
 let server, serverLog = "";
 async function startServer(email = part === "email") {
-  const settings = email ? { SMTP_PORT: mailbox.port, SMTP_USER: "chat@example.com", SMTP_PASSWORD_FILE: join(work, "smtp-password") } : {};
+  const settings = email ? { SMTP_PORT: mailbox.port, SMTP_USER: "chat@example.com", SMTP_PASSWORD_FILE: join(work, "smtp-password"), GOOGLE_PORT: google.port, GOOGLE_ID: ID, GOOGLE_SECRET_FILE: join(work, "google-secret") } : {};
   server = spawn(join(root, "blood_chat"), { cwd: root, stdio: ["ignore", "inherit", "pipe"], env: { ...process.env, PORT: port, DATABASE: join(work, "chat.db"), ...settings } });
   server.stderr.on("data", (d) => { serverLog += d; });
   await until("the server", () => fetch(`${site}/healthz`).then((r) => r.ok, () => false));
@@ -100,6 +103,8 @@ class Tab {
     await t.call("Emulation.setFocusEmulationEnabled", { enabled: true });
     await t.call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
     if (dark) await t.call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
+    // Nobody really goes to Google: whoever tries is that `person` there, and comes straight back. Without one, they say no.
+    await t.call("Fetch.enable", { patterns: [{ urlPattern: "https://accounts.google.com/*" }] });
     if (before) await t.call("Page.addScriptToEvaluateOnNewDocument", { source: before });
     await t.call("Page.navigate", { url: site + address });
     await t.until("the page", "['door', 'app'].some((id) => document.getElementById(id)?.hidden === false)");
@@ -110,6 +115,11 @@ class Tab {
     if (method === "Runtime.exceptionThrown") this.problems.push(params.exceptionDetails.exception?.description ?? params.exceptionDetails.text);
     // Failed requests are part of some tests; anything else in the log, such as a blocked script, is a fault.
     if (method === "Log.entryAdded" && params.entry.level === "error" && params.entry.source !== "network") this.problems.push(params.entry.text);
+    if (method === "Fetch.requestPaused") {
+      this.visits = (this.visits ?? 0) + 1;
+      const back = this.person ? google.agree(params.request.url, this.person) : Google.refuse(params.request.url);
+      this.call("Fetch.fulfillRequest", { requestId: params.requestId, responseCode: 302, responseHeaders: [{ name: "Location", value: String(back) }] });
+    }
     if (method === "Page.javascriptDialogOpening") this.call("Page.handleJavaScriptDialog", { accept: true });
   }
   async eval(expression) {
@@ -644,6 +654,7 @@ async function link(to, subject, kind) {
 }
 const dialog = "document.getElementById('link')";
 const post = (path, body, headers) => fetch(site + path, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
+const gia = { sub: "1001", email: "gia@gmail.com" };
 const emailChecks = [
   ["nobody gets further than their inbox until the link is opened and clicked", async () => {
     adaProfile = await profile();
@@ -667,14 +678,14 @@ const emailChecks = [
     await ada.until("a new page", "performance.now() < 4000 && document.getElementById('inbox').checkVisibility()");
     await ada.error("inbox-text", "an email to ada@example.org");
     accountKeys.push(await ada.accountKey("ada"));
-    assert.deepEqual(await ada.eval("fetch('/email').then((r) => r.json())"), { email: "", asked: "ada@example.org" });
+    assert.deepEqual(await ada.eval("fetch('/email').then((r) => r.json()).then(({ email, asked }) => ({ email, asked }))"), { email: "", asked: "ada@example.org" });
     const token = await link("ada@example.org", "Confirm", "confirm");
     await ada.eval(`location.hash = "confirm=${token}"`);
     await ada.until("the question", `${dialog}.open`);
     assert.equal(await ada.eval("location.hash"), "", "the token stayed in the address");
     await ada.shot("email-confirm");
     await sleep(200);
-    assert.deepEqual(await ada.eval("fetch('/email').then((r) => r.json())"), { email: "", asked: "ada@example.org" }, "opening the link was enough");
+    assert.deepEqual(await ada.eval("fetch('/email').then((r) => r.json()).then(({ email, asked }) => ({ email, asked }))"), { email: "", asked: "ada@example.org" }, "opening the link was enough");
     await ada.click("#link-go");
     await ada.until("the answer", "document.getElementById('link-text').textContent === 'It belongs to the account ada now.'");
     await ada.click("#link-close");
@@ -862,6 +873,114 @@ const emailChecks = [
     await t.error("account-error", "match");
     await t.close();
   }],
+  ["someone new comes from Google, chooses a name and chats, with no password and no link", async () => {
+    const t = await Tab.open(await profile(), { width: 390, height: 760 });
+    await t.shot("google-door");
+    // First they say no there.
+    await t.click("#google");
+    await t.error("account-error", "didn’t confirm who you are");
+    assert.equal(await t.eval("location.hash + location.search"), "");
+    t.person = gia;
+    await t.click("#google");
+    await t.error("hint", "Google says you are gia@gmail.com");
+    assert.ok(!(await t.visible("#password")) && !(await t.visible("#email")) && !(await t.visible("#google")));
+    await t.type("#username", "Gia");
+    await t.shot("google-join");
+    assert.ok(await t.eval("document.documentElement.scrollWidth <= innerWidth"), "the page scrolls sideways");
+    await t.click("#enter");
+    await t.saveKey();
+    await t.ready();
+    assert.equal(await t.text("#me"), "gia");
+    accountKeys.push(await t.accountKey("gia"));
+    await t.click("#settings-open");
+    await t.until("the ways in", "document.getElementById('no-password').checkVisibility()");
+    assert.ok(!(await t.visible("#old-password")));
+    await t.shot("google-account");
+    await t.click("#ask-password");
+    const token = await link("gia@gmail.com", "new password", "reset");
+    await t.click("#settings-close");
+    // A first password, in this browser, keeps the account key.
+    await t.eval(`location.hash = "reset=${token}"`);
+    await t.until("whose it is", "document.getElementById('link-name').value === 'gia' && document.getElementById('link-new').checkVisibility()");
+    await t.type("#link-password", PASSWORD);
+    await t.click("#link-go");
+    await t.saveKey();
+    await t.until("the end of it", `!${dialog}.open`);
+    await t.ready();
+    assert.equal(await t.accountKey("gia"), accountKeys.at(-1));
+    await t.close();
+    // On another computer, both ways lead in.
+    const other = await Tab.open(await profile());
+    other.person = { ...gia, email: "gia.new@gmail.com" };
+    await other.click("#google");
+    await other.ready();
+    assert.equal(await other.text("#me"), "gia");
+    await other.click("#logout");
+    await other.until("the door", "!document.getElementById('door').hidden");
+    await other.account("gia", PASSWORD);
+    await other.ready();
+    assert.equal(await other.accountKey("gia"), accountKeys.at(-1));
+    await other.close();
+  }],
+  ["someone with an account connects Google after giving the password, and can take it back", async () => {
+    const t = await Tab.open(await profile());
+    await t.signUp("hal", PASSWORD, "hal@gmail.com");
+    t.person = { sub: "2002", email: "hal@gmail.com" };
+    const phone = await Tab.open(await profile(), { address: `/#confirm=${await link("hal@gmail.com", "Confirm", "confirm")}` });
+    await phone.until("the question", `${dialog}.open`);
+    await phone.click("#link-go");
+    await t.ready();
+    await phone.until("the answer", "document.getElementById('link-text').textContent.includes('hal')");
+    await phone.click("#link-close");
+    phone.person = t.person;
+    await phone.click("#google");
+    await phone.error("account-error", "already have an account with this email address");
+    await phone.shot("google-in-use");
+    await t.click("#settings-open");
+    await t.until("the button", "document.getElementById('change-google').textContent === 'Connect Google'");
+    await t.type("#old-password", "not my password");
+    await t.click("#change-google");
+    await t.error("settings-error", "isn’t your current password");
+    assert.equal(t.visits, undefined, "Google was asked without the password");
+    await t.eval("document.getElementById('old-password').value = ''");
+    await t.type("#old-password", PASSWORD);
+    await t.click("#change-google");
+    await t.error("settings-done", "Google is connected");
+    assert.equal(await t.text("#change-google"), "Disconnect Google");
+    await t.shot("google-connected");
+    await mailbox.next("hal@gmail.com", "was changed");
+    await phone.click("#google");
+    await phone.ready();
+    assert.equal(await phone.text("#me"), "hal");
+    await t.type("#old-password", PASSWORD);
+    await t.click("#change-google");
+    await t.error("settings-done", "Google is disconnected");
+    await phone.until("the door", "!document.getElementById('door').hidden");
+    await t.ready();
+    await phone.close(); await t.close();
+  }],
+  ["someone from Google whose address isn’t Google’s gets our link, and can correct the address without a password", async () => {
+    const t = await Tab.open(await profile());
+    t.person = { sub: "3003", email: "ivy@example.org" };
+    await t.click("#google");
+    await t.until("the form", "document.getElementById('email').checkVisibility() && document.getElementById('email').value === 'ivy@example.org'");
+    await t.eval("document.getElementById('email').value = ''");
+    await t.type("#email", "ivvy@example.org");
+    await t.type("#username", "ivy");
+    await t.click("#enter");
+    await t.saveKey();
+    await t.error("inbox-text", "an email to ivvy@example.org");
+    await t.click("#inbox-other");
+    assert.ok(!(await t.visible("#inbox-password")));
+    await t.type("#inbox-email", "ivy@example.org");
+    await t.click("#inbox-send");
+    await t.error("inbox-text", "an email to ivy@example.org");
+    await t.eval(`location.hash = "confirm=${await link("ivy@example.org", "Confirm", "confirm")}"`);
+    await t.until("the question", `${dialog}.open`);
+    await t.click("#link-go");
+    await t.ready();
+    await t.close();
+  }],
   ["an account from before addresses were needed is asked for one, and loses nothing it was writing", async () => {
     await stopServer("SIGTERM");
     await startServer(false);
@@ -911,7 +1030,7 @@ const emailChecks = [
   ["no password, key or link is in the database, its log or the server's log", async () => {
     const found = await databaseSearch();
     assert.ok(found("ada") && found("ada@example.org") && found("Before the reset"), "looking in the wrong place");
-    assert.equal(accountKeys.length, 3);
+    assert.equal(accountKeys.length, 4);
     for (const p of [PASSWORD, NEW_PASSWORD, SMTP_PASSWORD]) assert.ok(!found(p) && !serverLog.includes(p), "a password");
     for (const name of ["ada", "ada@example.org", "ben", "benjamin@example.org"]) {
       const settings = await (await post("/login/start", { username: name }, { "X-Forwarded-For": "10.8.0.2" })).json();
@@ -923,7 +1042,9 @@ const emailChecks = [
     for (const k of recoveryKeys) assert.ok(!found(k) && !found(k.replaceAll("-", "")) && !serverLog.includes(k), "a recovery key");
     assert.ok(links.length >= 5);
     for (const l of links) assert.ok(!found.either(l) && !serverLog.includes(l), "a link");
-    for (const what of ["password reset by email, ben, ", "email address confirmed, ada, ", "a browser may log in again by email, ada, ", "email address asked for, ben, "]) assert.ok(serverLog.includes(`security: ${what}`), what);
+    assert.ok(found(gia.sub) && google.questions.length >= 5, "looking in the wrong place");
+    for (const s of [SECRET, ...google.questions.flatMap((q) => [q.code, q.code_verifier])]) assert.ok(!found(s) && !serverLog.includes(s), "a secret of a login with Google");
+    for (const what of ["password reset by email, ben, ", "email address confirmed, ada, ", "a browser may log in again by email, ada, ", "email address asked for, ben, ", "account created through google, gia, ", "connected to google, hal, ", "disconnected from another service, hal, "]) assert.ok(serverLog.includes(`security: ${what}`), what);
     // The service is given the login of the settings, and nothing else gets in there.
     for (const m of mailbox.mails) assert.deepEqual(m.login, ["chat@example.com", SMTP_PASSWORD]);
   }],

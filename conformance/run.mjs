@@ -4,11 +4,14 @@
 // It creates accounts, so point the server at a throwaway DATABASE.
 // With SMTP_PORT it stands in for the email service on that port, and also checks what needs email. Start the
 // server with the same SMTP_PORT, and MAIL_FROM=chat@example.com. Without it those checks are left out.
+// With GOOGLE_PORT it stands in for Google in the same way: start the server with the same GOOGLE_PORT, and with
+// GOOGLE_ID and a GOOGLE_SECRET_FILE that hold what google.mjs says. This part needs email, too.
 // Invalid frames go over a plain TCP socket, because a WebSocket client refuses to send them.
 import net from "node:net";
 import assert from "node:assert/strict";
 import { randomBytes, createHash } from "node:crypto";
 import { Mailbox, linkOf } from "./mailbox.mjs";
+import { Google } from "./google.mjs";
 
 if (typeof WebSocket === "undefined") { console.error(`This needs Node 22 or later. This is Node ${process.version}.`); process.exit(2); }
 const url = new URL(process.argv[2] ?? "ws://127.0.0.1:3000/ws");
@@ -209,9 +212,11 @@ async function friends() {
 }
 
 const mailbox = process.env.SMTP_PORT ? await Mailbox.open(Number(process.env.SMTP_PORT)) : null;
+const google = process.env.GOOGLE_PORT ? await Google.open(Number(process.env.GOOGLE_PORT)) : null;
 const newAddress = () => `${newName()}@example.org`;
 /** The confirmed address of someone, and the one they have asked for. */
-const emailOf = async (cookie) => (await fetch(`${base}/email`, { headers: { Cookie: cookie } })).json();
+const emailOf = async (cookie) => { const { email, asked } = await waysOf(cookie); return { email, asked }; };
+const waysOf = async (cookie) => (await fetch(`${base}/email`, { headers: { Cookie: cookie } })).json();
 /** What a server says to someone who wants to chat. */
 async function knock(cookie) {
   const c = new Raw();
@@ -805,7 +810,7 @@ const tests = {
 const emailTests = {
   async "an address counts once it is confirmed, and then logs in without showing whose it is"() {
     const email = newAddress(), { username, cookie, password } = await begin(newName(), { email: email.toUpperCase() });
-    assert.deepEqual(await (await fetch(`${base}/ways`)).json(), { email: true });
+    assert.deepEqual(await (await fetch(`${base}/ways`)).json(), { email: true, logins: google ? ["google"] : [] });
     const settings = async (name) => (await post("/login/start", { username: name })).json();
     const before = await settings(email);
     assert.notEqual(before.salt, password.salt); assert.notEqual(before.salt, password.by_email.salt);
@@ -983,7 +988,8 @@ const emailTests = {
     assert.equal((await logIn(username, PASSWORD, { Cookie: device })).status, 200);
     // With the address as well, and nowhere else.
     assert.equal((await logIn(email, `${PASSWORD} by email`, { Cookie: device })).status, 200);
-    await refused(logIn(username), 429, "too_many_attempts");
+    // The limit gives back a try every two seconds, and the email may have taken longer.
+    await lockOut(username);
     await refused(post("/device/open", { token }), 410, "bad_link");
   },
   async "strangers can send someone three links an hour, and use up only their own kind"() {
@@ -1033,10 +1039,178 @@ const stuckTest = {
     c.sock.destroy();
   },
 };
+/** Someone at Google. The mailbox is one that Google runs. */
+const newPerson = (change = {}) => { const sub = `1${randomBytes(8).readBigUInt64BE()}`; return { sub, email: `g${sub}@gmail.com`, ...change }; };
+/** A browser that presses the button. Answers its cookies and where it is sent. */
+async function go(cookie = "", body = {}) {
+  const r = await post("/login/google", body, { Cookie: cookie });
+  assert.equal(r.status, 200);
+  const [value, ...rules] = r.headers.get("set-cookie").split("; ");
+  assert.match(value, /^visit=[0-9a-f]{64}$/); assert.deepEqual(rules.sort(), ["HttpOnly", "Max-Age=600", "Path=/", "SameSite=Lax"]);
+  return { cookie: [cookie, cookieOf(r)].filter(Boolean).join("; "), url: (await r.json()).url };
+}
+/** Follows Google's way back. */
+async function comeBack(cookie, back) {
+  const r = await fetch(base + back.pathname + back.search, { redirect: "manual", headers: { Cookie: cookie, "X-Forwarded-For": somewhere() } });
+  assert.equal(r.status, 303); assert.equal(r.headers.get("location"), "/#visit=");
+  assert.equal(r.headers.get("cache-control"), "no-store"); assert.equal(r.headers.get("referrer-policy"), "no-referrer");
+}
+/** Asks how it went until that is known. */
+async function outcome(cookie) {
+  for (;;) {
+    const r = await post("/visit", {}, { Cookie: cookie });
+    if (r.status !== 202) return r;
+    await new Promise((ok) => setTimeout(ok, 20));
+  }
+}
+/** All of it, for someone who agrees. */
+async function through(person, how, cookie, body) {
+  const at = await go(cookie, body);
+  await comeBack(at.cookie, google.agree(at.url, person, how));
+  return { cookie: at.cookie, answer: await outcome(at.cookie) };
+}
+const join = (cookie, change = {}) => post("/visit/register", { username: newName(), recovery: newRecovery(), ...change }, { Cookie: cookie });
+
+const googleTests = {
+  async "someone new signs up through Google without a password, chats at once, and is known the next time"() {
+    const person = newPerson(), { cookie, answer } = await through(person), username = newName();
+    assert.deepEqual(await answer.json(), { stage: "new", email: person.email, confirmed: true });
+    await refused(join(cookie, { username, email: newAddress() }), 400, "bad_request");
+    await refused(join(cookie, { username: "a b" }), 422, "bad_username");
+    await refused(join(cookie, { username: myself }), 409, "username_taken");
+    const r = await join(cookie, { username: username.toUpperCase() });
+    assert.equal(r.status, 201);
+    const user = await r.json();
+    assert.equal(user.username, username); assert.equal(user.must_confirm, false);
+    assert.equal(await knock(cookieOf(r)), 101);
+    assert.deepEqual(await waysOf(cookieOf(r)), { email: person.email, asked: "", password: false, logins: ["google"] });
+    await refused(post("/visit", {}, { Cookie: cookie }), 410, "bad_visit");
+    // The address at Google may change. The person stays the same.
+    const again = await through({ ...person, email: newPerson().email });
+    assert.equal(again.answer.status, 200);
+    assert.deepEqual(await again.answer.json(), user);
+    assert.equal(await (await me(cookieOf(again.answer))).json().then((u) => u.username), username);
+    const q = google.questions.find((f) => f.code_verifier);
+    assert.ok(q.code_verifier.length >= 43);
+  },
+  async "an address that Google doesn't run is sent our own link"() {
+    const person = newPerson({ email: newAddress() }), { cookie, answer } = await through(person);
+    assert.deepEqual(await answer.json(), { stage: "new", email: person.email, confirmed: false });
+    await refused(join(cookie), 422, "email_required");
+    const r = await join(cookie, { email: person.email });
+    assert.equal(r.status, 201); assert.equal((await r.json()).must_confirm, true);
+    assert.equal(await knock(cookieOf(r)), 403);
+    // Without a password they can still correct it, but only until it is confirmed.
+    const typo = newAddress(), Cookie = cookieOf(r);
+    assert.equal((await post("/email", { email: typo }, { Cookie })).status, 204);
+    assert.equal((await waysOf(Cookie)).asked, typo);
+    assert.equal((await post("/email", { email: person.email }, { Cookie })).status, 204);
+    await mailbox.next(typo, "Confirm", 1500).then((m) => refused(post("/email/confirm", { token: linkOf(m, "confirm") }), 410, "bad_link"), () => {});
+    await refused(post("/email", { email: typo }, { Cookie: (await begin()).cookie }), 401, "wrong_login");
+    assert.equal((await post("/email/confirm", { token: linkOf(await mailbox.next(person.email, "Confirm"), "confirm") })).status, 200);
+    assert.equal(await knock(cookieOf(r)), 101);
+    await refused(post("/email", { email: typo }, { Cookie }), 401, "wrong_login");
+  },
+  async "an address that belongs to an account opens nothing, and its owner can connect Google after giving the password"() {
+    const person = newPerson(), user = await signUp(undefined, { email: person.email }), Cookie = user.cookie;
+    await refused((await through(person)).answer, 409, "address_in_use");
+    await refused(post("/login/google", { secret: secretOf("wrong horse") }, { Cookie }), 401, "wrong_login");
+    await refused(post("/login/google", { secret: secretOf(PASSWORD) }), 401, "not_logged_in");
+    const live = await openLive(Cookie), other = await openLive(cookieOf(await logIn(user.username)));
+    const { answer } = await through(person, {}, Cookie, { secret: secretOf(PASSWORD) });
+    assert.equal((await answer.json()).stage, "connected");
+    assert.deepEqual(await other.json(), { type: "account", changed: "login" });
+    assert.match((await mailbox.next(person.email, "was changed")).text, /connected to a Google account[^]*then disconnect Google under/);
+    assert.equal((await (await through(person)).answer.json()).username, user.username);
+    // Someone else can't have the same login, and nobody two of them.
+    const ben = await signUp();
+    await refused((await through(person, {}, ben.cookie, { secret: secretOf(PASSWORD) })).answer, 409, "connected_already");
+    await refused((await through(newPerson(), {}, Cookie, { secret: secretOf(PASSWORD) })).answer, 409, "connected_already");
+    await refused(post("/disconnect", { provider: "google", secret: secretOf("wrong horse") }, { Cookie }), 401, "wrong_login");
+    assert.equal((await post("/disconnect", { provider: "google", secret: secretOf(PASSWORD) }, { Cookie })).status, 204);
+    assert.deepEqual((await waysOf(Cookie)).logins, []);
+    // Whoever came in through it is out, and whoever took it away is not.
+    await other.closed(4001);
+    assert.equal(await knock(Cookie), 101);
+    await refused((await through(person)).answer, 409, "address_in_use");
+    live.sock.destroy(); other.sock.destroy();
+  },
+  async "nobody can lose their only way in, and a link by email gives a first password"() {
+    const person = newPerson(), { cookie } = await through(person), username = newName();
+    const own = cookieOf(await join(cookie, { username }));
+    for (const secret of ["", secretOf(PASSWORD)]) await refused(post("/disconnect", { provider: "google", secret }, { Cookie: own }), 401, "wrong_login");
+    const token = await resetLink(username, person.email);
+    assert.equal((await post("/reset", { token, key_version: 1, password: newPassword(), recovery: newRecovery() })).status, 200);
+    const now = cookieOf(await logIn(username));
+    assert.deepEqual(await waysOf(now), { email: person.email, asked: "", password: true, logins: ["google"] });
+    assert.equal((await post("/disconnect", { provider: "google", secret: secretOf(PASSWORD) }, { Cookie: now })).status, 204);
+  },
+  async "only the browser that began gets in, once, with the right state"() {
+    const person = newPerson(), a = await go(), b = await go(), back = google.agree(a.url, person);
+    // Someone else's login, opened in this browser.
+    await comeBack(b.cookie, back);
+    await refused(outcome(b.cookie), 410, "bad_visit");
+    await comeBack("", back);
+    await refused(outcome(""), 410, "bad_visit");
+    const asked = google.questions.length;
+    assert.ok(!google.questions.some((f) => f.code === back.searchParams.get("code")), "the server used a code that wasn't meant for it");
+    await comeBack(a.cookie, back);
+    assert.equal((await outcome(a.cookie)).status, 200);
+    await comeBack(a.cookie, back);
+    await refused(outcome(a.cookie), 410, "bad_visit");
+    assert.equal(google.questions.filter((f) => f.code === back.searchParams.get("code")).length, 1, `asked ${google.questions.length - asked} times`);
+    for (const name of ["state", "code"]) {
+      const c = await go(), wrong = google.agree(c.url, person);
+      if (name === "state") wrong.searchParams.set("state", hex(32)); else wrong.searchParams.set("code", "4/made-up");
+      await comeBack(c.cookie, wrong);
+      await refused(outcome(c.cookie), 410, name === "state" ? "bad_visit" : "visit_failed");
+    }
+  },
+  async "whoever says no at Google, or gets an answer that isn't right, isn't let in"() {
+    const no = await go();
+    await comeBack(no.cookie, Google.refuse(no.url));
+    await refused(outcome(no.cookie), 410, "visit_failed");
+    const past = Math.floor(Date.now() / 1000) - 120;
+    for (const how of [{ claims: { nonce: hex(32) } }, { claims: { aud: "them.apps.example" } }, { claims: { iss: "https://evil.example" } }, { claims: { exp: past } }, { claims: { sub: undefined } },
+      { raw: "nonsense" }, { raw: "{}" }, { raw: "", status: 500 }, { raw: "x".repeat(100_000) }]) await refused((await through(newPerson(), how)).answer, 410, "visit_failed");
+  },
+  async "another site can't begin a login, and Google connects only the account that asked"() {
+    for (const path of ["/login/google", "/visit", "/visit/register", "/disconnect"]) await refused(post(path, {}, { Origin: "https://evil.example" }), 403, "bad_origin");
+    const ada = await signUp(), ben = await signUp(), at = await go(ada.cookie, { secret: secretOf(PASSWORD) });
+    const visit = at.cookie.split("; ")[1];
+    await comeBack(at.cookie, google.agree(at.url, newPerson()));
+    // Someone else has logged in here meanwhile.
+    await refused(outcome(`${ben.cookie}; ${visit}`), 410, "bad_visit");
+    assert.deepEqual((await waysOf(ada.cookie)).logins, []); assert.deepEqual((await waysOf(ben.cookie)).logins, []);
+    const again = await go(ada.cookie, { secret: secretOf(PASSWORD) });
+    await comeBack(again.cookie, google.agree(again.url, newPerson()));
+    await refused(join(again.cookie), 410, "bad_visit");
+  },
+};
+const stuckGoogle = {
+  async "while Google never answers, logins and messages are as fast as before"() {
+    const { username, cookie } = await signUp(), c = await openLive(cookie), times = { quiet: [], stuck: [] }, waiting = [];
+    const measure = async (into) => { for (let i = 0; i < 40; i++) { const t = performance.now(); await me(cookie); await c.deliver(username, "to myself"); into.push(performance.now() - t); } };
+    for (let round = 0; round < 3; round++) {
+      await measure(times.quiet);
+      google.hold();
+      const asked = google.questions.length;
+      for (let i = 0; i < 3; i++) { const at = await go(); await comeBack(at.cookie, google.agree(at.url, newPerson())); waiting.push(at.cookie); }
+      while (google.questions.length === asked) await new Promise((r) => setTimeout(r, 10));
+      await measure(times.stuck);
+      google.release();
+      for (const one of waiting.splice(0)) assert.equal((await outcome(one)).status, 200);
+    }
+    const [quiet, stuck] = [times.quiet, times.stuck].map((all) => all.sort((a, b) => a - b)[all.length >> 1]);
+    console.log(`      a look and a message ${quiet.toFixed(1)} -> ${stuck.toFixed(1)} ms`);
+    assert.ok(stuck < 2 * quiet + 5, `${quiet} ms became ${stuck} ms`);
+    c.sock.destroy();
+  },
+};
 const withoutEmail = {
   async "a server without email says so"() {
     const { cookie, username } = await signUp();
-    assert.deepEqual(await (await fetch(`${base}/ways`)).json(), { email: false });
+    assert.deepEqual(await (await fetch(`${base}/ways`)).json(), { email: false, logins: [] });
     await refused(setEmail(cookie, newAddress()), 404, "no_email");
     await refused(register(newName(), {}, { email: newAddress() }), 404, "no_email");
     assert.equal((await (await me(cookie)).json()).must_confirm, false);
@@ -1060,7 +1234,7 @@ async function check(tests, together = false) {
 }
 if (part !== "email") await check(tests);
 if (part !== "chat") {
-  if (mailbox) { await check(emailTests, true); await check(stuckTest); }
+  if (mailbox) { await check(google ? { ...emailTests, ...googleTests } : emailTests, true); await check(stuckTest); if (google) await check(stuckGoogle); }
   else { console.log("SMTP_PORT isn't set, so what needs email is not checked"); await check(withoutEmail); }
 }
 console.log(failed ? `${failed} of ${count} failed` : `all ${count} passed`);

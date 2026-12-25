@@ -260,3 +260,30 @@ test "whoever asks second for the same address is told that it is taken" {
         assert username_of("both@x.org")? == "ben"
     }
 }
+
+priv fn joins(subject: str, name: str, address: Option<str>, email: Option<str>) -> Option<Refusal>
+    needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno }
+{
+    let from = blood_chat.store.Origin { provider: "google", subject: subject.clone(), address: address.clone() }
+    try { let _ = register_from(from, name, .None, new_recovery(2), email)?; .None } catch { Refusal.BadUsername => .Some(.BadUsername), Refusal.UsernameTaken => .Some(.UsernameTaken), Refusal.EmailTaken => .Some(.EmailTaken), Refusal.BadEmail => .Some(.BadEmail), Refusal.BadKeys => .Some(.BadKeys), Refusal.WrongLogin => .Some(.WrongLogin), Refusal.WrongRecovery => .Some(.WrongRecovery), Refusal.BadLink => .Some(.BadLink), _ => ? }
+}
+
+test "another service opens its own account, and never one that only has the same address" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        let ada = ada_with_address()?
+        assert login_from("google", "77")? is .None
+        assert joins("77", "ben", .Some("ada@x.org"), .None)? == .Some(.EmailTaken)
+        assert joins("77", "Ada", .None, .None)? == .Some(.UsernameTaken)
+        assert joins("77", "b", .None, .None)? == .Some(.BadUsername)
+        assert joins("77", "ben", .None, .Some("ben at home"))? == .Some(.BadEmail)
+        assert login_from("google", "77")? is .None
+        assert joins("77", "Ben", .Some("ben@gmail.com"), .None)? is .None
+        let s = login_from("google", "77")? ?? return assert false
+        assert s.user.username == "ben" && s.user.id != ada.user.id
+        assert who(s.token)? is .Some(_)
+        // There is no password to guess, and the answer to a guess doesn't show that.
+        assert !logs_in("ben", hex(1, 32))? && !logs_in("ben@gmail.com", hex(1, 32))? && !logs_in("ben", "")?
+        assert settings("ben")?.memory_kib == MEMORY_KIB && settings("ben")? == settings("ben")?
+        assert recovers("ben", hex(2, 32))?
+    }
+}

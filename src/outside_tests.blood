@@ -1,0 +1,56 @@
+namespace blood_chat.outside
+
+priv const LOCAL: http.ClientFetchConfig = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+priv const SECOND: u64 = 1_000_000_000
+
+priv fn at_most(ms: u64) -> http.ClientTimeout { http.ClientTimeout { connect_ms: ms, headers_ms: ms, idle_ms: ms, total_ms: ms } }
+
+priv fn call(id: u64, port: u16) -> Call { Call { id, request: http.ClientRequest.get("http://127.0.0.1:$port/") } }
+
+/// Makes `n` calls to `port` on another thread. Answers with what came back, in order, and closes up
+/// after `stop_after` seconds, whether or not everything has.
+priv fn make(n: u64, port: u16, patience: http.ClientTimeout, stop_after: u64) -> Vec<(u64, bool)>
+    needs { http.Client, std.tasks.Tasks }
+{
+    let calls = std.sync.Channel.unbounded<Call>()
+    defer std.sync.Channel.release(move calls)
+    let answers = std.sync.Channel.unbounded<Answer>()
+    defer std.sync.Channel.release(move answers)
+    for id in 0..n { let _ = calls.try_send(call(id, port)) }
+    let out: Vec<(u64, bool)> = []
+    scope {
+        let caller = fork { run(calls, answers, patience) }
+        while out.len() < n && answers.recv_timeout(stop_after * SECOND) is .Ok(a) { out.push((a.id, a.result.is_ok())) }
+        calls.close()
+        caller.cancel()
+    }
+    out
+}
+
+test "every call is answered under its own number, and an error from the service is an answer too" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.Client.Stub(http.ClientStubConfig.empty().with_default_reply(.Ok { status: 503 })) } {
+        assert make(3, 1, PATIENCE, 5) == [(0, true), (1, true), (2, true)]
+    }
+}
+
+test "a service that never answers is given up on, and the next call is made" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(LOCAL) } {
+        // The system accepts the connection. Nobody ever reads from it.
+        let listener = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let port = std.sys.Net.local_port(listener)?
+        let before = std.sys.Clock.now()
+        assert make(2, port, at_most(150), 5) == [(0, false), (1, false)]
+        assert std.sys.Clock.now() - before >= 300_000_000
+    }
+}
+
+test "stopping doesn't wait for a service that never answers" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup, http.ClientFetch(LOCAL) } {
+        let listener = http.listen_on(http.LOOPBACK, 0)?
+        defer std.sys.Net.close_quiet(move listener)
+        let before = std.sys.Clock.now()
+        assert make(1, std.sys.Net.local_port(listener)?, at_most(60_000), 1).len() == 0
+        assert std.sys.Clock.now() - before < 5 * SECOND
+    }
+}

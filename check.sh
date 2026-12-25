@@ -25,7 +25,9 @@ node browser/run.mjs email >"$work/browser-email" 2>&1 & browser_email=$!
 conformance() {
   if [ "$1" = email ]; then
     SMTP_PORT=$(node -e 'const s = require("net").createServer().listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); })')
-    export SMTP_PORT MAIL_FROM=chat@example.com
+    GOOGLE_PORT=$(node -e 'const s = require("net").createServer().listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); })')
+    node -e 'import("./conformance/google.mjs").then((g) => process.stdout.write(g.SECRET))' >"$work/google-secret"
+    export SMTP_PORT MAIL_FROM=chat@example.com GOOGLE_PORT GOOGLE_ID=us.apps.example GOOGLE_SECRET_FILE="$work/google-secret"
   fi
   PORT=0 DATABASE="$work/$1.db" ./blood_chat >"$work/server-$1" 2>&1 & server=$!
   trap 'kill "$server" 2>/dev/null || :' EXIT

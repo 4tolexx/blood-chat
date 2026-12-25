@@ -5,6 +5,7 @@ A person-to-person chat server and its web page, written in [Blood](https://gith
 - Accounts, one-to-one messages and saved history
 - The password never leaves the browser or the phone. A recovery key or a link by email replaces a forgotten one
 - With an email service, everyone confirms an email address before they can chat
+- Logging in with Google, if you set it up
 - Messages arrive once and in order, also after a lost connection or a crash of the server
 - Online, writing and read, shared only between people who have both written to each other
 - Several devices for one person
@@ -34,6 +35,9 @@ They are environment variables.
 | `SMTP_USER` | | The login at the email service. Without it, the server doesn't log in there |
 | `SMTP_PASSWORD_FILE` | | A file with the password for it. Keep it readable by its owner only |
 | `MAIL_FROM` | `SMTP_USER` | The address that emails come from |
+| `GOOGLE_PORT` | | The port on this machine that leads to Google: see "Logging in with Google". Without it, the page doesn't offer that |
+| `GOOGLE_ID` | | The client ID from Google |
+| `GOOGLE_SECRET_FILE` | | A file with the client secret. Keep it readable by its owner only |
 | `MAX_CONNECTIONS` | `10000` | Chat connections in all. Each needs a file descriptor, so `ulimit -n` has to be higher |
 | `MAX_DATABASE_MB` | `10000` | When the database is this large, new messages are refused and the log says so. Everything else goes on. Keep it well below the space on the disk |
 
@@ -51,7 +55,7 @@ sudo cp deploy/Caddyfile /etc/caddy/Caddyfile && sudo systemctl reload caddy
 
 - **Keep systemd's `Restart=always`, or something like it.** An error in the program stops all of it, by Blood's design. Clients reconnect by themselves and miss nothing.
 - **The proxy has to add the client's address at the end of `X-Forwarded-For`.** Both files do this. The limits on logins and new accounts count by it. Without it, everyone shares one limit.
-- **Logs** go to standard error, one line for each problem: `journalctl -u blood-chat`. Lines that start with `security:` tell of wrong passwords and recovery keys, limits that were reached, requests from other sites, new, changed and recovered accounts, and used links. They hold usernames and addresses, never a password. More than 60 a minute are left out and counted. An ordinary login isn't logged.
+- **Logs** go to standard error, one line for each problem: `journalctl -u blood-chat`. Lines that start with `security:` tell of wrong passwords and recovery keys, limits that were reached, requests from other sites, new, changed and recovered accounts, used links, and connected services. They hold usernames and addresses, never a password. More than 60 a minute are left out and counted. An ordinary login isn't logged.
 - **Is it up?** `GET /healthz` answers `ok`.
 
 ### Email
@@ -71,6 +75,32 @@ Then take the `#` away from the two lines for email in `blood-chat.service`, and
 Keep the port below 1024. While stunnel is down, any program on the machine could listen on a higher one, and would be given the password.
 
 Emails wait in the database until they are sent, and are given up after a day. **While the email service is down, nobody new can start to chat.** Everyone else can. The log says when one has to wait, and why.
+
+### Logging in with Google
+
+1. At [console.cloud.google.com](https://console.cloud.google.com), make a project and set up its consent screen for "External" users. While it is in testing, only the test users you list there can log in.
+2. Make an OAuth client of the type "Web application". Its redirect URI is your address with `/login/google/back` behind it, exactly: `https://chat.example.com/login/google/back`.
+3. Save the client secret, and let Caddy lead to Google. For nginx, `deploy/nginx.conf` has that part at its end.
+
+```sh
+sudo install -m 600 /dev/stdin /etc/blood-chat/google-secret   # paste the client secret, then Ctrl+D
+sudo cp deploy/google.Caddyfile /etc/caddy/
+```
+
+Then take the `#` away from the last line of the `Caddyfile` and from the two lines for Google in `blood-chat.service`, put your client ID there, and restart both.
+
+The server only ever calls its own machine. Caddy or nginx makes the secure connection and refuses anything that can't prove to be Google.
+
+- Someone new chooses a username and gets a recovery key, but needs no password. They can set one later with a link by email, and need it for the Android app, which has no Google login.
+- An account that has the same address is never opened or connected by itself. Its owner logs in first and connects Google under "Account".
+- If Google can't be reached, every other way to log in still works. The log says why.
+
+To try it on your own computer, use the redirect URI `http://127.0.0.1:3000/login/google/back`, open the page under `127.0.0.1` and not `localhost`, and run Caddy in Docker:
+
+```sh
+docker run --rm --network host -v "$PWD/deploy/google.Caddyfile:/etc/caddy/Caddyfile:ro" caddy:2
+GOOGLE_PORT=83 GOOGLE_ID=... GOOGLE_SECRET_FILE=google-secret ./blood_chat   # in another terminal
+```
 
 **Backups.** Copying the file of a running server can give a broken copy. This gives a good one, without stopping anything:
 
@@ -125,6 +155,7 @@ browser ──HTTP──> HTTP thread: page, accounts, WebSocket upgrade
                       │  hands over the socket
 browser <──WS──>  hub thread: every open connection, who is online, all messages
                   mail thread ──SMTP──> stunnel ──TLS──> email service
+                  caller thread ──HTTP──> Caddy ──TLS──> Google
 ```
 
 Only the hub thread touches live connections, so nothing needs a lock. It collects everything that arrives at once, stores it in one transaction, and only then answers and delivers. An answer means the message is on disk.
@@ -137,6 +168,7 @@ Only the hub thread touches live connections, so nothing needs a lock. It collec
 | `src/store.blood` | Every SQL statement, and the migrations |
 | `src/web.blood`, `src/auth.blood` | HTTP, accounts, limits |
 | `src/mail.blood`, `src/smtp.blood` | What emails say and when they go out; how they are sent. The second knows nothing about chat |
+| `src/openid.blood`, `src/visits.blood`, `src/outside.blood` | Logging in with Google: what is asked and believed; who is on the way there and back; the thread that makes the calls. The first and the last know nothing about chat |
 | `src/main.blood` | Settings and startup |
 | `web/chat.js`, `web/app.js` | The connection and its state; what the page shows |
 | `web/keys.js`, `web/account.js` | What the browser makes of a password and a recovery key; signing up, logging in, recovering |
@@ -156,10 +188,10 @@ There are six kinds:
 
 - **Unit tests** in `src/*_tests.blood`: `blood test`.
 - **Models** in `src/*_model_tests.blood`. They describe the rules for delivery and for status, try every order of events in a small setup, and check that the real hub does the same.
-- **`conformance/run.mjs`** talks to a running server and knows only `PROTOCOL.md`, so it can test a server in any language. `conformance/mailbox.mjs` stands in for the email service, and no test ever uses a real one.
+- **`conformance/run.mjs`** talks to a running server and knows only `PROTOCOL.md`, so it can test a server in any language. `conformance/mailbox.mjs` stands in for the email service and `conformance/google.mjs` for Google. No test ever uses the real ones.
 - **`conformance/autobahn/run.mjs`** runs the Autobahn test suite against the server's WebSocket code, in 20 seconds. It isn't part of `check.sh`, because it needs Docker and an image of 1 GB: `docker pull crossbario/autobahn-testsuite`.
 - **`client-crypto/test.mjs`** checks `web/keys.js` against a second implementation. With the same Rust version, `client-crypto/build.sh --check` also makes sure that `web/argon2id.wasm` is what its source builds.
-- **`browser/run.mjs`** drives the page in Chrome, with two people, and once more for everything about email.
+- **`browser/run.mjs`** drives the page in Chrome, with two people, and once more for everything about email and Google.
 
 `bench/load.mjs` measures a running server.
 

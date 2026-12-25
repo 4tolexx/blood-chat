@@ -14,12 +14,12 @@ Bodies are JSON and need `Content-Type: application/json`. Bytes are written as 
 | `POST /login` | `{"username","secret"}`, the same one | 200, `{"id","username","key_version","sealed_key"}`, sets the cookie. `username` is always the username |
 | `POST /recover/start` | `{"username","secret"}`, the secret of the recovery key | 200, `{"key_version","sealed_key"}` |
 | `POST /recover` | `{"username","secret","password":PASSWORD,"recovery":RECOVERY}`, the secret of the old recovery key | 200, `{"id","username"}`, sets the cookie. Every older session ends |
-| `GET /ways` | none | 200, `{"email"}`: whether this server sends email. If so, every account needs a confirmed address. If not, nobody can have one, and what needs email gets a 404 `no_email` |
+| `GET /ways` | none | 200, `{"email","logins"}`. `logins` lists the other services that people can log in with, such as `["google"]`: see "Other services". `email` says whether this server sends email. If so, every account needs a confirmed address. If not, nobody can have one, and what needs email gets a 404 `no_email` |
 | `POST /forgot` | `{"username"}`, a username or an email address | 204. A link for a new password is on its way, if that account has a confirmed address |
 | `POST /device` | the same | 204. The same for a link that lets a browser try the password again |
 | `POST /logout` | none | 204, clears the cookie |
 | `GET /me` | none | 200, `{"id","username","must_confirm"}` |
-| `GET /email` | none, but a session | 200, `{"email","asked"}`: the confirmed address, and one that waits to be confirmed. Each can be `""` |
+| `GET /email` | none, but a session | 200, `{"email","asked","password","logins"}`: the confirmed address, and one that waits to be confirmed. Each can be `""`. Then whether the account has a password, and the services it is connected to |
 | `POST /email/again` | `{}`, and a session | 204. One more link to the address that waits, if there is one |
 
 These also need a session, and the secret of the current password, because a session alone could be someone at an unlocked screen:
@@ -29,7 +29,8 @@ These also need a session, and the secret of the current password, because a ses
 | `POST /unlock` | `{"secret"}` | 200, `{"key_version","sealed_key"}` |
 | `POST /password` | `{"secret","password":PASSWORD}` | 204. Every other session ends |
 | `POST /recovery` | `{"secret","recovery":RECOVERY}` | 204. The old recovery key stops working |
-| `POST /email` | `{"secret","email","by_email":BY_EMAIL?}` | 204. The address is sent a link to confirm it, and replaces the one there is once that is opened |
+| `POST /email` | `{"secret","email","by_email":BY_EMAIL?}` | 204. The address is sent a link to confirm it, and replaces the one there is once that is opened. An account with neither a password nor a confirmed address leaves `secret` out |
+| `POST /disconnect` | `{"provider","secret"}` | 204. That service no longer logs in to this account. Every other session ends |
 
 These need the token of a link from an email. "Email" says more:
 
@@ -48,7 +49,7 @@ These need the token of a link from an email. "Email" says more:
 - A client that reconnects with a stored cookie should ask `GET /me` first whether it is still the same person: another tab may have changed the cookie.
 - A username is 3 to 32 letters, digits or underscores. Case is ignored, and the server always answers in lowercase.
 - `/login/start` answers for a name or an address nobody has too, with a salt that stays the same. `/register` does say whether a name is taken.
-- Failures are `{"code","message"}`: 400 `bad_request`, 401 `wrong_login`, `wrong_recovery` or `not_logged_in`, 403 `bad_origin` or `email_unconfirmed`, 404 `no_email`, 409 `username_taken` or `email_taken`, 410 `bad_link`, 415 `not_json`, 422 `bad_username`, `email_required`, `bad_email` or `bad_keys`, 429 `too_many_attempts` or `too_many_emails` with `Retry-After` in seconds, 500 `server_error`, 503 `busy`.
+- Failures are `{"code","message"}`: 400 `bad_request`, 401 `wrong_login`, `wrong_recovery` or `not_logged_in`, 403 `bad_origin` or `email_unconfirmed`, 404 `no_email`, 409 `username_taken`, `email_taken`, `address_in_use` or `connected_already`, 410 `bad_link`, `bad_visit` or `visit_failed`, 415 `not_json`, 422 `bad_username`, `email_required`, `bad_email` or `bad_keys`, 429 `too_many_attempts` or `too_many_emails` with `Retry-After` in seconds, 500 `server_error`, 503 `busy`.
 - Requests are limited for each client address, and new accounts more strictly. Every request with a `secret` counts as a guess, and guesses are limited for each name as well. Those from a running session of that name, or with its `device` cookie, count apart from everyone else's. Guesses at a recovery key count for each address only. A server behind a proxy takes the address from the end of `X-Forwarded-For`, which the proxy adds. For IPv6 the first 64 bits count, and the first 48 for new accounts. Opening chat connections is limited for each person.
 
 ### Email
@@ -64,6 +65,29 @@ On a server that sends email, every account has an address. It is private: no ot
 - A link works once, for its own purpose and for 30 minutes. Any later one works beside it. A new password, a reset, a recovery and a new address take back all of an account's links. Asking to confirm another address takes back the links to the one before. Whatever is wrong with a link, the answer is `bad_link`.
 - **Reset.** `key_version` says which account key the new password and recovery key hold. A client that still has the key of the version that `/reset/start` names uses that key and sends that version. Any other makes a new account key and sends a version one higher. The recovery key is always a new one.
 - An address gets 3 links an hour of each kind. Beyond that, asking changes nothing, and the answer stays 204. One person can ask to confirm 5 addresses an hour, and for 2 more links with `/email/again`.
+
+### Other services
+
+People can log in with the services that `/ways` lists. Today that is only `google`. It is made for a browser: the server and the service send it back and forth.
+
+| Request | Body | Success |
+|---|---|---|
+| `POST /login/google` | `{}` | 200, `{"url"}`, and sets the cookie `visit` for 10 minutes. Go to that address |
+| the same | `{"secret"}`, and a session | The same, to connect the service to this account |
+| `GET /login/google/back` | | 303 to `/#visit=`. The service sends the browser here |
+| `POST /visit` | `{}` | How it went: see below |
+| `POST /visit/register` | `{"username","recovery":RECOVERY,"password":PASSWORD?,"email":...?}` | 201, `{"id","username","must_confirm"}`, sets the cookie. For someone new |
+
+After `/#visit=`, ask `/visit` until the answer isn't 202 any more:
+
+- **202**, `{"stage":"waiting"}`: the server is still asking the service who this is. Ask again after a moment.
+- **200 with an `id`**, as from `/me`: logged in, with the cookie set. There is no `sealed_key`, because the service can't open the account key.
+- **200**, `{"stage":"new","email","confirmed"}`: nobody has this login yet. Ask for a username and send `/visit/register`. If `confirmed` is true, the service runs that mailbox, so the address counts at once and `email` has to be left out. Otherwise `email` is needed as in `/register`, and gets a link.
+- **200**, `{"stage":"connected"}`: the service now logs in to the account that asked.
+- **410 `visit_failed`**: they said no there, or the service's answer couldn't be believed. **410 `bad_visit`**: it took too long, or this browser never began. Begin again.
+- **409 `address_in_use`**: the address belongs to an account that isn't connected to the service. It is never connected by itself. Its owner logs in and connects it. **409 `connected_already`**: that login has another account, or this account another login there.
+
+An account made this way has no password until its owner sets one with a link from `/forgot`. Until then nothing that needs a `secret` works, so a service can't be disconnected while it is the only way in. A new password doesn't disconnect a service.
 
 ### Keys
 
@@ -153,7 +177,7 @@ When your connection ends, you no longer know who is online.
 
 ### Changes to the account
 
-`account{changed}` says that a way into this account was changed elsewhere, so that the owner notices when it wasn't them. `changed` is `recovery` for a new recovery key, or `email` for a new address. It goes to every connection of the person except those of the session that made the change. After a new password there is no such message, because every other session ends.
+`account{changed}` says that a way into this account was changed elsewhere, so that the owner notices when it wasn't them. `changed` is `recovery` for a new recovery key, `email` for a new address, or `login` for a service that was connected. It goes to every connection of the person except those of the session that made the change. After a new password or a disconnected service there is no such message, because every other session ends.
 
 ### Errors
 

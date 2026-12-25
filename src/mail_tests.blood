@@ -31,7 +31,7 @@ priv fn ada_and_ben() -> Office needs { sql.Db } fails { sql.Error, ratelimit.Er
     blood_chat.store.migrate()?
     let half = blood_chat.store.Password { salt: [1], memory_kib: 1, passes: 1, secret_hash: [1], sealed_key: [1] }
     for name in ["ada", "ben"] {
-        let _ = blood_chat.store.add_account(name, blood_chat.store.Passwords { by_name: half.clone(), by_email: .None }, blood_chat.store.Recovery { secret_hash: [1], sealed_key: [1] }, .None, 0)?
+        let _ = blood_chat.store.add_account(name, .Some(blood_chat.store.Passwords { by_name: half.clone(), by_email: .None }), blood_chat.store.Recovery { secret_hash: [1], sealed_key: [1] }, .None, 0)?
     }
     let _ = blood_chat.store.set_address(1, "ada@x.org", 0)?
     Office.new(SITE, "chat@example.com")?

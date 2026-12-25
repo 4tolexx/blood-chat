@@ -1,0 +1,140 @@
+/// Logging in through another service that speaks OpenID Connect, such as Google. This part makes the
+/// address to send someone to, the request for who they are, and checks the answer. It does no input or output.
+namespace blood_chat.openid
+
+/// How far the service's clock may be ahead of ours or behind it.
+priv const SKEW_S: i64 = 60
+priv const MAX_SUBJECT: u64 = 255
+
+/// A service to log in with. Only the function that makes one knows its name.
+pub struct Provider {
+    /// In our own addresses and in the database, so it never changes.
+    pub name: str
+    pub login_page: str
+    /// Where a local program, which makes the secure connection, takes the request for who someone is.
+    pub token_url: str
+    pub issuers: Vec<str>
+    /// The mailboxes that the service runs itself.
+    pub own_domain: str
+    /// Who we are there.
+    pub id: str
+    pub secret: str
+}
+
+/// `port` is where the local program listens that leads to `oauth2.googleapis.com`.
+pub fn google(id: str, secret: str, port: u16) -> Provider {
+    Provider {
+        name: "google",
+        login_page: "https://accounts.google.com/o/oauth2/v2/auth",
+        token_url: "http://127.0.0.1:$port/token",
+        issuers: ["https://accounts.google.com", "accounts.google.com"],
+        own_domain: "gmail.com",
+        id: id.clone(),
+        secret: secret.clone(),
+    }
+}
+
+/// Three secrets for one login. Each must be random and used once.
+@derive(Eq)
+pub struct Secrets {
+    /// Comes back with the browser, and shows that we began this.
+    pub state: str
+    /// Comes back in the answer, and shows that it was made for this login.
+    pub nonce: str
+    /// Never leaves us until we ask who it was, so a stolen code is useless (PKCE).
+    pub verifier: str
+}
+
+/// Where to send the browser. `back` is where it returns to, exactly as the service knows it.
+pub fn Provider.login_address(p: Provider, s: Secrets, back: str) -> str {
+    let challenge = std.enc.base64_str(std.crypto.sha256(s.verifier), .UrlNoPad)
+    let fields = form([
+        ("response_type", "code"),
+        ("client_id", p.id.clone()),
+        ("redirect_uri", back.clone()),
+        ("scope", "openid email"),
+        ("state", s.state.clone()),
+        ("nonce", s.nonce.clone()),
+        ("code_challenge", challenge),
+        ("code_challenge_method", "S256"),
+        // Or whoever used this browser last is logged in without a question.
+        ("prompt", "select_account"),
+    ])
+    "${p.login_page}?$fields"
+}
+
+/// Asks who came back with `code`. The secrets are in the body, because a failed call is described with its URL.
+pub fn Provider.question(p: Provider, s: Secrets, code: str, back: str) -> http.ClientRequest fails { http.InvalidHeader } {
+    let fields = form([
+        ("grant_type", "authorization_code"),
+        ("code", code.clone()),
+        ("client_id", p.id.clone()),
+        ("client_secret", p.secret.clone()),
+        ("redirect_uri", back.clone()),
+        ("code_verifier", s.verifier.clone()),
+    ])
+    http.ClientRequest.post(p.token_url).with_text_body(fields).with_header("Content-Type", "application/x-www-form-urlencoded")?
+}
+
+priv fn form(fields: Vec<(str, str)>) -> str {
+    let out = ""
+    for f in fields {
+        if out != "" { out.push("&") }
+        std.enc.push_percent(mut out, f.0, .Component)
+        out.push("=")
+        std.enc.push_percent(mut out, f.1, .Component)
+    }
+    out
+}
+
+/// Who someone is at the service.
+@derive(Eq, Show)
+pub struct Person {
+    /// Never changes and is never given to anyone else, unlike the address.
+    pub subject: str
+    /// Made clean, or "" when there is none that we can use.
+    pub email: str
+    /// The service runs this mailbox itself, so it knows whose it is now. Of any other address it only
+    /// knows whose it once was.
+    pub owns_email: bool
+}
+
+/// Why an answer isn't believed. For the log: it holds nothing from the answer.
+@derive(Eq, Show)
+pub struct Doubt { pub why: str }
+
+priv fn doubt(why: str) -> Doubt { Doubt { why: why.clone() } }
+
+/// Reads and checks what the service said. Its signature isn't checked, so the answer has to come straight
+/// from the service, over a connection that was checked, and never from a browser.
+pub fn Provider.believe(p: Provider, answer: [u8], nonce: str, now_s: i64) -> Person fails { Doubt } {
+    let token = std.json.Cursor.new(answer).field("id_token")?.as_str()? catch { std.json.Bad { .. } => fail doubt("no id_token") }
+    let parts = token.split(".")
+    if parts.len() != 3 { fail doubt("the id_token doesn't have three parts") }
+    let claims = std.enc.base64_decode_vec(std.bytes.of_str(parts[1]), .UrlNoPad) catch { std.Malformed { .. } => fail doubt("the id_token isn't base64") }
+    p.check(claims.view_of(), nonce, now_s) catch {
+        Doubt { why } => fail Doubt { why }
+        std.json.Bad { .. } => fail doubt("the id_token lacks something, or has it in another form")
+    }
+}
+
+priv fn Provider.check(p: Provider, claims: [u8], nonce: str, now_s: i64) -> Person fails { Doubt, std.json.Bad } {
+    let c = std.json.Cursor.new(claims)
+    if !p.issuers.contains(c.field("iss")?.as_str()?) { fail doubt("it comes from another issuer") }
+    if c.field("aud")?.as_str()? != p.id { fail doubt("it is meant for another app") }
+    if c.field("exp")?.as_i64()? <= now_s - SKEW_S { fail doubt("it has run out") }
+    if nonce == "" || c.field("nonce")?.as_str()? != nonce { fail doubt("it is for another login") }
+    let subject = c.field("sub")?.as_str()?
+    if subject.is_empty() || subject.len() > MAX_SUBJECT { fail doubt("it doesn't say who it is about") }
+    let email = blood_chat.auth.clean_email(c.str_or("email", "")?) ?? ""
+    let own = email.ends_with("@${p.own_domain}") || c.str_or("hd", "")? != ""
+    let owns_email = email != "" && own && verified(c)?
+    Person { subject, email, owns_email }
+}
+
+/// Google's documentation shows this as a text, and its answers have had it as a boolean.
+priv fn verified(c: std.json.Cursor) -> bool fails { std.json.Bad } {
+    let .Some(v) = c.opt_field("email_verified")? else { return false }
+    let text: Option<str> = (try v.as_str()).ok()
+    if text is .Some(t) { t == "true" } else { v.as_bool()? }
+}

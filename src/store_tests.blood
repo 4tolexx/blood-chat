@@ -7,7 +7,7 @@ priv fn recovery(n: u8) -> Recovery { Recovery { secret_hash: [n], sealed_key: [
 /// Three users, ids 1 to 3.
 priv fn three_users() needs { sql.Db } fails { sql.Error } {
     migrate()?
-    for name in ["ada", "ben", "cy"] { let _ = add_account(name, password(1), recovery(2), .None, 0)? }
+    for name in ["ada", "ben", "cy"] { let _ = add_account(name, .Some(password(1)), recovery(2), .None, 0)? }
 }
 
 /// A database as it was after `version`, with users as they were then.
@@ -232,9 +232,9 @@ test "a database with accounts from before is refused, and left as it was" {
 test "an account is stored whole or not at all" {
     provide { sql.sqlite.Memory } {
         three_users()?
-        assert (try add_account("ada", password(7), recovery(8), .None, 0)) is .Err(sql.Error.UniqueViolation)
+        assert (try add_account("ada", .Some(password(7)), recovery(8), .None, 0)) is .Err(sql.Error.UniqueViolation)
         sql.exec_script("CREATE TRIGGER no_seven BEFORE INSERT ON recovery_keys WHEN NEW.secret_hash = x'07' BEGIN SELECT RAISE(ABORT, 'seven'); END")?
-        assert (try add_account("dan", password(7), recovery(7), .None, 0)) is .Err(_)
+        assert (try add_account("dan", .Some(password(7)), recovery(7), .None, 0)) is .Err(_)
         assert !has_user("dan")?
         assert sql.scalar<i64>("SELECT count(*) FROM passwords", [])? == 3
         // Recovering replaces both ways in, or neither.
@@ -291,7 +291,7 @@ test "an address counts once it is confirmed, for one account, and the old one h
 test "an address that was asked for is remembered until it is confirmed, and only links to another one are taken back" {
     provide { sql.sqlite.Memory } {
         three_users()?
-        let dee = add_account("dee", password(1), recovery(1), .Some("d@x.org"), 0)?
+        let dee = add_account("dee", .Some(password(1)), recovery(1), .Some("d@x.org"), 0)?
         assert asked_address(dee)? == .Some("d@x.org") && asked_address(1)? is .None
         add_link(CONFIRM, [1], dee, "d@x.org", 1000, 0)?
         add_link(RESET, [2], dee, "d@x.org", 1000, 0)?
@@ -377,5 +377,44 @@ test "an email that couldn't be sent waits twice as long each time, up to a limi
         }
         assert waits == [10, 20, 40, 60, 60]
         postpone_mail(99, 0, 10, 60)?
+    }
+}
+
+priv fn from_google(subject: str, address: Option<str>) -> Origin { Origin { provider: "google", subject: subject.clone(), address: address.clone() } }
+
+test "an account from another service needs no password, and what the service vouched for is confirmed" {
+    provide { sql.sqlite.Memory } {
+        three_users()?
+        let dee = add_account("dee", .None, recovery(1), .None, 0, .Some(from_google("77", .Some("dee@gmail.com"))))?
+        assert known_at("google", "77")? == .Some(User { id: dee, username: "dee" })
+        assert known_at("other", "77")? is .None && known_at("google", "7")? is .None
+        assert address_of(dee)? == .Some("dee@gmail.com") && asked_address(dee)? is .None && waiting()? == []
+        assert !has_password(dee)? && password_of("dee")? is .None && has_password(1)?
+        // Whatever is taken, nothing of the new account stays.
+        for (name, from) in [("ed", from_google("77", .None)), ("ed", from_google("78", .Some("dee@gmail.com"))), ("ada", from_google("78", .None))] {
+            assert (try add_account(name, .None, recovery(1), .None, 0, .Some(from.clone()))) is .Err(sql.Error.UniqueViolation)
+        }
+        assert !has_user("ed")? && known_at("google", "78")? is .None
+        // A reset gives such an account its first password, and leaves the other way in.
+        recover(dee, password(5), recovery(6), 1, WAS_RESET, 0)?
+        assert has_password(dee)? && is_connected(dee, "google")?
+    }
+}
+
+test "connecting and disconnecting is told to the owner, and one of each fits an account" {
+    provide { sql.sqlite.Memory } {
+        three_users()?
+        let _ = set_address(1, "ada@x.org", 0)?
+        connect(1, "google", "77", 0)?
+        assert known_at("google", "77")? == .Some(User { id: 1, username: "ada" }) && is_connected(1, "google")?
+        assert (try connect(2, "google", "77", 0)) is .Err(sql.Error.UniqueViolation)
+        assert (try connect(1, "google", "78", 0)) is .Err(sql.Error.UniqueViolation)
+        add_session([1], 1, 1000)?
+        add_session([2], 1, 1000)?
+        add_session([3], 2, 1000)?
+        assert disconnect(1, "google", [1], 0)? && !disconnect(1, "google", [2], 0)?
+        assert session_user([1], 0)?.is_some() && session_user([2], 0)? is .None && session_user([3], 0)?.is_some()
+        assert known_at("google", "77")? is .None && !is_connected(1, "google")?
+        assert waiting()? == ["connected ada@x.org", "disconnected ada@x.org"]
     }
 }

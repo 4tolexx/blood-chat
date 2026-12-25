@@ -5,3 +5,6 @@ chat.example.com {
 	header Strict-Transport-Security "max-age=31536000"
 	reverse_proxy 127.0.0.1:3000
 }
+
+# Only for logging in with Google. Put that file next to this one.
+#import google.Caddyfile

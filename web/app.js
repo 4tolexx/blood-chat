@@ -2,7 +2,7 @@
 // Text from people only ever goes in through `textContent`.
 import { Chat } from "/chat.js";
 import { BadServer, MIN_PASSWORD, forget, prepare, tidy } from "/keys.js";
-import { Refused, addresses, askForLink, changeEmail, changePassword, changeRecovery, checkReset, confirmAgain, confirmEmail, logIn, openDevice, recover, reset, sendsEmail, signUp } from "/account.js";
+import { Refused, addresses, arrive, askForLink, changeEmail, changePassword, changeRecovery, checkReset, confirmAgain, confirmEmail, disconnect, logIn, offers, openDevice, recover, reset, signUp, signUpFrom, wayTo } from "/account.js";
 
 const $ = (id) => document.getElementById(id);
 const MAX_BODY = 4096;
@@ -13,10 +13,15 @@ const RUN_MS = 5 * 60_000;
 let chat = null;
 let open = null;
 let shown = SHOWN;
-/** What the form at the door does: "login", "register", "recover", or "mail", which asks for a link. */
+/** What the form at the door does: "login", "register", "recover", "mail", which asks for a link, or "join", for
+    someone new who came from Google. */
 let doing = "login";
 /** Whether this server sends email. Then everyone needs an address. Without it, the page doesn't mention any. */
 let mails = false;
+/** The other services to log in with that this server offers. */
+let logins = [];
+/** What Google said about someone new: their address, and whether it needs no link. */
+let comer = null;
 /** Who is logged in but has to confirm an email address before anything else. */
 let confirming = null;
 /** Something to tell the person for a few seconds. */
@@ -35,6 +40,10 @@ const PROBLEMS = {
   email_required: "Enter your email address.",
   bad_email: "That isn’t an email address we can use. Check how it is written.",
   email_taken: "That address already belongs to another account.",
+  bad_visit: "That login with Google took too long, or began in another browser. Try again.",
+  visit_failed: "Google didn’t confirm who you are. Try again, or log in another way.",
+  address_in_use: "You already have an account with this email address. Log in with your password first. Then you can connect Google under “Account”.",
+  connected_already: "That Google account already belongs to another account here, or yours has another one.",
   too_many_emails: "You have asked for too many links. Try again in an hour.",
   bad_link: "This link no longer works. Links work once and for 30 minutes, so ask for a new one.",
   no_email: "This server doesn’t send email.",
@@ -95,7 +104,7 @@ function enter(user) {
   $("me").textContent = user.username;
   chat = new Chat(user.username, { changed: drawSoon, ended: showDoor, unconfirmed: () => askToConfirm(user.username), account: changedElsewhere });
   openFromAddress();
-  showAddress();
+  showWays();
 }
 
 // Confirming the address, without which nobody can chat.
@@ -112,8 +121,9 @@ function askToConfirm(name) {
 
 /** Says where the link went. An account from before addresses were needed has none, and is asked for one. */
 async function showAsked() {
-  const who = confirming, asked = (await addresses())?.asked;
+  const who = confirming, ways = await addresses(), asked = ways?.asked;
   if (who !== confirming) return;
+  $("inbox-secret").hidden = $("inbox-password").disabled = ways?.password === false;
   const none = asked === "";
   $("inbox-title").textContent = none ? "Add your email address" : "Check your inbox";
   $("inbox-text").textContent = none ? "Every account needs one now, so that you can get back in if you forget your password. We send a link there to confirm it. Nobody else sees your address."
@@ -149,7 +159,7 @@ $("inbox").onsubmit = (e) => {
   e.preventDefault();
   atInbox(async () => {
     const email = $("inbox-email").value.trim();
-    await changeEmail(confirming, $("inbox-password").value, email);
+    await changeEmail(confirming, $("inbox-password").disabled ? null : $("inbox-password").value, email);
     $("inbox").reset();
     await showAsked();
     return `We sent a link to ${email}.`;
@@ -161,6 +171,8 @@ $("inbox-logout").onclick = () => atInbox(async () => {
   await forget().catch(() => {});
   showDoor();
 });
+
+const asksAddress = () => mails && (doing === "register" || (doing === "join" && !comer.confirmed));
 
 /** Lets people see the password they type. It is covered again when the form is sent or cleared. */
 for (const input of document.querySelectorAll("input[type=password]")) {
@@ -183,25 +195,28 @@ for (const input of document.querySelectorAll("input[type=password]")) {
 
 function setDoing(what) {
   doing = what;
-  const login = what === "login", recovering = what === "recover", mail = what === "mail";
-  $("enter").textContent = { login: "Log in", register: "Create account", recover: "Set new password", mail: "Send me a link" }[what];
-  $("question").textContent = { login: "New here?", register: "Already have an account?", recover: "Remembered it?", mail: "Remembered it?" }[what];
+  const login = what === "login", recovering = what === "recover", mail = what === "mail", join = what === "join";
+  if (!join) comer = null;
+  $("enter").textContent = { login: "Log in", register: "Create account", recover: "Set new password", mail: "Send me a link", join: "Create account" }[what];
+  $("question").textContent = { login: "New here?", register: "Already have an account?", recover: "Remembered it?", mail: "Remembered it?", join: "Changed your mind?" }[what];
   $("switch").textContent = login ? "Create an account" : "Log in";
   // A recovery key needs the username, because it can't tell whose it is.
   $("username-label").textContent = mails && (login || mail) ? "Username or email" : "Username";
   $("username").maxLength = mails && (login || mail) ? 254 : 32;
   $("password-label").textContent = recovering ? "New password" : "Password";
   $("password").autocomplete = login ? "current-password" : "new-password";
-  $("password-label").hidden = $("password").parentElement.hidden = mail;
-  $("password").required = !mail;
+  $("password-label").hidden = $("password").parentElement.hidden = mail || join;
+  $("password").required = !mail && !join;
   $("hint").textContent = recovering ? `Use at least ${MIN_PASSWORD} characters for the new password. ${WORDS}`
     : mail ? "If this account has a confirmed email address, we send a link there. It works once and for 30 minutes."
+    : join ? `${comer.confirmed ? `Google says you are ${comer.email}. ` : ""}Choose a username of 3 to 32 letters, digits or underscores. It is the name others see. You log in with Google, and can add a password later.`
     : `Use 3 to 32 letters, digits or underscores for the name, and at least ${MIN_PASSWORD} characters for the password. ${WORDS}`;
   $("hint").hidden = login;
   for (const e of document.querySelectorAll(".recovering")) e.hidden = !recovering;
-  for (const e of document.querySelectorAll(".joining")) e.hidden = what !== "register" || !mails;
+  for (const e of document.querySelectorAll(".joining")) e.hidden = !asksAddress();
   $("recovery-key").required = recovering;
-  $("email").required = what === "register" && mails;
+  $("email").required = asksAddress();
+  $("google").hidden = !logins.includes("google") || !(login || what === "register");
   $("forgot-way").hidden = !login;
   $("mail-way").hidden = !recovering || !mails;
   $("key-way").hidden = !mail;
@@ -220,16 +235,19 @@ $("account").onsubmit = async (e) => {
   e.preventDefault();
   if (doing === "mail") return sendLink("forgot");
   // Taken now, because the form can be changed while we wait.
-  const name = $("username").value, password = $("password").value, email = mails && doing === "register" ? $("email").value.trim() : "";
+  const name = $("username").value, password = $("password").value, email = asksAddress() ? $("email").value.trim() : "";
   $("enter").disabled = true;
   $("account-error").textContent = $("account-done").textContent = "";
   $("locked-way").hidden = true;
   try {
     const user = doing === "login" ? await logIn(name, password)
       : doing === "register" ? await signUp(name, password, email, showRecoveryKey)
+      : doing === "join" ? await signUpFrom(name, email, showRecoveryKey)
       : await recover(name, $("recovery-key").value, password, showRecoveryKey);
     if (user) enter(user);
   } catch (e) {
+    // Google's answer is kept for ten minutes only.
+    if (e.code === "bad_visit") setDoing("login");
     $("account-error").textContent = problem(e);
     // Others may have used up the tries for this name.
     $("locked-way").hidden = !(mails && doing === "login" && e.code === "too_many_attempts");
@@ -237,6 +255,36 @@ $("account").onsubmit = async (e) => {
     $("enter").disabled = false;
   }
 };
+
+// Google.
+
+$("google").onclick = async () => {
+  $("google").disabled = true;
+  $("account-error").textContent = $("account-done").textContent = "";
+  try { location.assign(await wayTo("google")); } catch (e) { $("account-error").textContent = problem(e); } finally { $("google").disabled = false; }
+};
+
+/** Someone is back from Google. */
+async function comeBack() {
+  // Whoever connects it to their account is logged in, and began under "Account".
+  const here = chat;
+  const say = (id, words) => { $(id).textContent = words; $(id).scrollIntoView({ block: "nearest" }); };
+  if (here) $("settings-open").click();
+  else { $("enter").disabled = $("google").disabled = true; $("account-done").textContent = "Asking Google who you are…"; }
+  try {
+    const answer = await arrive();
+    if (answer.username) { $("settings").close(); return enter(answer); }
+    if (answer.stage === "connected") { await showWays(); return say("settings-done", "Google is connected. You can log in with it from now on."); }
+    comer = answer;
+    setDoing("join");
+    $("account").reset();
+    $("email").value = comer.email;
+    $("username").focus();
+  } catch (e) {
+    if (here) say("settings-error", problem(e));
+    else { $("account-done").textContent = ""; say("account-error", problem(e)); }
+  } finally { $("enter").disabled = $("google").disabled = false; }
+}
 
 /** Asks for a link to the account named in the form. Nobody learns here whether there is one. */
 async function sendLink(what) {
@@ -259,7 +307,7 @@ async function sendLink(what) {
 
 /** The link in the address, if it is one. It is taken out of there at once, so that it doesn't stay on the screen or in the history. */
 function takeLink() {
-  const found = /^#(confirm|reset|device)=(.*)$/.exec(location.hash);
+  const found = /^#(confirm|reset|device|visit)=(.*)$/.exec(location.hash);
   if (!found) return null;
   history.replaceState(null, "", open ? `#${open}` : location.pathname);
   return { what: found[1], token: found[2] };
@@ -267,6 +315,7 @@ function takeLink() {
 
 /** Shows what a link will do, and does it once the person says so: mail scanners open links, too. */
 async function follow({ what, token }) {
+  if (what === "visit") return comeBack();
   const show = (title, words, button) => {
     $("link-title").textContent = title;
     $("link-text").textContent = words;
@@ -356,13 +405,13 @@ $("recovery-cancel").onclick = () => $("recovery").close();
 
 // Your account.
 
-$("settings-open").onclick = () => { $("settings").showModal(); showAddress(); };
+$("settings-open").onclick = () => { $("settings").showModal(); showWays(); };
 $("settings-close").onclick = () => $("settings").close();
 $("settings").onclose = () => { $("change").reset(); $("settings-error").textContent = $("settings-done").textContent = ""; };
 
 $("change").onsubmit = async (e) => {
   e.preventDefault();
-  const buttons = [$("change-password"), $("change-recovery"), $("change-email")];
+  const buttons = [$("change-password"), $("change-recovery"), $("change-email"), $("change-google")];
   const old = $("old-password").value, email = $("new-email").value.trim();
   $("settings-error").textContent = $("settings-done").textContent = "";
   for (const b of buttons) b.disabled = true;
@@ -374,6 +423,11 @@ $("change").onsubmit = async (e) => {
       if (!email) throw new Refused("bad_email");
       await changeEmail(chat.me, old, email);
       done = `We sent a link to ${email}. It replaces your address once you open it.`;
+    } else if (e.submitter === $("change-google")) {
+      if (!connected) return location.assign(await wayTo("google", chat.me, old));
+      await disconnect(chat.me, old, "google");
+      await showWays();
+      done = "Google is disconnected. You are logged out everywhere else.";
     } else {
       await changePassword(chat.me, old, $("new-password").value);
       done = "Your password is changed. You are logged out everywhere else.";
@@ -388,18 +442,34 @@ $("change").onsubmit = async (e) => {
   }
 };
 
-/** Shows the confirmed address under "Account". */
-async function showAddress() {
-  if (!mails) return;
-  const here = chat, email = (await addresses())?.email;
-  if (!email || here !== chat) return;
-  $("email-part").hidden = false;
+$("ask-password").onclick = async () => {
+  $("settings-error").textContent = $("settings-done").textContent = "";
+  try { await askForLink("forgot", chat.me); $("settings-done").textContent = "A link is on its way to your email address. Open it in this browser."; }
+  catch (e) { $("settings-error").textContent = problem(e); }
+};
+
+/** Whether Google can log in to this account. */
+let connected = false;
+/** Shows the ways into the account under "Account": the confirmed address, and Google. */
+async function showWays() {
+  const here = chat, ways = await addresses(), email = ways?.email;
+  if (!ways || here !== chat) return;
+  connected = ways.logins.includes("google");
+  $("no-password").hidden = ways.password;
+  $("ask-password").hidden = !mails || !email;
+  $("with-password").hidden = !ways.password;
+  $("google-part").hidden = !logins.includes("google");
+  $("google-now").textContent = connected ? "You can log in with Google. Disconnecting it needs your current password, and logs you out everywhere else." : "Connect Google to log in without typing your password. This needs your current password once.";
+  $("change-google").textContent = connected ? "Disconnect Google" : "Connect Google";
+  $("email-part").hidden = !mails || !email;
+  if (!mails || !email) return;
   $("email-now").textContent = `Your email address is ${email}. You can log in with it, and set a new password if you forget yours.`;
 }
 
 /** Another device, or a link in an email, changed a way into the account. */
 function changedElsewhere(what) {
-  if (what === "email") showAddress();
+  if (what === "email" || what === "login") showWays();
+  if (what === "login") notify("Google was connected to your account. If that wasn’t you, change your password now, and then disconnect Google under “Account”.", 30_000);
   // Whoever has just confirmed it in this tab knows.
   if (what === "email" && !$("link").open) notify("The email address of your account was changed. If that wasn’t you, change your password now.", 30_000);
   if (what === "recovery") notify("Your account has a new recovery key. If you didn’t make it, change your password now.", 30_000);
@@ -626,8 +696,9 @@ addEventListener("online", () => chat?.wake());
 
 // Before anything else reads the address or changes it.
 const link = takeLink();
-const [session, sends] = await Promise.all([fetch("/me").catch(() => null), sendsEmail()]);
-mails = sends;
+const [session, offered] = await Promise.all([fetch("/me").catch(() => null), offers()]);
+mails = offered.email;
+logins = offered.logins;
 setDoing("login");
 if (session?.ok) enter(await session.json());
 else showDoor();

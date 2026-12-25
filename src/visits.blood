@@ -1,0 +1,101 @@
+/// People who are on their way to another service to log in, and back. This is kept in memory only: a
+/// restart forgets them, and they begin again. It does no input or output.
+namespace blood_chat.visits
+
+/// How long someone may take, from the button to the finished account.
+pub const VISIT_MS: i64 = 600_000 // 10 minutes
+/// Each takes less than a kilobyte.
+priv const MOST: u64 = 10_000
+
+/// What someone wants from the other service.
+@derive(Copy, Eq, Show)
+pub enum Purpose {
+    /// To log in, or to sign up when they are new.
+    LogIn
+    /// To connect it to the account of this user, who has just given the password.
+    Connect(i64)
+}
+
+@derive(Eq, Show)
+pub enum Stage {
+    /// They haven't come back yet.
+    Away
+    /// They are back, and we are asking the service who they are.
+    Asking
+    Known(blood_chat.openid.Person)
+    /// They said no there, or the service's answer couldn't be had or believed.
+    Failed
+}
+
+pub struct Visit {
+    /// The number of our question to the service.
+    pub id: u64
+    pub provider: str
+    pub purpose: Purpose
+    pub stage: Stage
+    priv secrets: blood_chat.openid.Secrets
+    priv ends_at: i64
+}
+
+/// A visit is found by its ticket, a random text that only the browser which began it has, in a cookie.
+/// So nobody can be sent back with someone else's login.
+pub struct Visits {
+    priv all: Map<str, Visit>
+    /// The tickets of those who wait for an answer, by its number.
+    priv asking: Map<u64, str>
+    priv last: u64
+}
+
+pub fn Visits.new() -> Visits { Visits { all: Map.new(), asking: Map.new(), last: 0 } }
+
+/// Answers false when too many are on their way.
+pub fn Visits.begin(mut v: Visits, ticket: str, provider: str, purpose: Purpose, move secrets: blood_chat.openid.Secrets, now_ms: i64) -> bool {
+    if v.all.len() >= MOST {
+        v.all.retain({ _ticket, one => one.ends_at > now_ms })
+        if v.all.len() >= MOST { return false }
+    }
+    v.last += 1
+    v.all.insert(ticket.clone(), Visit { id: v.last, provider: provider.clone(), purpose, stage: .Away, secrets, ends_at: now_ms + VISIT_MS })
+    true
+}
+
+/// Someone is back from `provider` with `state`. Answers the number and the secrets for the question to the
+/// service, once, and only when the state is the one we sent them with.
+pub fn Visits.come_back(mut v: Visits, ticket: str, provider: str, state: str, now_ms: i64) -> Option<(u64, blood_chat.openid.Secrets)> {
+    let .Some(one) = v.all.remove(ticket) else { return .None }
+    let right = one.stage == .Away && one.provider == provider && one.ends_at > now_ms
+        && std.crypto.ct_eq(std.bytes.of_str(one.secrets.state).view_of(), std.bytes.of_str(state).view_of())
+    // Whatever is wrong, this visit is over.
+    if !right { return .None }
+    let out = (one.id, one.secrets.clone())
+    one.stage = .Asking
+    v.asking.insert(one.id, ticket.clone())
+    v.all.insert(ticket.clone(), one)
+    .Some(out)
+}
+
+/// The nonce that the answer number `id` has to hold, and who it has to come from.
+pub fn Visits.expected(v: Visits, id: u64) -> Option<(str, str)> {
+    let .Some(ticket) = v.asking.lookup(id) else { return .None }
+    let .Some(one) = v.all.get_view(ticket) else { return .None }
+    .Some((one.provider.clone(), one.secrets.nonce.clone()))
+}
+
+/// What came of the question number `id`. `.None` is a failure.
+pub fn Visits.hear(mut v: Visits, id: u64, person: Option<blood_chat.openid.Person>) {
+    let .Some(ticket) = v.asking.remove(id) else { return }
+    // They may have begun again, or run out of time.
+    let .Some(one) = v.all.remove(ticket) else { return }
+    if one.id == id { one.stage = if person is .Some(p) { Stage.Known(p.clone()) } else { Stage.Failed } }
+    v.all.insert(ticket, one)
+}
+
+/// How far the visit with this ticket is, or `.None` when there is none.
+pub fn Visits.look(v: Visits, ticket: str, now_ms: i64) -> Option<(str, Purpose, Stage)> {
+    let .Some(one) = v.all.get_view(ticket) else { return .None }
+    if one.ends_at <= now_ms { return .None }
+    .Some((one.provider.clone(), one.purpose, one.stage.clone()))
+}
+
+/// Ends a visit.
+pub fn Visits.end(mut v: Visits, ticket: str) { let _ = v.all.remove(ticket) }

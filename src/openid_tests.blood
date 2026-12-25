@@ -1,0 +1,85 @@
+namespace blood_chat.openid
+
+priv const NOW: i64 = 1_800_000_000
+priv const NONCE: str = "n0"
+
+priv fn us() -> Provider { google("us.apps.example", "s3cret&more", 83) }
+
+priv fn secrets() -> Secrets { Secrets { state: "st", nonce: NONCE, verifier: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk" } }
+
+/// An answer with these claims, as the service sends it.
+priv fn answer(claims: str) -> str {
+    let body = std.enc.base64_str(std.bytes.of_str(claims), .UrlNoPad)
+    "{\"access_token\":\"a\",\"id_token\":\"e30.$body.c2ln\",\"token_type\":\"Bearer\"}"
+}
+
+/// Claims that are right, but for `more` at their end and what `instead` replaces.
+priv fn claims(more: str, was: str = "", instead: str = "") -> str {
+    let right = "{\"iss\":\"https://accounts.google.com\",\"aud\":\"us.apps.example\",\"exp\":1800003600,\"nonce\":\"n0\",\"sub\":\"1077\"$more}"
+    if was == "" { return right }
+    assert right.contains(was)
+    right.replace(was, instead)
+}
+
+priv fn heard(text: str) -> Result<Person, Doubt> { try us().believe(std.bytes.of_str(answer(text)).view_of(), NONCE, NOW) }
+
+priv fn why(text: str) -> str { if heard(text) is .Err(d) { d.why.clone() } else { "believed" } }
+
+test "the address to log in has everything escaped, and the challenge of RFC 7636" {
+    let url = us().login_address(secrets(), "http://127.0.0.1:3000/login/google/back")
+    assert url.starts_with("https://accounts.google.com/o/oauth2/v2/auth?response_type=code&client_id=us.apps.example&redirect_uri=http%3A%2F%2F127.0.0.1%3A3000%2Flogin%2Fgoogle%2Fback&scope=openid%20email&state=st&nonce=n0&")
+    assert url.contains("code_challenge=E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM&code_challenge_method=S256")
+    assert !url.contains("dBjftJeZ") && !url.contains("s3cret")
+}
+
+test "the question keeps every secret out of its URL, and a code can't add a field" {
+    let q = us().question(secrets(), "4/a&client_id=x", "http://b")?
+    assert q.url == "http://127.0.0.1:83/token"
+    let .Text(text) = q.body else {
+        assert false
+        return
+    }
+    assert text == "grant_type=authorization_code&code=4%2Fa%26client_id%3Dx&client_id=us.apps.example&client_secret=s3cret%26more&redirect_uri=http%3A%2F%2Fb&code_verifier=dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+}
+
+test "a right answer says who it is" {
+    assert heard(claims("")) == .Ok(Person { subject: "1077", email: "", owns_email: false })
+    assert heard(claims("", "https://accounts.google.com", "accounts.google.com")).is_ok()
+}
+
+test "only a mailbox that the service runs itself is taken as theirs" {
+    for c in [
+        (",\"email\":\"Ada@Gmail.com\",\"email_verified\":true", "ada@gmail.com", true),
+        (",\"email\":\"ada@gmail.com\",\"email_verified\":\"true\"", "ada@gmail.com", true),
+        (",\"email\":\"ada@firm.org\",\"email_verified\":true,\"hd\":\"firm.org\"", "ada@firm.org", true),
+        (",\"email\":\"ada@firm.org\",\"email_verified\":true", "ada@firm.org", false),
+        (",\"email\":\"ada@gmail.com\",\"email_verified\":false", "ada@gmail.com", false),
+        (",\"email\":\"ada@gmail.com\",\"email_verified\":\"false\"", "ada@gmail.com", false),
+        (",\"email\":\"ada@gmail.com\"", "ada@gmail.com", false),
+        (",\"email\":\"ada@notgmail.com\",\"email_verified\":true", "ada@notgmail.com", false),
+        (",\"email\":\"a b@gmail.com\",\"email_verified\":true", "", false),
+    ] {
+        assert heard(claims(c.0)) == .Ok(Person { subject: "1077", email: c.1.clone(), owns_email: c.2 })
+    }
+}
+
+test "an answer for someone else, or for another time, isn't believed" {
+    assert why(claims("", "https://accounts.google.com", "https://accounts.google.com.evil.org")) == "it comes from another issuer"
+    assert why(claims("", "us.apps.example", "them.apps.example")) == "it is meant for another app"
+    assert why(claims("", "\"nonce\":\"n0\"", "\"nonce\":\"n1\"")) == "it is for another login"
+    assert why(claims("", "1800003600", "1799999940")) == "it has run out"
+    assert why(claims("", "1800003600", "1799999941")) == "believed"
+    assert why(claims("", "\"1077\"", "\"\"")) == "it doesn't say who it is about"
+    for gone in ["\"nonce\":\"n0\",", "\"exp\":1800003600,", "\"aud\":\"us.apps.example\","] {
+        assert why(claims("", gone, "")).starts_with("the id_token lacks something")
+    }
+    // Without a nonce of our own, one that is empty must not fit.
+    let blank = answer(claims("", "\"n0\"", "\"\""))
+    assert (try us().believe(std.bytes.of_str(blank).view_of(), "", NOW)).is_err()
+}
+
+test "anything that isn't an answer is refused, not a crash" {
+    for text in ["", "{}", "[]", "nonsense", "{\"error\":\"invalid_grant\"}", "{\"id_token\":7}", "{\"id_token\":\"a.b\"}", "{\"id_token\":\"a.!!.c\"}", "{\"id_token\":\"a..c\"}", "{\"id_token\":\"e30.e30.c\"}"] {
+        assert (try us().believe(std.bytes.of_str(text).view_of(), NONCE, NOW)).is_err()
+    }
+}

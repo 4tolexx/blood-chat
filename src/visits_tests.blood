@@ -1,0 +1,67 @@
+namespace blood_chat.visits
+
+priv fn secrets(n: str) -> blood_chat.openid.Secrets { blood_chat.openid.Secrets { state: "state $n", nonce: "nonce $n", verifier: "verifier $n" } }
+priv fn ada() -> blood_chat.openid.Person { blood_chat.openid.Person { subject: "77", email: "ada@gmail.com", owns_email: true } }
+
+priv fn stage(v: Visits, ticket: str, now_ms: i64 = 1) -> Option<Stage> { if v.look(ticket, now_ms) is .Some(l) { .Some(l.2.clone()) } else { .None } }
+
+test "someone goes, comes back, and is known, each once" {
+    let v = Visits.new()
+    assert v.begin("a", "google", .LogIn, secrets("a"), 0)
+    assert v.look("a", 1) == .Some(("google", Purpose.LogIn, Stage.Away)) && v.look("b", 1) is .None && v.look("", 1) is .None
+    let back = v.come_back("a", "google", "state a", 1) ?? return assert false
+    assert back.1.verifier == "verifier a" && stage(v, "a") == .Some(.Asking)
+    assert v.expected(back.0) == .Some(("google", "nonce a")) && v.expected(back.0 + 1) is .None
+    v.hear(back.0, .Some(ada()))
+    assert stage(v, "a") == .Some(.Known(ada()))
+    // A second answer under the same number changes nothing.
+    v.hear(back.0, .None)
+    assert stage(v, "a") == .Some(.Known(ada())) && v.expected(back.0) is .None
+    v.end("a")
+    assert stage(v, "a") is .None
+}
+
+test "a wrong state, another browser, another service or a second return gets nothing, and ends the visit" {
+    for (ticket, provider, state) in [("a", "google", "state b"), ("a", "google", ""), ("a", "other", "state a")] {
+        let v = Visits.new()
+        assert v.begin("a", "google", .LogIn, secrets("a"), 0)
+        assert v.come_back(ticket, provider, state, 1) is .None
+        assert v.come_back("a", "google", "state a", 1) is .None
+    }
+    let v = Visits.new()
+    assert v.begin("a", "google", .LogIn, secrets("a"), 0) && v.begin("b", "google", .Connect(5), secrets("b"), 0)
+    assert v.come_back("c", "google", "state a", 1) is .None
+    assert v.come_back("b", "google", "state a", 1) is .None
+    assert v.come_back("a", "google", "state a", 1) is .Some(_)
+    assert v.come_back("a", "google", "state a", 1) is .None
+}
+
+test "a visit ends after ten minutes, wherever it is" {
+    let v = Visits.new()
+    assert v.begin("a", "google", .LogIn, secrets("a"), 0) && v.begin("b", "google", .LogIn, secrets("b"), 0)
+    assert v.come_back("a", "google", "state a", VISIT_MS) is .None
+    let back = v.come_back("b", "google", "state b", VISIT_MS - 1) ?? return assert false
+    v.hear(back.0, .Some(ada()))
+    assert stage(v, "b", VISIT_MS - 1) == .Some(.Known(ada())) && stage(v, "b", VISIT_MS) is .None
+}
+
+test "a failure is told, and an answer for a visit that is gone is dropped" {
+    let v = Visits.new()
+    assert v.begin("a", "google", .LogIn, secrets("a"), 0)
+    let back = v.come_back("a", "google", "state a", 1) ?? return assert false
+    v.hear(back.0, .None)
+    assert stage(v, "a") == .Some(.Failed)
+    assert v.begin("b", "google", .LogIn, secrets("b"), 0)
+    let gone = v.come_back("b", "google", "state b", 1) ?? return assert false
+    v.end("b")
+    assert v.expected(gone.0) is .None
+    v.hear(gone.0, .Some(ada()))
+    assert stage(v, "b") is .None && v.asking.len() == 0
+}
+
+test "there is an end to how many are on their way, and those who ran out make room" {
+    let v = Visits.new()
+    for i in 0..MOST { assert v.begin("$i", "google", .LogIn, secrets("x"), 0) }
+    assert !v.begin("more", "google", .LogIn, secrets("x"), 1)
+    assert v.begin("more", "google", .LogIn, secrets("x"), VISIT_MS) && v.all.len() == 1
+}

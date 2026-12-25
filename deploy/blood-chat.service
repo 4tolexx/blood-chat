@@ -16,6 +16,9 @@ Environment=ORIGIN=https://chat.example.com
 # hands a copy to this service.
 #Environment=SMTP_PORT=465 SMTP_USER=chat@example.com SMTP_PASSWORD_FILE=%d/smtp-password
 #LoadCredential=smtp-password:/etc/blood-chat/smtp-password
+# For logging in with Google, the same way.
+#Environment=GOOGLE_PORT=83 GOOGLE_ID=1234.apps.googleusercontent.com GOOGLE_SECRET_FILE=%d/google-secret
+#LoadCredential=google-secret:/etc/blood-chat/google-secret
 Restart=always
 RestartSec=1
 # One for each connection, and some to spare. Keep it above MAX_CONNECTIONS (10000 by default).

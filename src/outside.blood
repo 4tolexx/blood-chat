@@ -1,0 +1,35 @@
+/// Calls to other services, on a thread of their own, so that a slow one holds up nobody else.
+/// That thread only sends and receives. Whoever asked decides what an answer means.
+namespace blood_chat.outside
+
+/// How long one call may take in all, and how long to wait for a connection.
+pub const PATIENCE: http.ClientTimeout = http.ClientTimeout { connect_ms: 2_000, headers_ms: 10_000, idle_ms: 10_000, total_ms: 10_000 }
+/// Far more than any answer we need.
+priv const MAX_ANSWER: u64 = 65_536
+
+pub struct Call {
+    /// Chosen by whoever asks, to know the answer by.
+    pub id: u64
+    /// Keep secrets out of its URL: a failed call is described with it.
+    pub request: http.ClientRequest
+}
+
+pub struct Answer {
+    pub id: u64
+    /// What the service said, whatever its status, or why it said nothing.
+    pub result: Result<http.ClientResponse, str>
+}
+
+/// Makes the calls that arrive, one at a time, until `calls` is closed. `answers` should have no limit,
+/// because one that doesn't fit is lost. Cancelling the task ends the call it is making.
+pub fn run(calls: std.sync.Channel<Call>, answers: std.sync.Channel<Answer>, patience: http.ClientTimeout = PATIENCE) needs { http.Client } {
+    while (try calls.recv()).ok() is .Some(call) {
+        let Call { id, request } = move call
+        let result: Result<http.ClientResponse, str> = try {
+            .Ok(http.Client.execute(request.with_timeout(patience).with_max_response_bytes(MAX_ANSWER))?)
+        } catch {
+            err => .Err(http.ClientError.describe(err))
+        }
+        let _ = answers.try_send(Answer { id, result })
+    }
+}

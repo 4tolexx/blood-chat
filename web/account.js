@@ -17,14 +17,17 @@ async function ask(path, body) {
   return answer;
 }
 
-/** Whether this server sends email, so that an address is of any use. */
-export const sendsEmail = () => fetch("/ways").then((r) => r.json()).then((ways) => ways.email === true, () => false);
+/** What this server offers: whether it sends email, and the other services people can log in with. */
+export const offers = () => fetch("/ways").then((r) => r.json()).then(({ email, logins }) => ({ email: email === true, logins: logins ?? [] }), () => ({ email: false, logins: [] }));
 
 /** Names are kept in small letters, and the keys are bound to the name, so it has to be the same here. */
 const clean = (name) => name.trim().toLowerCase();
 
 /** Only this side ever sees the password, so nobody else can check it. */
 function checkLength(password) { if ([...password].length < MIN_PASSWORD) throw new Refused("short_password"); }
+
+/** The server knows better, but by then the person would have saved a recovery key for nothing. */
+function checkAddress(email) { if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Refused("bad_email"); }
 
 /** Opens the account key the server sent, unless this browser has seen a newer one. */
 async function open(answer, opener, username) {
@@ -42,8 +45,7 @@ const remember = (username, key, version) => keep(username, key, version).catch(
 export async function signUp(name, password, email, showKey) {
   const username = clean(name);
   checkLength(password);
-  // The server knows better, but by then the person would have saved a recovery key for nothing.
-  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Refused("bad_email");
+  checkAddress(email);
   await ask("/register/start", { username });
   const recoveryKey = newRecoveryKey();
   if (!(await showKey(recoveryKey))) return null;
@@ -110,14 +112,17 @@ export async function changeRecovery(username, password, showKey) {
 // Email.
 
 /** Of whoever is logged in: `email` is the confirmed address and `asked` the one that waits to be confirmed.
-    Each can be "". Null when we can't tell. */
+    Each can be "". `password` says whether they have one, and `logins` which services they can log in with.
+    Null when we can't tell. */
 export const addresses = () => fetch("/email").then((r) => (r.ok ? r.json() : null)).catch(() => null);
 
 /** Sends one more link to the address that waits. */
 export const confirmAgain = () => ask("/email/again", {});
 
-/** Asks to make `email` the address of the account. It is sent a link. */
+/** Asks to make `email` the address of the account. It is sent a link. `password` is null for someone who has
+    none, which the server takes only until their first address is confirmed. */
 export async function changeEmail(username, password, email) {
+  if (password === null) return ask("/email", { email: email.trim() });
   const { secret, key, version } = await unlock(username, password);
   await ask("/email", { secret, email: email.trim(), by_email: await half(password, key, username, version) });
 }
@@ -147,4 +152,41 @@ export async function reset(token, password, showKey) {
   const user = await ask("/reset", { token, key_version: version, password: await passwordFor(password, key, username, version), recovery: await recoveryFor(recoveryKey, key, username, version) });
   await remember(username, key, version);
   return user;
+}
+
+// Logging in with another service, such as Google. It says who someone is, and never learns a key of ours.
+
+/** The address there to go to. With a username and password, coming back connects the service to that account. */
+export async function wayTo(service, username, password) {
+  const body = username ? { secret: (await unlock(username, password)).secret } : {};
+  return (await ask(`/login/${service}`, body)).url;
+}
+
+const LOOK_MS = 300, LOOKS = 60;
+/** What came of it, for someone who is back: `stage` is "connected" or "new", or there is a user who is logged in now. */
+export async function arrive() {
+  for (let i = 0; i < LOOKS; i++) {
+    const answer = await ask("/visit", {});
+    if (answer.stage !== "waiting") return answer;
+    await new Promise((r) => setTimeout(r, LOOK_MS));
+  }
+  throw new Refused("visit_failed");
+}
+
+/** An account for someone new who came from another service. Its recovery key is what opens the account key,
+    until they add a password. */
+export async function signUpFrom(name, email, showKey) {
+  const username = clean(name);
+  checkAddress(email);
+  await ask("/register/start", { username });
+  const recoveryKey = newRecoveryKey();
+  if (!(await showKey(recoveryKey))) return null;
+  const key = newAccountKey();
+  const user = await ask("/visit/register", { username, recovery: await recoveryFor(recoveryKey, key, username, 1), email: email || null });
+  await remember(username, key, 1);
+  return user;
+}
+
+export async function disconnect(username, password, service) {
+  await ask("/disconnect", { provider: service, secret: (await unlock(username, password)).secret });
 }

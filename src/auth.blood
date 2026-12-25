@@ -185,11 +185,31 @@ pub fn register(username: str, password: NewPassword, recovery: NewRecovery, ema
 {
     let .Some(name) = clean_username(username) else { fail .BadUsername }
     let address: Option<str> = if email is .Some(e) { .Some(clean_email(e) ?? fail Refusal.BadEmail) } else { .None }
-    let id = blood_chat.store.add_account(name, password.checked()?, recovery.checked()?, address, now_ms()) catch {
+    let id = blood_chat.store.add_account(name, .Some(password.checked()?), recovery.checked()?, address, now_ms()) catch {
         sql.Error.UniqueViolation => fail Refusal.UsernameTaken
         _ => ?
     }
     open_session(blood_chat.store.User { id, username: name })?
+}
+
+/// The same for someone who comes from another service. They need no password. An address that the service
+/// vouches for is theirs at once; any other, `email`, is sent a link.
+pub fn register_from(origin: blood_chat.store.Origin, username: str, password: Option<NewPassword>, recovery: NewRecovery, email: Option<str>) -> Session
+    needs { sql.Db, std.sys.Random, std.sys.Clock } fails { Refusal, sql.Error, std.os.Errno }
+{
+    let .Some(name) = clean_username(username) else { fail .BadUsername }
+    let asked: Option<str> = if email is .Some(e) { .Some(clean_email(e) ?? fail Refusal.BadEmail) } else { .None }
+    let kept: Option<blood_chat.store.Passwords> = if password is .Some(p) { .Some(p.checked()?) } else { .None }
+    // Looked up first, to say what is taken. This thread is the only one that adds accounts.
+    if blood_chat.store.has_user(name)? { fail .UsernameTaken }
+    if origin.address is .Some(a) && blood_chat.store.owner_of(a)?.is_some() { fail .EmailTaken }
+    let id = blood_chat.store.add_account(name, kept, recovery.checked()?, asked, now_ms(), .Some(origin.clone()))?
+    open_session(blood_chat.store.User { id, username: name })?
+}
+
+/// A session for whoever another service says it is, if they have an account.
+pub fn login_from(provider: str, subject: str) -> Option<Session> needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno } {
+    if blood_chat.store.known_at(provider, subject)? is .Some(user) { .Some(open_session(user.clone())?) } else { .None }
 }
 
 pub fn login(typed: str, secret: str) -> (Session, SealedKey)
@@ -394,6 +414,14 @@ priv fn open_session(move user: blood_chat.store.User) -> Session
     blood_chat.store.add_session(token_hash(token), user.id, now + SESSION_SECONDS.to_i64() * 1000)?
     Session { user, token }
 }
+
+/// Takes a service away from an account again, and ends the other sessions. `token` is the one that asked.
+pub fn disconnect(user_id: i64, provider: str, token: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    blood_chat.store.disconnect(user_id, provider, token_hash(token), now_ms())?
+}
+
+/// 32 random bytes in hex.
+pub fn random_text() -> str needs { std.sys.Random } fails { std.os.Errno } { std.enc.hex_str(std.sys.Random.bytes(TOKEN_LEN)?.view_of()) }
 
 priv fn token_hash(token: str) -> Vec<u8> { std.slice.to_vec(std.crypto.sha256(token)) }
 

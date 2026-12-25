@@ -1,0 +1,11 @@
+# Leads the chat server to Google, for logging in with it. The server speaks plain HTTP and only to this
+# machine, and Caddy makes the secure connection and checks Google's certificate.
+# Below 1024, so that no ordinary program can take the port while Caddy is down, and be given our secret.
+http://127.0.0.1:83 {
+	bind 127.0.0.1
+	reverse_proxy https://oauth2.googleapis.com {
+		# Google answers to this name only.
+		header_up Host oauth2.googleapis.com
+		header_up -X-Forwarded-*
+	}
+}

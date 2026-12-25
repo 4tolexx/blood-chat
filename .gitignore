@@ -8,6 +8,7 @@
 *.obj
 /blood_chat
 /smtp-password
+/google-secret
 *.db
 *.db-wal
 *.db-shm

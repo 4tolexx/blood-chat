@@ -173,9 +173,12 @@ priv fn words(m: blood_chat.store.Mail, site: str, link: str) -> (str, str) {
         else if kind == blood_chat.store.RECOVERY_CHANGED { "Your account \"$name\" has a new recovery key. The old one stopped working." }
         else if kind == blood_chat.store.RECOVERED { "The recovery key of your account \"$name\" was used to set a new password. The account has a new recovery key, and every browser was logged out." }
         else if kind == blood_chat.store.WAS_RESET { "A link sent to this address was used to set a new password for your account \"$name\". The account has a new recovery key, and every browser was logged out." }
+        else if kind == blood_chat.store.CONNECTED { "Your account \"$name\" was connected to a Google account, which can log in to it from now on." }
+        else if kind == blood_chat.store.DISCONNECTED { "Your account \"$name\" was disconnected from a Google account, which can't log in to it any more." }
         else { "This email address no longer belongs to your account \"$name\"." }
     // Someone whose address was taken off can't be helped by a link to it.
     let help = if kind == blood_chat.store.ADDRESS_GONE { "set a new password with your recovery key, and then your address under \"Account\"" }
+        else if kind == blood_chat.store.CONNECTED { "choose \"Forgot your password?\" there and set a new password at once, and then disconnect Google under \"Account\"" }
         else { "choose \"Forgot your password?\" there and set a new password at once" }
     ("Your Blood chat account was changed", """
         $what

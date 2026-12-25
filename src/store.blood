@@ -144,6 +144,19 @@ priv const EMAIL: str = """
 /// The address that someone has asked to confirm and hasn't yet, so that they can see it and ask again.
 priv const ASKED: str = "CREATE TABLE asked_emails (user_id INTEGER PRIMARY KEY REFERENCES users(id), address TEXT NOT NULL);"
 
+/// Who someone is at another service, such as Google. `subject` is the service's own name for them. It has
+/// one account here, and an account has one of each service.
+priv const IDENTITIES: str = """
+    CREATE TABLE identities (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        provider TEXT NOT NULL,
+        subject TEXT NOT NULL,
+        UNIQUE (subject, provider),
+        UNIQUE (user_id, provider)
+    );
+    """
+
 /// Emails with a link that does something. The rest only tell about a change that was made.
 pub const CONFIRM: str = "confirm"
 pub const RESET: str = "reset"
@@ -153,6 +166,8 @@ pub const RECOVERY_CHANGED: str = "recovery key changed"
 pub const RECOVERED: str = "recovered"
 pub const WAS_RESET: str = "was reset"
 pub const ADDRESS_GONE: str = "address gone"
+pub const CONNECTED: str = "connected"
+pub const DISCONNECTED: str = "disconnected"
 
 /// What someone may write to a person who has never written to them.
 priv const MAX_UNANSWERED: i64 = 5
@@ -220,6 +235,7 @@ priv fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 6, name: "strangers", up: STRANGERS },
         sql.Migration { version: 7, name: "email", up: EMAIL },
         sql.Migration { version: 8, name: "asked emails", up: ASKED },
+        sql.Migration { version: 9, name: "identities", up: IDENTITIES },
     ]
 }
 
@@ -237,18 +253,77 @@ pub fn server_secret(name: str, fresh: Vec<u8>) -> Vec<u8> needs { sql.Db } fail
     sql"SELECT value FROM server_secrets WHERE name = $name".scalar<Vec<u8>>()?
 }
 
-/// Adds an account and answers its id. Fails `UniqueViolation` when the name is taken. `address` is sent a
-/// link to confirm it, and doesn't count before.
-pub fn add_account(username: str, password: Passwords, recovery: Recovery, address: Option<str>, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+/// Where someone comes from who signs up through another service. `address` is one that the service has
+/// vouched for, so it is confirmed from the start.
+@derive(Eq, Show)
+pub struct Origin {
+    pub provider: str
+    pub subject: str
+    pub address: Option<str>
+}
+
+/// Adds an account and answers its id. Fails `UniqueViolation` when the name is taken, or when something
+/// about `origin` already belongs to someone. `address` is sent a link to confirm it, and doesn't count
+/// before. Without a password, `origin` is what logs them in.
+pub fn add_account(username: str, password: Option<Passwords>, recovery: Recovery, address: Option<str>, now_ms: i64, origin: Option<Origin> = .None) -> i64 needs { sql.Db } fails { sql.Error } {
     sql.tx_write({ mut t =>
         provide { sql.InTx(t.id()) } {
             let id = sql"INSERT INTO users(username, created_at) VALUES($username, $now_ms) RETURNING id".scalar<i64>()?
-            put_password(id, password)?
+            if password is .Some(p) { put_password(id, p)? }
             put_recovery(id, recovery)?
             if address is .Some(a) { put_asked(id, a)?; queue_mail(CONFIRM, id, a, now_ms)? }
+            if origin is .Some(o) {
+                put_identity(id, o.provider, o.subject)?
+                if o.address is .Some(a) { let _ = sql"INSERT INTO emails(user_id, address) VALUES($id, $a)".exec()? }
+            }
             id
         }
     })?
+}
+
+// Other services.
+
+/// Whose account belongs to `subject` at `provider`.
+pub fn known_at(provider: str, subject: str) -> Option<User> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT u.id, u.username FROM identities i JOIN users u ON u.id = i.user_id WHERE i.subject = $subject AND i.provider = $provider".query_opt<User>()?
+}
+
+/// Whether the user can log in through `provider`.
+pub fn is_connected(user_id: i64, provider: str) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id FROM identities WHERE user_id = $user_id AND provider = $provider".scalar_opt<i64>()? is .Some(_)
+}
+
+priv fn put_identity(user_id: i64, provider: str, subject: str) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO identities(user_id, provider, subject) VALUES($user_id, $provider, $subject)".exec()?
+}
+
+/// Lets the user log in through `provider` too, and tells them. Fails `UniqueViolation` when `subject`
+/// has another account, or the user someone else there.
+pub fn connect(user_id: i64, provider: str, subject: str, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } {
+            put_identity(user_id, provider, subject)?
+            tell_owner(CONNECTED, user_id, now_ms)?
+        }
+    })?
+}
+
+/// The opposite of `connect`. It ends every session but the one behind `keep`, because any of them can have
+/// come through `provider`. Answers false when there was nothing to disconnect.
+pub fn disconnect(user_id: i64, provider: str, keep: Vec<u8>, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } {
+            let .Some(id) = sql"SELECT id FROM identities WHERE user_id = $user_id AND provider = $provider".scalar_opt<i64>()? else { return false }
+            let _ = sql"DELETE FROM identities WHERE id = $id".exec()?
+            for s in sessions_of(user_id)? { if s.token_hash != keep { remove_session_row(s.id)? } }
+            tell_owner(DISCONNECTED, user_id, now_ms)?
+            true
+        }
+    })?
+}
+
+pub fn has_password(user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT user_id FROM passwords WHERE user_id = $user_id".scalar_opt<i64>()? is .Some(_)
 }
 
 pub fn has_user(username: str) -> bool needs { sql.Db } fails { sql.Error } {
