@@ -122,11 +122,12 @@ Only the hub thread touches live connections, so nothing needs a lock. It collec
 ./check.sh            # every check, under a minute. Needs Node 22 and Chrome
 ```
 
-It runs five kinds:
+There are six kinds:
 
 - **Unit tests** in `src/*_tests.blood`: `blood test`.
 - **Models** in `src/*_model_tests.blood`. They describe the rules for delivery and for status, try every order of events in a small setup, and check that the real hub does the same.
 - **`conformance/run.mjs`** talks to a running server and knows only `PROTOCOL.md`, so it can test a server in any language.
+- **`conformance/autobahn/run.mjs`** runs the Autobahn test suite against the server's WebSocket code, in 20 seconds. It isn't part of `check.sh`, because it needs Docker and an image of 1 GB: `docker pull crossbario/autobahn-testsuite`.
 - **`client-crypto/test.mjs`** checks `web/keys.js` against a second implementation. With the same Rust version, `client-crypto/build.sh --check` also makes sure that `web/argon2id.wasm` is what its source builds.
 - **`browser/run.mjs`** drives the page in Chrome, with two people.
 

@@ -1,0 +1,111 @@
+/// Sends every message back, over the chat server's own connection code: `ws_conn.blood` and
+/// `hub_loop.blood`. For the Autobahn test suite only, so it asks nobody who they are.
+/// `run.sh` builds it, and it isn't part of the server.
+namespace blood_chat
+
+priv const ROUTE_WS: u32 = 0
+
+/// The suite sends far more in a second than a person.
+priv const LIMITS: blood_chat.hub.Limits = blood_chat.hub.Limits { per_second: 1_000_000, burst: 1_000_000 }
+priv const FOREVER: blood_chat.hub.Ending = blood_chat.hub.Ending { after_ns: 1_000_000_000_000_000, code: 1001 }
+
+priv layer Echo: blood_chat.hub.App {
+    fn turn(events: Vec<blood_chat.hub.Event>) -> Vec<blood_chat.hub.Send> {
+        let out: Vec<blood_chat.hub.Send> = []
+        for ev in events { if ev is .Text { conn, body } { out.push(blood_chat.hub.Send { to: [conn], text: body.clone() }) } }
+        out
+    }
+}
+
+priv layer Door(inbox: std.sync.Channel<blood_chat.hub.Mail>, bell: std.sys.Waker): http.StreamApp needs { std.sys.Net } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/", ROUTE_WS, http.RoutePolicy { route_kind: .Upgrade })?
+    }
+
+    fn check_head(req: http.Request) -> http.HeadVerdict { http.HeadVerdict.for_head(req.head) }
+
+    fn handle(_id: http.ConnId, mut req: http.Request, date: [u8], close: bool, mut tx: std.bytes.Bytes) -> http.StreamAction {
+        if http.write_websocket_upgrade(mut tx, req.header("Sec-WebSocket-Key") ?? "", "", date) { return .UpgradeDetach }
+        http.write_response(mut tx, http.Response.ok("a WebSocket, please\n"), date, close, .Full)
+        .Respond
+    }
+
+    fn on_stream_close(_id: http.ConnId, _reason: http.StreamCloseReason) {}
+
+    fn on_upgrade_detach(move detached: http.DetachedConn) {
+        let (fd, buffered) = detached.into_fd()
+        let conn = blood_chat.hub.NewConn.new(move fd, move buffered, 1, 1, FOREVER)
+        match move inbox.try_send(blood_chat.hub.Mail.adopt(move conn)) {
+            .Ok(_) => bell.wake()
+            .Err(refused) => match move refused {
+                .Full(m) => blood_chat.hub.Mail.discard(move m)
+                .Closed(m) => blood_chat.hub.Mail.discard(move m)
+            }
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        try {
+            serve()?
+            0
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("error: ${std.text.show(std.sys.io(kind, path))}")
+                1
+            }
+        }
+    }
+}
+
+/// The same two threads as the server's `serve`, without a database.
+priv fn serve() needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = http.listen_on(http.LOOPBACK, 0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let signals = std.sys.Signals.open([.Int, .Term])?
+    defer { signals.close() ?? () }
+    let poller = std.sys.Poll.open()?
+    let bell = poller.waker(std.sys.WAKE_TOKEN)?
+    defer std.sys.Waker.release(move bell)
+    let handover = std.sync.Channel.new<std.sys.Poller>(1)
+    defer std.sync.Channel.release(move handover)
+    let _ = handover.try_send(move poller)
+    let inbox = std.sync.Channel.new<blood_chat.hub.Mail>(64)
+    defer inbox.close_drain { move m => blood_chat.hub.Mail.discard(move m) }
+    provide { Door(inbox, bell) } {
+        let router = http.compile_stream_app() catch {
+            err => fail std.sys.io(.Invalid, "routes: ${std.text.show(err)}")
+        }
+        scope {
+            let hub = fork { run_hub(handover, inbox)? }
+            let served = try { serve_http(listener, signals, router)? }
+            inbox.close()
+            bell.wake()
+            let finished = hub.join()
+            served?
+            finished?
+        }
+    }
+}
+
+priv fn run_hub(handover: std.sync.Channel<std.sys.Poller>, inbox: std.sync.Channel<blood_chat.hub.Mail>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError }
+{
+    let .Ok(poller) = move handover.try_recv() else { return }
+    provide { Echo } { blood_chat.hub.run(move poller, inbox, LIMITS)? }
+}
+
+priv fn serve_http(listener: std.os.Fd, signals: std.sys.SignalWatcher, router: http.Router)
+    needs { http.StreamApp, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let options = http.ServeOptions { config: http.Config { idle_ms: 20_000 }, tick_ms: .Some(1000), drain_ms: 2000 }
+    let (cycle, reactor, transport) = http.SignalCycle.open(listener, signals, options)?
+    defer { cycle.close(mut reactor); reactor.close_sockets(transport) }
+    std.sys.Stdio.write_out("listening on http://127.0.0.1:${std.sys.Net.local_port(listener)?}\n")?
+    while !reactor.is_drained() {
+        let now = cycle.begin(mut reactor, mut transport, signals)?
+        reactor.dispatch_stream_service_sockets(transport, router, now)?
+        if cycle.due(reactor, now.ms) is .Some(_) { cycle.end(mut reactor, mut transport, now, .Continue) }
+    }
+}
