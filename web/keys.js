@@ -105,11 +105,18 @@ export async function unseal({ key_version: version, sealed_key }, { kind, unloc
   } catch { throw new BadServer("the sealed key doesn't open"); }
 }
 
-/** A new password for `username`, ready for the server. */
+/** A new password for `username`, ready for the server, with its part for logging in by email. */
 export async function passwordFor(password, accountKey, username, version) {
-  const settings = { salt: hex(random(16)), memory_kib: MEMORY_KIB, passes: PASSES };
-  const got = await fromPassword(password, settings);
-  return { ...settings, secret: got.secret, sealed_key: await seal(accountKey, got, username, version) };
+  const got = await half(password, accountKey, username, version);
+  return { ...got, memory_kib: MEMORY_KIB, passes: PASSES, by_email: await half(password, accountKey, username, version) };
+}
+
+/** The part of a password for one way of logging in. Each has a salt of its own, or the server's answer for
+    an email address would show whose it is. */
+export async function half(password, accountKey, username, version) {
+  const salt = hex(random(16));
+  const got = await fromPassword(password, { salt, memory_kib: MEMORY_KIB, passes: PASSES });
+  return { salt, secret: got.secret, sealed_key: await seal(accountKey, got, username, version) };
 }
 
 /** The same for a recovery key. */

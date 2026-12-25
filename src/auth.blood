@@ -1,4 +1,4 @@
-/// Accounts and sessions. The browser turns a password into two things: a secret for logging in, and a
+/// Accounts, sessions and links in emails. The browser turns a password into two things: a secret for logging in, and a
 /// key that opens the account key. We see the first and keep its hash, and never see the second.
 /// PROTOCOL.md has the recipe. A stolen database holds no password, no secret and no session token.
 namespace blood_chat.auth
@@ -21,6 +21,11 @@ priv const SEALED_LEN: u64 = 60
 priv const TOKEN_LEN: u64 = 32
 priv const NONCE_LEN: u64 = 16
 
+/// The longest address that email allows, and the longest part before its `@`.
+priv const MAX_EMAIL: u64 = 254
+priv const MAX_LOCAL: u64 = 64
+priv const LINK_MS: i64 = 1_800_000 // 30 minutes
+
 pub const SESSION_SECONDS: u64 = 2_592_000 // 30 days
 pub const DEVICE_SECONDS: u64 = 31_536_000 // a year
 
@@ -35,6 +40,11 @@ pub enum Refusal {
     WrongLogin
     /// The same about a name and a recovery key.
     WrongRecovery
+    BadEmail
+    /// Someone else confirmed the address first. Said only to whoever has a link that was sent there.
+    EmailTaken
+    /// A link that was used, ran out, was taken back or never existed. We don't say which.
+    BadLink
 }
 
 /// A new password as a client sends it. Bytes are in hex.
@@ -43,6 +53,17 @@ pub struct NewPassword {
     pub salt: str
     pub memory_kib: i64
     pub passes: i64
+    pub secret: str
+    pub sealed_key: str
+    /// The same password once more, for logging in with an email address. Its own salt keeps anyone from
+    /// seeing which username an address belongs to.
+    pub by_email: Option<ByEmail>
+}
+
+/// It takes as much memory and as many passes as the one it comes with, or as a new password has to.
+@derive(std.Json)
+pub struct ByEmail {
+    pub salt: str
     pub secret: str
     pub sealed_key: str
 }
@@ -87,50 +108,102 @@ pub fn clean_username(raw: str) -> Option<str> {
     (try out.to_str()).ok()
 }
 
+/// Lowercases an email address and checks it. Only plain ones pass: no quotes, spaces or line ends that
+/// could change the meaning of a command or a header, and nothing outside ASCII, where two letters that
+/// look alike could make one address pass for another.
+pub fn clean_email(raw: str) -> Option<str> {
+    if raw.len() > MAX_EMAIL { return .None }
+    let parts = raw.split("@")
+    if parts.len() != 2 { return .None }
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    for i in 0..raw.len() {
+        let c = raw.byte(i)
+        out.push_byte(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+    }
+    if parts[0].len() > MAX_LOCAL { return .None }
+    for word in parts[0].split(".") { if !made_of(word, "!#$$%&'*+-/=?^_`{|}~") { return .None } }
+    let labels = parts[1].split(".")
+    if labels.len() < 2 { return .None }
+    for l in labels { if l.len() > 63 || l.starts_with("-") || l.ends_with("-") || !made_of(l, "-") { return .None } }
+    // An IP address is not a domain.
+    let last = labels[labels.len() - 1]
+    if last.byte(0) >= '0' && last.byte(0) <= '9' { return .None }
+    (try out.to_str()).ok()
+}
+
+/// Whether `text` is something, and only letters, digits and characters of `others`.
+priv fn made_of(text: str, others: str) -> bool {
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        let plain = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+        if !plain && !std.bytes.of_str(others).contains(c) { return false }
+    }
+    text.len() > 0
+}
+
+/// A username or an email address as someone typed it, made clean, or "" when it is neither.
+pub fn clean_name(typed: str) -> str { clean_username(typed) ?? clean_email(typed) ?? "" }
+
+priv fn is_email(name: str) -> bool { name.contains("@") }
+
+/// The username behind a username or a confirmed address. For a username, whether anyone has it isn't
+/// checked. "" is nobody.
+pub fn username_of(typed: str) -> str needs { sql.Db } fails { sql.Error } {
+    let name = clean_name(typed)
+    if !is_email(name) { return name }
+    if blood_chat.store.owner_of(name)? is .Some(user) { user.username.clone() } else { "" }
+}
+
 /// Fails when `username` can't be registered.
 pub fn check_free(username: str) needs { sql.Db } fails { Refusal, sql.Error } {
     let .Some(name) = clean_username(username) else { fail .BadUsername }
     if blood_chat.store.has_user(name)? { fail .UsernameTaken }
 }
 
-/// How to turn a password for `username` into its login secret. A name nobody has gets a salt too, and
-/// the same one each time, so the answer doesn't tell who has an account.
-pub fn settings(username: str) -> Settings needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
-    let name = clean_username(username) ?? username.clone()
+/// How to turn a password for `typed`, a username or an address, into its login secret. A name nobody has
+/// gets a salt too, and the same one each time, so the answer doesn't tell who has an account.
+pub fn settings(typed: str) -> Settings needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let clean = clean_name(typed)
+    let name = if clean == "" { typed.clone() } else { clean }
     let key = blood_chat.store.server_secret("made-up salts", std.sys.Random.bytes(HASH_LEN)?)?
     let mac = std.crypto.HmacSha256.new(key)
     mac.update(name)
     let made_up = mac.finish()
-    if blood_chat.store.password_of(name)? is .Some(p) {
+    if password_for(name)? is .Some(p) {
         return Settings { salt: std.enc.hex_str(p.salt), memory_kib: p.memory_kib, passes: p.passes }
     }
     Settings { salt: std.enc.hex_str(made_up[..SALT_LEN]), memory_kib: MEMORY_KIB, passes: PASSES }
 }
 
-pub fn register(username: str, password: NewPassword, recovery: NewRecovery) -> Session
+priv fn password_for(name: str) -> Option<blood_chat.store.PasswordRow> needs { sql.Db } fails { sql.Error } {
+    if is_email(name) { blood_chat.store.password_by_email(name)? } else { blood_chat.store.password_of(name)? }
+}
+
+/// `email` is sent a link to confirm it. Whether someone has it already isn't said here: its owner is told.
+pub fn register(username: str, password: NewPassword, recovery: NewRecovery, email: Option<str>) -> Session
     needs { sql.Db, std.sys.Random, std.sys.Clock } fails { Refusal, sql.Error, std.os.Errno }
 {
     let .Some(name) = clean_username(username) else { fail .BadUsername }
-    let id = blood_chat.store.add_account(name, password.checked()?, recovery.checked()?, now_ms()) catch {
+    let address: Option<str> = if email is .Some(e) { .Some(clean_email(e) ?? fail Refusal.BadEmail) } else { .None }
+    let id = blood_chat.store.add_account(name, password.checked()?, recovery.checked()?, address, now_ms()) catch {
         sql.Error.UniqueViolation => fail Refusal.UsernameTaken
         _ => ?
     }
     open_session(blood_chat.store.User { id, username: name })?
 }
 
-pub fn login(username: str, secret: str) -> (Session, SealedKey)
+pub fn login(typed: str, secret: str) -> (Session, SealedKey)
     needs { sql.Db, std.sys.Random, std.sys.Clock } fails { Refusal, sql.Error, std.os.Errno }
 {
-    let name = clean_username(username) ?? ""
-    let (user_id, key) = check_password(name, secret)?
-    (open_session(blood_chat.store.User { id: user_id, username: name })?, key)
+    let (user, key) = check_password(typed, secret)?
+    (open_session(user)?, key)
 }
 
-/// The account behind a name and a password's login secret, or `WrongLogin`.
-pub fn check_password(name: str, secret: str) -> (i64, SealedKey) needs { sql.Db } fails { Refusal, sql.Error } {
-    let .Some(p) = blood_chat.store.password_of(name)? else { fail .WrongLogin }
+/// The account behind a username or an address, and a password's login secret, or `WrongLogin`.
+pub fn check_password(typed: str, secret: str) -> (blood_chat.store.User, SealedKey) needs { sql.Db } fails { Refusal, sql.Error } {
+    let .Some(p) = password_for(clean_name(typed))? else { fail .WrongLogin }
     if !matches(secret, p.secret_hash) { fail .WrongLogin }
-    (p.user_id, SealedKey { key_version: p.key_version, sealed_key: std.enc.hex_str(p.sealed_key) })
+    (blood_chat.store.User { id: p.user_id, username: p.username }, SealedKey { key_version: p.key_version, sealed_key: std.enc.hex_str(p.sealed_key) })
 }
 
 /// The account behind a name and a recovery key's secret, or `WrongRecovery`.
@@ -142,20 +215,76 @@ pub fn check_recovery(username: str, secret: str) -> (blood_chat.store.User, Sea
 }
 
 /// Replaces the password and ends the other sessions. `token` is the one that asked.
-pub fn change_password(user_id: i64, password: NewPassword, token: str) needs { sql.Db } fails { Refusal, sql.Error } {
-    blood_chat.store.change_password(user_id, password.checked()?, token_hash(token))?
+pub fn change_password(user_id: i64, password: NewPassword, token: str) needs { sql.Db, std.sys.Clock } fails { Refusal, sql.Error } {
+    blood_chat.store.change_password(user_id, password.checked()?, token_hash(token), now_ms())?
 }
 
-pub fn change_recovery(user_id: i64, recovery: NewRecovery) needs { sql.Db } fails { Refusal, sql.Error } {
-    blood_chat.store.put_recovery(user_id, recovery.checked()?)?
+pub fn change_recovery(user_id: i64, recovery: NewRecovery) needs { sql.Db, std.sys.Clock } fails { Refusal, sql.Error } {
+    blood_chat.store.change_recovery(user_id, recovery.checked()?, now_ms())?
 }
 
 /// Replaces the password and the recovery key, ends every session, and opens a new one.
-pub fn recover(move user: blood_chat.store.User, password: NewPassword, recovery: NewRecovery) -> Session
+/// Both hold the account key of `key_version`, which didn't change.
+pub fn recover(move user: blood_chat.store.User, key_version: i64, password: NewPassword, recovery: NewRecovery) -> Session
     needs { sql.Db, std.sys.Random, std.sys.Clock } fails { Refusal, sql.Error, std.os.Errno }
 {
-    blood_chat.store.recover(user.id, password.checked()?, recovery.checked()?)?
+    blood_chat.store.recover(user.id, password.checked()?, recovery.checked()?, key_version, blood_chat.store.RECOVERED, now_ms())?
     open_session(move user)?
+}
+
+// Links in emails.
+
+/// A new token for a link of this `kind`, sent to `address`. We keep only its hash.
+pub fn new_link(kind: str, user_id: i64, address: str) -> str needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno } {
+    let token = std.enc.hex_str(std.sys.Random.bytes(TOKEN_LEN)?.view_of())
+    let now = now_ms()
+    blood_chat.store.add_link(kind, token_hash(token), user_id, address, now + LINK_MS, now)?
+    token
+}
+
+/// What a link is good for, without using it up. Everything but a link to confirm an address counts only
+/// while the address it went to is still the account's.
+pub fn check_link(kind: str, token: str) -> blood_chat.store.Link needs { sql.Db, std.sys.Clock } fails { Refusal, sql.Error } {
+    let .Some(l) = blood_chat.store.link(kind, token_hash(token), now_ms())? else { fail .BadLink }
+    if kind != blood_chat.store.CONFIRM && blood_chat.store.address_of(l.user_id)? != .Some(l.address.clone()) { fail .BadLink }
+    l
+}
+
+/// Asks to make `email` the address of someone who has just proved to know the password.
+pub fn ask_to_confirm(user_id: i64, email: str, by_email: Option<ByEmail>) needs { sql.Db, std.sys.Clock } fails { Refusal, sql.Error } {
+    let .Some(address) = clean_email(email) else { fail .BadEmail }
+    let password: Option<blood_chat.store.Password> = if by_email is .Some(b) { .Some(b.checked(MEMORY_KIB, PASSES)?) } else { .None }
+    blood_chat.store.ask_to_confirm(user_id, address, password, now_ms())?
+}
+
+pub fn confirm_email(token: str) -> blood_chat.store.User needs { sql.Db, std.sys.Clock } fails { Refusal, sql.Error } {
+    let l = check_link(blood_chat.store.CONFIRM, token)?
+    if !blood_chat.store.set_address(l.user_id, .Some(l.address.clone()), now_ms())? { fail .EmailTaken }
+    blood_chat.store.User { id: l.user_id, username: l.username }
+}
+
+pub fn remove_email(user_id: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let _ = blood_chat.store.set_address(user_id, .None, now_ms())?
+}
+
+/// A new password and recovery key for whoever has a link to reset them. They hold the account key of
+/// `key_version`: the old one if the browser still had it, or a new one, numbered one higher.
+pub fn reset(l: blood_chat.store.Link, key_version: i64, password: NewPassword, recovery: NewRecovery) -> Session
+    needs { sql.Db, std.sys.Random, std.sys.Clock } fails { Refusal, sql.Error, std.os.Errno }
+{
+    if !can_follow(key_version, l.key_version) { fail .BadKeys }
+    blood_chat.store.recover(l.user_id, password.checked()?, recovery.checked()?, key_version, blood_chat.store.WAS_RESET, now_ms())?
+    open_session(blood_chat.store.User { id: l.user_id, username: l.username.clone() })?
+}
+
+/// Whether the version of an account key after a reset is right for the one before.
+pub fn can_follow(key_version: i64, before: i64) -> bool { key_version == before || (key_version > before && key_version - before == 1) }
+
+/// Uses up a link that lets a browser try the password again, and answers whose account it is for.
+pub fn open_device_link(token: str) -> str needs { sql.Db, std.sys.Clock } fails { Refusal, sql.Error } {
+    let l = check_link(blood_chat.store.DEVICE, token)?
+    blood_chat.store.remove_link(token_hash(token))?
+    l.username
 }
 
 /// A mark for a device on which someone has just proved to be `name`: a random number, a dot, and our
@@ -209,14 +338,29 @@ pub fn logout(token: str) needs { sql.Db } fails { sql.Error } {
     blood_chat.store.remove_session(token_hash(token))?
 }
 
-pub fn NewPassword.checked(p: NewPassword) -> blood_chat.store.Password fails { Refusal } {
+pub fn NewPassword.checked(p: NewPassword) -> blood_chat.store.Passwords fails { Refusal } {
     if p.memory_kib < MEMORY_KIB || p.memory_kib > MAX_MEMORY_KIB || p.passes < PASSES || p.passes > MAX_PASSES { fail .BadKeys }
+    blood_chat.store.Passwords {
+        by_name: kept(p.salt, p.secret, p.sealed_key, p.memory_kib, p.passes)?,
+        by_email: if p.by_email is .Some(b) {
+            // With one salt for both, the address would give the username away.
+            if b.salt == p.salt { fail .BadKeys }
+            .Some(b.checked(p.memory_kib, p.passes)?)
+        } else { .None },
+    }
+}
+
+priv fn ByEmail.checked(b: ByEmail, memory_kib: i64, passes: i64) -> blood_chat.store.Password fails { Refusal } {
+    kept(b.salt, b.secret, b.sealed_key, memory_kib, passes)?
+}
+
+priv fn kept(salt: str, secret: str, sealed_key: str, memory_kib: i64, passes: i64) -> blood_chat.store.Password fails { Refusal } {
     blood_chat.store.Password {
-        salt: exactly(SALT_LEN, p.salt)?,
-        memory_kib: p.memory_kib,
-        passes: p.passes,
-        secret_hash: secret_hash(exactly(SECRET_LEN, p.secret)?),
-        sealed_key: exactly(SEALED_LEN, p.sealed_key)?,
+        salt: exactly(SALT_LEN, salt)?,
+        memory_kib,
+        passes,
+        secret_hash: secret_hash(exactly(SECRET_LEN, secret)?),
+        sealed_key: exactly(SEALED_LEN, sealed_key)?,
     }
 }
 

@@ -34,6 +34,7 @@ test "replies have the documented shape" {
     assert Reply.Typing { sender: "ada" }.encode() == "{\"type\":\"typing\",\"from\":\"ada\"}"
     assert Reply.Read { reader: "ben", sender: "ada", up_to: 7 }.encode() == "{\"type\":\"read\",\"by\":\"ben\",\"from\":\"ada\",\"up_to\":7}"
     assert Reply.Presence { user: "ada", online: false }.encode() == "{\"type\":\"presence\",\"user\":\"ada\",\"online\":false}"
+    assert Reply.Account { changed: "email" }.encode() == "{\"type\":\"account\",\"changed\":\"email\"}"
     assert refusal(TRY_AGAIN, "a1").encode() == "{\"type\":\"error\",\"code\":\"try_again\",\"client_id\":\"a1\"}"
     assert refusal(BAD_MESSAGE, "").encode() == "{\"type\":\"error\",\"code\":\"bad_message\"}"
 }

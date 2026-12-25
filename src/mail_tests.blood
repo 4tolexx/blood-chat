@@ -1,0 +1,162 @@
+namespace blood_chat.mail
+
+priv const SITE: str = "https://chat.example.com"
+priv const HOUR_S: i64 = 3600
+
+/// One round, and the letters it handed over.
+priv struct Round {
+    letters: Vec<blood_chat.smtp.Letter>
+    trouble: Option<str>
+}
+
+/// A round after the letters in `done` came back.
+priv fn round(mut o: Office, asks: Vec<Ask>, done: Vec<blood_chat.smtp.Receipt>) -> Round needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let letters = std.sync.Channel.unbounded<blood_chat.smtp.Letter>()
+    defer std.sync.Channel.release(move letters)
+    let receipts = std.sync.Channel.unbounded<blood_chat.smtp.Receipt>()
+    defer std.sync.Channel.release(move receipts)
+    for r in done { let _ = receipts.try_send(r.clone()) }
+    let trouble = o.turn(asks, letters, receipts)?
+    let out: Vec<blood_chat.smtp.Letter> = []
+    while move letters.try_recv() is .Ok(l) { out.push(l) }
+    Round { letters: out, trouble }
+}
+
+priv fn done(l: blood_chat.smtp.Letter, outcome: blood_chat.smtp.Outcome) -> blood_chat.smtp.Receipt { blood_chat.smtp.Receipt { id: l.id, outcome: outcome.clone() } }
+
+priv fn ask(kind: str, name: str) -> Ask { Ask { kind: kind.clone(), name: name.clone() } }
+
+/// Ada with a confirmed address, Ben without one.
+priv fn ada_and_ben() -> Office needs { sql.Db } fails { sql.Error, ratelimit.Error } {
+    blood_chat.store.migrate()?
+    let half = blood_chat.store.Password { salt: [1], memory_kib: 1, passes: 1, secret_hash: [1], sealed_key: [1] }
+    for name in ["ada", "ben"] {
+        let _ = blood_chat.store.add_account(name, blood_chat.store.Passwords { by_name: half.clone(), by_email: .None }, blood_chat.store.Recovery { secret_hash: [1], sealed_key: [1] }, .None, 0)?
+    }
+    let _ = blood_chat.store.set_address(1, .Some("ada@x.org"), 0)?
+    Office.new(SITE, "chat@example.com")?
+}
+
+priv fn waiting() -> i64 needs { sql.Db } fails { sql.Error } { sql.scalar<i64>("SELECT count(*) FROM mail_queue", [])? }
+
+/// The token in the link of a letter.
+priv fn token(l: blood_chat.smtp.Letter, kind: str) -> str fails { std.NotFound } {
+    let start = "$SITE/#$kind="
+    let at = l.text.find(start)? + start.len()
+    l.text[at..at + 64].clone()
+}
+
+test "a link that was asked for goes out with a token that works, and only to a confirmed address" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        let office = ada_and_ben()?
+        let sent = round(mut office, [ask(blood_chat.store.RESET, "ada"), ask(blood_chat.store.DEVICE, "ada@x.org"), ask(blood_chat.store.RESET, "ben"), ask(blood_chat.store.RESET, "nobody"), ask(blood_chat.store.RESET, "no@x.org")], [])?
+        assert sent.letters.len() == 2 && sent.trouble is .None
+        for l in sent.letters { assert l.to == "ada@x.org" && l.sender == "chat@example.com" }
+        assert blood_chat.auth.check_link(blood_chat.store.RESET, token(sent.letters[0], "reset")?)?.username == "ada"
+        assert blood_chat.auth.open_device_link(token(sent.letters[1], "device")?)? == "ada"
+        let text = sent.letters[0].text
+        assert text.starts_with("From: Blood chat <chat@example.com>\nTo: <ada@x.org>\nSubject: Set a new password\nDate: ") && text.contains("\n\nSomeone, probably you, asked for a new password for your account \"ada\"")
+        for i in 0..text.len() { assert text.byte(i) == '\n' || (text.byte(i) >= ' ' && text.byte(i) <= '~') }
+        // The queue holds nothing secret: the token is made as the letter goes out.
+        let _ = round(mut office, [], [done(sent.letters[0], .Sent), done(sent.letters[1], .Sent)])?
+        assert waiting()? == 0
+    }
+}
+
+test "a slow service gets each email once" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        let office = ada_and_ben()?
+        let first = round(mut office, [ask(blood_chat.store.RESET, "ada")], [])?.letters
+        assert first.len() == 1
+        for _ in 0..5 {
+            std.sys.Clock.TestControl.advance(std.time.seconds(1))
+            assert round(mut office, [], [])?.letters.len() == 0
+        }
+        // Another one waits for it, and then goes.
+        assert round(mut office, [ask(blood_chat.store.DEVICE, "ada")], [])?.letters.len() == 0
+        let second = round(mut office, [], [done(first[0], .Sent)])?.letters
+        assert second.len() == 1 && second[0].text.contains("/#device=")
+        assert waiting()? == 1
+    }
+}
+
+test "strangers get someone three links an hour of each kind, however long they go on" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        let office = ada_and_ben()?
+        let last: Vec<blood_chat.smtp.Receipt> = []
+        let sent: u64 = 0
+        for i in 0..60 {
+            let r = round(mut office, [ask(blood_chat.store.RESET, if i % 2 == 0 { "ada" } else { "ada@x.org" }), ask(blood_chat.store.RESET, "ada")], last)?
+            // What is over the limit doesn't even wait.
+            assert waiting()? <= 3
+            last = [done(l, .Sent) for l in r.letters]
+            sent += r.letters.len()
+        }
+        assert sent == 3
+        assert round(mut office, [ask(blood_chat.store.DEVICE, "ada")], last)?.letters.len() == 1
+    }
+}
+
+test "an email that couldn't go out is tried again with a new token, and after a day it is given up" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        let office = ada_and_ben()?
+        let first = round(mut office, [ask(blood_chat.store.RESET, "ada")], [])?.letters
+        let held = round(mut office, [], [done(first[0], .Later("no connection"))])?
+        assert held.letters.len() == 0 && held.trouble == .Some("an email has to wait: no connection")
+        std.sys.Clock.TestControl.advance(std.time.seconds(59))
+        assert round(mut office, [], [])?.letters.len() == 0
+        std.sys.Clock.TestControl.advance(std.time.seconds(1))
+        let again = round(mut office, [], [])?.letters
+        assert again.len() == 1 && again[0].id == first[0].id && token(again[0], "reset")? != token(first[0], "reset")?
+        // Trying again doesn't count against the three an hour.
+        let last: Vec<blood_chat.smtp.Receipt> = [done(again[0], .Later("still nobody"))]
+        let tries: u64 = 2
+        let gave_up = false
+        // Each answer comes back an hour later here, so it goes out every other hour.
+        for _ in 0..30 {
+            let r = round(mut office, [], last)?
+            last = [done(l, .Later("still nobody")) for l in r.letters]
+            tries += r.letters.len()
+            if r.trouble == .Some("an email was given up after a day") { gave_up = true }
+            std.sys.Clock.TestControl.advance(std.time.seconds(HOUR_S))
+        }
+        assert gave_up && waiting()? == 0 && tries > 10
+    }
+}
+
+test "an address that can't get email is given up at once" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        let office = ada_and_ben()?
+        let first = round(mut office, [ask(blood_chat.store.RESET, "ada")], [])?.letters
+        let r = round(mut office, [], [done(first[0], .Refused("550 5.1.1 no such user"))])?
+        assert r.trouble == .Some("an email was given up: 550 5.1.1 no such user") && r.letters.len() == 0 && waiting()? == 0
+    }
+}
+
+test "someone else's address gets no link, and its owner is told" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        let office = ada_and_ben()?
+        blood_chat.store.ask_to_confirm(2, "ada@x.org", .None, blood_chat.auth.now_ms())?
+        blood_chat.store.ask_to_confirm(1, "ada@x.org", .None, blood_chat.auth.now_ms())?
+        let sent = round(mut office, [], [])?.letters
+        // Ada has it already, so her own question needs no email.
+        assert sent.len() == 1 && sent[0].to == "ada@x.org" && sent[0].text.contains("already in use")
+        assert sent[0].text.contains("for the account \"ben\"") && sent[0].text.contains("your account \"ada\"") && !sent[0].text.contains("#confirm=")
+        assert sql.scalar<i64>("SELECT count(*) FROM mail_tokens", [])? == 0
+    }
+}
+
+test "a link doesn't go out to an address that has changed since, but the news of the change does" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        let office = ada_and_ben()?
+        blood_chat.store.queue_mail(blood_chat.store.RESET, 1, "old@x.org", blood_chat.auth.now_ms())?
+        assert blood_chat.store.set_address(1, .Some("new@x.org"), blood_chat.auth.now_ms())?
+        blood_chat.store.queue_mail(blood_chat.store.RESET, 1, "old@x.org", blood_chat.auth.now_ms())?
+        let sent = round(mut office, [], [])?.letters
+        assert sent.len() == 1 && sent[0].to == "ada@x.org" && sent[0].text.contains("no longer belongs to your account \"ada\"")
+    }
+}
+
+test "a server without email is closed" {
+    assert !Office.new(SITE, "")?.is_open() && Office.new(SITE, "chat@example.com")?.is_open()
+}

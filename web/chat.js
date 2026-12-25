@@ -15,11 +15,13 @@ export class Chat {
   /**
    * `changed` runs after anything a person could see has changed. `ended` runs when the session is over
    * and gets the number of messages still unsent, which wait in this tab until `me` logs in here again.
+   * `account` runs when a way into the account was changed elsewhere, and gets which: "recovery" or "email".
    */
-  constructor(me, { changed, ended }) {
+  constructor(me, { changed, ended, account }) {
     this.me = me;
     this.changed = changed;
     this.ended = ended;
+    this.account = account;
     /** Name of the other person -> messages, oldest first, with those not yet stored at the end. */
     this.talks = new Map();
     this.connected = false;
@@ -212,6 +214,7 @@ export class Chat {
       case "read": this.moved(msg); break;
       case "presence": this.presence(msg); break;
       case "typing": this.startTyping(msg.from); break;
+      case "account": this.account(msg.changed); break;
       case "error": this.refused(msg); break;
     }
     if (this.socket && (this.syncing || this.outbox.size)) this.expectReply();

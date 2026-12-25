@@ -1,0 +1,199 @@
+/// The emails the app sends: what they say, when they go out, and what to do when one doesn't.
+///
+/// They wait in the database, so a restart loses none. A link gets its token only when its email goes out,
+/// so nothing that waits there is a secret, and its 30 minutes start then. If we stop between sending an
+/// email and noting it, it is sent once more.
+namespace blood_chat.mail
+
+/// Emails handed to the thread that sends them, at once.
+priv const BATCH: i64 = 10
+priv const MINUTE_MS: i64 = 60_000
+priv const HOUR_MS: i64 = 3_600_000
+/// After this long nobody waits for an email any more.
+priv const GIVE_UP_MS: i64 = 86_400_000
+/// Links to one address that it didn't have to ask for itself.
+priv const LINKS_AN_HOUR: u64 = 3
+priv const MAX_TRACKED: u64 = 10_000
+
+/// Someone asked for a link by typing a name. Whether anyone has that name is looked up later, so that how
+/// long the answer took doesn't tell.
+pub struct Ask {
+    pub kind: str
+    /// A clean username or address.
+    pub name: str
+}
+
+/// What the HTTP thread remembers about emails. Keep it out of an `Option`: `if x is .Some(o)` gives a copy
+/// of `o`, and what changes in there is lost.
+pub struct Office {
+    /// The address of the app, which the links start with.
+    priv site: str
+    priv sender: str
+    /// Links sent to each address, for each kind. Strangers can ask for them, so there is a limit, and
+    /// using up one kind leaves the others.
+    priv links: ratelimit.KeyedLimiter<str>
+    /// Letters handed over that have no receipt yet.
+    priv out: u64
+}
+
+/// Whether this server sends email at all. It doesn't without a `sender`.
+pub fn Office.is_open(o: Office) -> bool { o.sender != "" }
+
+pub fn Office.new(site: str, sender: str) -> Office fails { ratelimit.Error } {
+    let limit = ratelimit.KeyedConfig { rate: ratelimit.Rate.per_hour(LINKS_AN_HOUR), burst: LINKS_AN_HOUR, max_keys: MAX_TRACKED }
+    Office { site: site.clone(), sender: sender.clone(), links: ratelimit.KeyedLimiter.new<str>(limit)?, out: 0 }
+}
+
+/// One round: notes what became of the last letters, takes in what was asked for, and hands over what is
+/// due. Answers a line for the log when something went wrong.
+pub fn Office.turn(mut o: Office, asks: Vec<Ask>, letters: std.sync.Channel<blood_chat.smtp.Letter>, receipts: std.sync.Channel<blood_chat.smtp.Receipt>) -> Option<str>
+    needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno }
+{
+    let now = blood_chat.auth.now_ms()
+    let trouble: Option<str> = .None
+    while move receipts.try_recv() is .Ok(r) {
+        o.out -= 1
+        match r.outcome {
+            .Sent => blood_chat.store.remove_mail(r.id)?
+            .Refused(why) => {
+                trouble = .Some("an email was given up: $why")
+                blood_chat.store.remove_mail(r.id)?
+            }
+            .Later(why) => {
+                trouble = .Some("an email has to wait: $why")
+                blood_chat.store.postpone_mail(r.id, now, MINUTE_MS, HOUR_MS)?
+            }
+        }
+    }
+    for a in asks {
+        let .Some(user) = blood_chat.store.confirmed(a.name)? else { continue }
+        // Counted before it waits, or strangers could fill the queue and hold up everyone's emails.
+        if !o.may_send("${a.kind} ${user.address}", std.sys.Clock.now()) { continue }
+        blood_chat.store.queue_mail(a.kind, user.id, user.address, now)?
+    }
+    if o.out > 0 { return trouble }
+    for m in blood_chat.store.due_mail(now, BATCH)? {
+        if now - m.created_at > GIVE_UP_MS {
+            trouble = .Some("an email was given up after a day")
+            blood_chat.store.remove_mail(m.id)?
+            continue
+        }
+        let .Some(text) = o.write(m, now)? else {
+            blood_chat.store.remove_mail(m.id)?
+            continue
+        }
+        if letters.try_send(blood_chat.smtp.Letter { id: m.id, sender: o.sender.clone(), to: m.address.clone(), text }) is .Ok(_) { o.out += 1 }
+    }
+    trouble
+}
+
+/// The whole message, or `.None` if it shouldn't be sent after all.
+priv fn Office.write(mut o: Office, m: blood_chat.store.Mail, now_ms: i64) -> Option<str> needs { sql.Db, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let link = ""
+    let owner: Option<str> = .None
+    if blood_chat.store.has_link(m.kind) {
+        if m.kind == blood_chat.store.CONFIRM {
+            // The others were counted when they were asked for. A second try has been counted, too.
+            if m.tries == 0 && !o.may_send("${m.kind} ${m.address}", std.sys.Clock.now()) { return .None }
+            if blood_chat.store.owner_of(m.address)? is .Some(user) {
+                if user.id == m.user_id { return .None }
+                owner = .Some(user.username.clone())
+            }
+        } else if blood_chat.store.address_of(m.user_id)? != .Some(m.address.clone()) { return .None }
+        if owner is .None { link = "${o.site}/#${m.kind}=${blood_chat.auth.new_link(m.kind, m.user_id, m.address)?}" }
+    }
+    let said = if owner is .Some(name) { taken(m.username, name, o.site) } else { words(m, o.site, link) }
+    .Some(message(o.sender, m.address, said, now_ms)?)
+}
+
+/// Counts one more link. A full table is emptied, as in `blood_chat.web`.
+priv fn Office.may_send(mut o: Office, key: str, now_ns: u64) -> bool {
+    if (try o.links.allow(key, now_ns)) is .Ok(allowed) { return allowed }
+    o.links.clear()
+    o.links.allow(key, now_ns) ?? false
+}
+
+/// As an email's header has it.
+priv fn date(ms: i64) -> str {
+    std.time.format_civil(std.time.at_offset(std.time.Timestamp { ns: ms * 1_000_000 }, 0), "%a, %d %b %Y %H:%M:%S +0000")
+}
+
+/// The whole message, from its subject and text. It is plain ASCII, which every mail program shows as it is.
+priv fn message(sender: str, to: str, said: (str, str), now_ms: i64) -> str needs { std.sys.Random } fails { std.os.Errno } {
+    let (subject, body) = said
+    let host = sender.split("@")[1]
+    let id = std.enc.hex_str(std.sys.Random.bytes(16)?.view_of())
+    let date = date(now_ms)
+    "From: Blood chat <$sender>\nTo: <$to>\nSubject: $subject\nDate: $date\nMessage-ID: <$id@$host>\nAuto-Submitted: auto-generated\nMIME-Version: 1.0\nContent-Type: text/plain; charset=utf-8\nContent-Transfer-Encoding: 7bit\n\n$body"
+}
+
+priv const NOT_YOU: str = "If this wasn't you, ignore this email. Without the link nothing happens."
+
+/// Subject and text of an email.
+priv fn words(m: blood_chat.store.Mail, site: str, link: str) -> (str, str) {
+    let kind = m.kind
+    let name = m.username
+    let when = date(m.created_at)
+    if kind == blood_chat.store.CONFIRM {
+        return ("Confirm your email address", """
+            Someone, probably you, wants to use this address for the account "$name" on Blood chat.
+
+            Open this link within 30 minutes to confirm it:
+
+            $link
+
+            $NOT_YOU
+            """)
+    }
+    if kind == blood_chat.store.RESET {
+        return ("Set a new password", """
+            Someone, probably you, asked for a new password for your account "$name" on Blood chat.
+
+            Open this link within 30 minutes to set one. A browser in which you have used Blood chat is best:
+
+            $link
+
+            If you have your recovery key, use that instead of this link. It keeps everything as it was.
+
+            $NOT_YOU
+            """)
+    }
+    if kind == blood_chat.store.DEVICE {
+        return ("Log in to Blood chat again", """
+            Someone, probably you, had trouble logging in to your account "$name" on Blood chat: too many wrong passwords were tried, so it takes no more for now.
+
+            Open this link within 30 minutes, in the browser you want to use, and you can try yours there:
+
+            $link
+
+            The link doesn't log you in. You still need your password. $NOT_YOU
+            """)
+    }
+    let what = if kind == blood_chat.store.PASSWORD_CHANGED { "The password of your account \"$name\" was changed. Every other browser was logged out." }
+        else if kind == blood_chat.store.RECOVERY_CHANGED { "Your account \"$name\" has a new recovery key. The old one stopped working." }
+        else if kind == blood_chat.store.RECOVERED { "The recovery key of your account \"$name\" was used to set a new password. The account has a new recovery key, and every browser was logged out." }
+        else if kind == blood_chat.store.WAS_RESET { "A link sent to this address was used to set a new password for your account \"$name\". The account has a new recovery key, and every browser was logged out." }
+        else { "This email address no longer belongs to your account \"$name\"." }
+    // Someone whose address was taken off can't be helped by a link to it.
+    let help = if kind == blood_chat.store.ADDRESS_GONE { "set a new password with your recovery key, and then your address under \"Account\"" }
+        else { "choose \"Forgot your password?\" there and set a new password at once" }
+    ("Your Blood chat account was changed", """
+        $what
+
+        When: $when
+        Where: $site
+
+        If this was you, there is nothing to do. If it wasn't, $help.
+        """)
+}
+
+/// For an address that someone wants to use for the account `name`, and that already belongs to `owner`.
+priv fn taken(name: str, owner: str, site: str) -> (str, str) {
+    ("Your email address is already in use", """
+        Someone, probably you, wants to use this address for the account "$name" on Blood chat. It already belongs to your account "$owner", and an address can belong to one account only.
+
+        To log in, open $site and enter "$owner" or this address. To use the address for "$name", first remove it from "$owner" under "Account".
+
+        If this wasn't you, there is nothing to do.
+        """)
+}

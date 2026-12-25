@@ -3,7 +3,7 @@
 A person-to-person chat server and its web page, written in [Blood](https://github.com/anomalyco/blood), and an Android app. The server is one program with one SQLite file and needs no other services.
 
 - Accounts, one-to-one messages and saved history
-- The password never leaves the browser or the phone. A recovery key replaces a forgotten one
+- The password never leaves the browser or the phone. A recovery key replaces a forgotten one, or a link by email if the server has an email service
 - Messages arrive once and in order, also after a lost connection or a crash of the server
 - Online, writing and read, shared only between people who have both written to each other
 - Several devices for one person
@@ -29,6 +29,10 @@ They are environment variables.
 | `DATABASE` | `chat.db` | The SQLite file. Created when missing, readable by its owner only |
 | `WEB` | `web` | The folder with the page. Read once, at startup |
 | `ORIGIN` | | The address people use, such as `https://chat.example.com`. Without it, only `http://127.0.0.1:PORT` and `http://localhost:PORT` work |
+| `SMTP_PORT` | | The port on this machine that leads to an email service: see "Email". Without it, the server sends no email and the page doesn't speak of it |
+| `SMTP_USER` | | The login at the email service. Without it, the server doesn't log in there |
+| `SMTP_PASSWORD_FILE` | | A file with the password for it. Keep it readable by its owner only |
+| `MAIL_FROM` | `SMTP_USER` | The address that emails come from |
 | `MAX_CONNECTIONS` | `10000` | Chat connections in all. Each needs a file descriptor, so `ulimit -n` has to be higher |
 | `MAX_DATABASE_MB` | `10000` | When the database is this large, new messages are refused and the log says so. Everything else goes on. Keep it well below the space on the disk |
 
@@ -46,8 +50,26 @@ sudo cp deploy/Caddyfile /etc/caddy/Caddyfile && sudo systemctl reload caddy
 
 - **Keep systemd's `Restart=always`, or something like it.** An error in the program stops all of it, by Blood's design. Clients reconnect by themselves and miss nothing.
 - **The proxy has to add the client's address at the end of `X-Forwarded-For`.** Both files do this. The limits on logins and new accounts count by it. Without it, everyone shares one limit.
-- **Logs** go to standard error, one line for each problem: `journalctl -u blood-chat`. Lines that start with `security:` tell of wrong passwords and recovery keys, limits that were reached, requests from other sites, new accounts, and changed or recovered ones. They hold usernames and addresses, never a password. More than 60 a minute are left out and counted. An ordinary login isn't logged.
+- **Logs** go to standard error, one line for each problem: `journalctl -u blood-chat`. Lines that start with `security:` tell of wrong passwords and recovery keys, limits that were reached, requests from other sites, new, changed and recovered accounts, and used links. They hold usernames and addresses, never a password. More than 60 a minute are left out and counted. An ordinary login isn't logged.
 - **Is it up?** `GET /healthz` answers `ok`.
+
+### Email
+
+With an email service, people can add an address, log in with it and set a new password by a link. The server speaks plain SMTP, and only to its own machine. Another program makes the secure connection and checks the certificate, because Blood's TLS is unaudited. `deploy/stunnel.conf` does that with stunnel, for Gmail:
+
+```sh
+sudo apt install stunnel4
+sudo cp deploy/stunnel.conf /etc/stunnel/blood-chat.conf
+sudo systemctl enable --now stunnel@blood-chat
+sudo install -d -m 700 /etc/blood-chat
+sudo install -m 600 /dev/stdin /etc/blood-chat/smtp-password   # paste the password, then Ctrl+D
+```
+
+Then take the `#` away from the two lines for email in `blood-chat.service`, and restart. Gmail takes an app password here, never the ordinary one, and sends about 500 emails a day. Another service needs its name in `stunnel.conf`, and its own login.
+
+Keep the port below 1024. While stunnel is down, any program on the machine could listen on a higher one, and would be given the password.
+
+Emails wait in the database until they are sent, and are given up after a day. The log says when one has to wait, and why.
 
 **Backups.** Copying the file of a running server can give a broken copy. This gives a good one, without stopping anything:
 
@@ -90,6 +112,8 @@ A build for other people needs a public address: `./gradlew :app:assembleRelease
 | Frames from one connection, pieces of messages included | 500 at once, then 20 a second. More are read later, not lost |
 | Guesses at one name's password or recovery key | 5 a minute from one address. At the password also 30 from all, but a browser that was logged in as that person before has its own 5 |
 | New accounts from one address, or one /48 of IPv6 | 10 at once, then 20 an hour |
+| Links by email to one address | 3 an hour of each kind. They work once and for 30 minutes |
+| Addresses one person asks to confirm | 5 an hour |
 | Requests about accounts from one address | 40 at once, then 120 a minute. A login takes two |
 | Silent connection | Pinged after 30 seconds, dropped after 60 |
 
@@ -99,6 +123,7 @@ A build for other people needs a public address: `./gradlew :app:assembleRelease
 browser ──HTTP──> HTTP thread: page, accounts, WebSocket upgrade
                       │  hands over the socket
 browser <──WS──>  hub thread: every open connection, who is online, all messages
+                  mail thread ──SMTP──> stunnel ──TLS──> email service
 ```
 
 Only the hub thread touches live connections, so nothing needs a lock. It collects everything that arrives at once, stores it in one transaction, and only then answers and delivers. An answer means the message is on disk.
@@ -110,6 +135,7 @@ Only the hub thread touches live connections, so nothing needs a lock. It collec
 | `src/hub_loop.blood`, `src/ws_conn.blood` | Connections. They know nothing about chat, and suit other programs |
 | `src/store.blood` | Every SQL statement, and the migrations |
 | `src/web.blood`, `src/auth.blood` | HTTP, accounts, limits |
+| `src/mail.blood`, `src/smtp.blood` | What emails say and when they go out; how they are sent. The second knows nothing about chat |
 | `src/main.blood` | Settings and startup |
 | `web/chat.js`, `web/app.js` | The connection and its state; what the page shows |
 | `web/keys.js`, `web/account.js` | What the browser makes of a password and a recovery key; signing up, logging in, recovering |
@@ -129,10 +155,10 @@ There are six kinds:
 
 - **Unit tests** in `src/*_tests.blood`: `blood test`.
 - **Models** in `src/*_model_tests.blood`. They describe the rules for delivery and for status, try every order of events in a small setup, and check that the real hub does the same.
-- **`conformance/run.mjs`** talks to a running server and knows only `PROTOCOL.md`, so it can test a server in any language.
+- **`conformance/run.mjs`** talks to a running server and knows only `PROTOCOL.md`, so it can test a server in any language. `conformance/mailbox.mjs` stands in for the email service, and no test ever uses a real one.
 - **`conformance/autobahn/run.mjs`** runs the Autobahn test suite against the server's WebSocket code, in 20 seconds. It isn't part of `check.sh`, because it needs Docker and an image of 1 GB: `docker pull crossbario/autobahn-testsuite`.
 - **`client-crypto/test.mjs`** checks `web/keys.js` against a second implementation. With the same Rust version, `client-crypto/build.sh --check` also makes sure that `web/argon2id.wasm` is what its source builds.
-- **`browser/run.mjs`** drives the page in Chrome, with two people.
+- **`browser/run.mjs`** drives the page in Chrome, with two people, and once more for everything about email.
 
 `bench/load.mjs` measures a running server.
 

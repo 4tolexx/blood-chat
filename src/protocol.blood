@@ -40,6 +40,8 @@ pub enum Reply {
     /// `reader` has read everything `sender` sent them, up to the message `up_to`.
     Read { @std.Json(rename: "by") reader: str, @std.Json(rename: "from") sender: str, up_to: i64 }
     Presence { user: str, online: bool }
+    /// A way into the account changed: its `recovery` key or its `email` address.
+    Account { changed: str }
     /// `client_id` names the `send` that failed, and is left out for anything else.
     Error { code: str, @std.Json(omit_empty: true) client_id: str }
 }

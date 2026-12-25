@@ -1,6 +1,7 @@
 // Drives the real page in Chrome, against a server and a database of its own.
 // Needs Node 22 and Chrome, and no packages.
-//   blood build && node browser/run.mjs
+//   blood build && node browser/run.mjs [chat|email]
+// It plays two stories, or the one that is named, so that both can run side by side.
 // CHROME names another Chrome. SHOTS=dir also saves screenshots there.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -8,6 +9,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Mailbox, linkOf } from "../conformance/mailbox.mjs";
 import { fromPassword, fromRecoveryKey, prepare } from "../web/keys.js";
 
 if (typeof WebSocket === "undefined") { console.error(`This needs Node 22 or later. This is Node ${process.version}.`); process.exit(2); }
@@ -34,9 +36,11 @@ const port = await new Promise((done) => {
   const s = net.createServer().listen(0, "127.0.0.1", () => { const p = s.address().port; s.close(() => done(p)); });
 });
 const site = `http://127.0.0.1:${port}`;
+const mailbox = await Mailbox.open(), SMTP_PASSWORD = "abcd efgh ijkl mnop";
+writeFileSync(join(work, "smtp-password"), `${SMTP_PASSWORD}\n`);
 let server, serverLog = "";
 async function startServer() {
-  server = spawn(join(root, "blood_chat"), { cwd: root, stdio: ["ignore", "inherit", "pipe"], env: { ...process.env, PORT: port, DATABASE: join(work, "chat.db") } });
+  server = spawn(join(root, "blood_chat"), { cwd: root, stdio: ["ignore", "inherit", "pipe"], env: { ...process.env, PORT: port, DATABASE: join(work, "chat.db"), SMTP_PORT: mailbox.port, SMTP_USER: "chat@example.com", SMTP_PASSWORD_FILE: join(work, "smtp-password") } });
   server.stderr.on("data", (d) => { serverLog += d; });
   await until("the server", () => fetch(`${site}/healthz`).then((r) => r.ok, () => false));
 }
@@ -75,7 +79,7 @@ function call(method, params = {}, sessionId) {
 let addresses = 0;
 /** One browser tab. Tabs share a login only when they share a `profile`. */
 class Tab {
-  static async open(profile, { width = 1100, height = 720, dark = false, address = "/" } = {}) {
+  static async open(profile, { width = 1100, height = 720, dark = false, address = "/", before } = {}) {
     const t = new Tab();
     t.problems = [];
     const { targetId } = await call("Target.createTarget", { url: "about:blank", browserContextId: profile });
@@ -88,8 +92,9 @@ class Tab {
     await t.call("Emulation.setFocusEmulationEnabled", { enabled: true });
     await t.call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
     if (dark) await t.call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
+    if (before) await t.call("Page.addScriptToEvaluateOnNewDocument", { source: before });
     await t.call("Page.navigate", { url: site + address });
-    await t.until("the page", "!document.getElementById('door')?.hidden || !document.getElementById('app')?.hidden");
+    await t.until("the page", "['door', 'app'].some((id) => document.getElementById(id)?.hidden === false)");
     return t;
   }
   call(method, params) { return call(method, params, this.session); }
@@ -137,10 +142,14 @@ class Tab {
     await this.click("#recovery-done");
     return key;
   }
-  async signUp(name, password = PASSWORD) {
-    await this.account(name, password, true);
+  async signUp(name, password = PASSWORD, email = "") {
+    await this.click("#switch");
+    if (email) await this.type("#email", email);
+    await this.account(name, password);
     const key = await this.saveKey();
-    await this.ready();
+    // The notice about the link is there for a while.
+    if (email) await this.until("the chat", "!document.getElementById('app').hidden");
+    else await this.ready();
     return key;
   }
   /** The account key this browser keeps for `name`, in hex, or null. */
@@ -167,10 +176,18 @@ const profile = async () => (await call("Target.createBrowserContext")).browserC
 // The checks. Each builds on the ones before it, as one story.
 
 const PASSWORD = "correct horse battery", NEW_PASSWORD = "staple of another kind";
-/** Every recovery key and account key of the run, to look for in the database at the end. */
-const recoveryKeys = [], accountKeys = [];
+/** Every recovery key and account key of the run, and every link, to look for in the database at the end. */
+const recoveryKeys = [], accountKeys = [], links = [];
 let ada, ben, adaProfile, benProfile;
-const checks = [
+/** Looks for bytes in the database and its log, and with `either` for hex as it is or as the bytes it stands for. */
+function databaseSearch() {
+  const files = ["chat.db", "chat.db-wal"].map((f) => join(work, f)).filter(existsSync).map((f) => readFileSync(f));
+  const found = (bytes) => files.some((f) => f.includes(bytes));
+  found.either = (hex) => found(hex) || found(Buffer.from(hex, "hex"));
+  return found;
+}
+const wasmUrl = `data:application/wasm;base64,${readFileSync(join(root, "web/argon2id.wasm")).toString("base64")}`;
+const chatChecks = [
   ["a wrong login says so, and creating an account logs in", async () => {
     adaProfile = await profile();
     ada = await Tab.open(adaProfile);
@@ -563,11 +580,9 @@ const checks = [
     assert.equal(await run("try { new Function('return 1')() } catch (e) { e.name }"), "EvalError");
   }],
   ["no password and no key is in the database or its log", async () => {
-    const files = ["chat.db", "chat.db-wal"].map((f) => join(work, f)).filter(existsSync).map((f) => readFileSync(f));
-    const found = (bytes) => files.some((f) => f.includes(bytes));
-    const hexOrRaw = (hex) => found(hex) || found(Buffer.from(hex, "hex"));
+    const found = databaseSearch(), hexOrRaw = found.either;
     const start = (username) => fetch(`${site}/login/start`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username }) }).then((r) => r.json());
-    await prepare(`data:application/wasm;base64,${readFileSync(join(root, "web/argon2id.wasm")).toString("base64")}`);
+    await prepare(wasmUrl);
     const settings = await start("ada");
     // What must be there, or this would be looking in the wrong place.
     assert.ok(found("ada") && found("I can bring cheese too.") && hexOrRaw(settings.salt));
@@ -585,15 +600,272 @@ const checks = [
     assert.deepEqual(cookies.map((c) => c.name).sort(), ["device", "session"]);
     for (const c of cookies) assert.ok(c.httpOnly && c.sameSite === "Lax" && !serverLog.includes(c.value), c.name);
   }],
-  ["nothing went wrong unseen", async () => {
+  ["nothing went wrong unseen", nothingUnseen],
+];
+
+async function nothingUnseen() {
     assert.deepEqual(serverLog.split("\n").filter((line) => line && !line.startsWith("security: ")), []);
     for (const t of tabs.values()) assert.deepEqual(t.problems, []);
     const res = await fetch(site);
     assert.match(res.headers.get("content-security-policy"), /script-src 'self'/);
     assert.equal((await fetch(`${site}/chat.db`)).status, 404);
+}
+
+/** The token of the next email of this kind. */
+async function link(to, subject, kind) {
+  const token = linkOf(await mailbox.next(to, subject), kind);
+  links.push(token);
+  return token;
+}
+const dialog = "document.getElementById('link')";
+const post = (path, body, headers) => fetch(site + path, { method: "POST", headers: { "Content-Type": "application/json", ...headers }, body: JSON.stringify(body) });
+const emailChecks = [
+  ["an address given when signing up counts once its link is opened and clicked", async () => {
+    adaProfile = await profile();
+    ada = await Tab.open(adaProfile);
+    await ada.click("#switch");
+    await sleep(shots ? 1800 : 0);
+    await ada.shot("email-sign-up");
+    await ada.type("#email", "ada at home");
+    await ada.type("#username", "ada");
+    await ada.type("#password", PASSWORD);
+    await ada.click("#enter");
+    await ada.error("account-error", "isn’t an email address");
+    await ada.eval("document.getElementById('account').reset()");
+    await ada.click("#switch");
+    await ada.signUp("ada", PASSWORD, "Ada@example.org");
+    await ada.error("status", "We sent a link to Ada@example.org");
+    assert.ok(!(await ada.visible("#suggest")));
+    accountKeys.push(await ada.accountKey("ada"));
+    assert.equal(await ada.eval("fetch('/email').then((r) => r.json()).then((a) => a.email)"), "");
+    const token = await link("ada@example.org", "Confirm", "confirm");
+    await ada.eval(`location.hash = "confirm=${token}"`);
+    await ada.until("the question", `${dialog}.open`);
+    assert.equal(await ada.eval("location.hash"), "", "the token stayed in the address");
+    await ada.shot("email-confirm");
+    await sleep(200);
+    assert.equal(await ada.eval("fetch('/email').then((r) => r.json()).then((a) => a.email)"), "", "opening the link was enough");
+    await ada.click("#link-go");
+    await ada.until("the answer", "document.getElementById('link-text').textContent === 'It belongs to the account ada now.'");
+    await ada.click("#link-close");
+    await ada.click("#settings-open");
+    await ada.until("the address", "document.getElementById('email-now').textContent.includes('ada@example.org')");
+    await ada.until("no suggestion", "!document.getElementById('suggest').checkVisibility()");
+    await ada.shot("email-settings");
+    await ada.click("#settings-close");
   }],
+  ["the address logs in as well, and opens the same account key", async () => {
+    const t = await Tab.open(await profile());
+    await t.account("ADA@example.org", PASSWORD);
+    await t.ready();
+    assert.equal(await t.text("#me"), "ada");
+    assert.equal(await t.accountKey("ada"), accountKeys[0]);
+    await t.close();
+  }],
+  ["whoever has no address is asked to add one, and every session hears when it is confirmed", async () => {
+    benProfile = await profile();
+    ben = await Tab.open(benProfile);
+    await ben.signUp("ben");
+    await ben.until("the suggestion", "document.getElementById('suggest').checkVisibility()");
+    await ben.shot("email-suggest");
+    await ben.click("#suggest-add");
+    await ben.type("#old-password", PASSWORD);
+    await ben.type("#new-email", "ben at home");
+    await ben.click("#change-email");
+    await ben.error("settings-error", "isn’t an email address");
+    await ben.eval("document.getElementById('new-email').value = ''");
+    await ben.type("#new-email", "ben@example.org");
+    await ben.click("#change-email");
+    await ben.error("settings-done", "We sent a link to ben@example.org");
+    assert.ok(await ben.eval("(() => { const r = document.getElementById('settings-done').getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; })()"), "the answer is out of sight");
+    await ben.click("#settings-close");
+    // Opened where nobody is logged in, such as on a phone.
+    const phone = await Tab.open(await profile(), { width: 390, height: 760, address: `/#confirm=${await link("ben@example.org", "Confirm", "confirm")}` });
+    await phone.until("the question", `${dialog}.open`);
+    await phone.click("#link-go");
+    await phone.until("the answer", "document.getElementById('link-text').textContent.includes('ben')");
+    await ben.error("status", "email address of your account was changed");
+    await phone.close();
+    // Someone who doesn't want one isn't asked again.
+    const cy = await Tab.open(await profile());
+    await cy.signUp("cyd");
+    await cy.until("the suggestion", "document.getElementById('suggest').checkVisibility()");
+    await cy.click("#suggest-not");
+    await cy.call("Page.reload");
+    await cy.until("a new page", "performance.now() < 4000 && !document.getElementById('app').hidden");
+    await cy.ready();
+    await cy.until("the address to be looked up", "document.getElementById('email-now').textContent.startsWith('You have no')");
+    assert.ok(!(await cy.visible("#suggest")));
+    await cy.close();
+  }],
+  ["forgot the password, lost the recovery key, and on a new computer: a link gives a new password and a new account key", async () => {
+    const t = await Tab.open(await profile(), { width: 390, height: 760 });
+    await t.click("#forgot");
+    await t.click("#by-mail");
+    await t.type("#username", "Ben");
+    await t.shot("email-ask");
+    await t.click("#enter");
+    await t.error("account-done", "a link is on its way");
+    const token = await link("ben@example.org", "new password", "reset");
+    const old = await ben.accountKey("ben");
+    accountKeys.push(old);
+    const other = await Tab.open(await profile(), { width: 390, height: 760, address: `/#reset=${token}` });
+    await other.until("whose it is", "document.getElementById('link-name').value === 'ben' && document.getElementById('link-new').checkVisibility()");
+    assert.equal(await other.eval("location.hash"), "");
+    await other.type("#link-password", "too short");
+    await other.click("#link-go");
+    await other.error("link-error", "at least 15");
+    await other.eval("document.getElementById('link-password').value = ''");
+    await other.type("#link-password", NEW_PASSWORD);
+    assert.ok(await other.eval(`document.documentElement.scrollWidth <= innerWidth && ${dialog}.scrollWidth <= ${dialog}.clientWidth`), "the page scrolls sideways");
+    await other.shot("email-reset");
+    await other.click("#link-go");
+    // Whoever doesn't keep the new recovery key changes nothing, and can go on.
+    await other.until("the recovery key", "document.getElementById('recovery').open");
+    await other.click("#recovery-cancel");
+    await other.until("the form again", "!document.getElementById('recovery').open && !document.getElementById('link-go').disabled");
+    assert.equal(await ben.eval("fetch('/me').then((r) => r.status)"), 200);
+    await other.click("#link-go");
+    await other.saveKey();
+    await other.ready();
+    assert.equal(await other.text("#me"), "ben");
+    const now = await other.accountKey("ben");
+    accountKeys.push(now);
+    assert.notEqual(now, old, "the server knew the account key");
+    assert.equal(await other.eval("import('/keys.js').then((k) => k.kept('ben')).then((k) => k.version)"), 2);
+    // Everyone else is out, and the owner was told.
+    await ben.until("the door", "!document.getElementById('door').hidden");
+    await mailbox.next("ben@example.org", "was changed");
+    await ben.account("ben", PASSWORD);
+    await ben.error("account-error", "match");
+    await ben.eval("document.getElementById('password').value = ''");
+    await ben.type("#password", NEW_PASSWORD);
+    await ben.click("#enter");
+    await ben.ready();
+    assert.equal(await ben.accountKey("ben"), now);
+    // The link is used up.
+    await t.eval(`location.hash = "reset=${token}"`);
+    await t.error("link-error", "no longer works");
+    assert.ok(!(await t.visible("#link-go")));
+    await t.shot("email-dead-link");
+    await t.close(); await other.close();
+  }],
+  ["lost both but still logged in: a link in that browser keeps the account key", async () => {
+    const before = await ada.accountKey("ada");
+    // A second tab of the same person, with something in the conversation.
+    await ada.eval("location.hash = 'ben'");
+    await ada.until("the conversation", "document.getElementById('peer').textContent === 'ben'");
+    await ada.say("Before the reset");
+    await ada.until("the ack", "document.querySelector('#messages .out:not(.waiting)')");
+    await ada.eval("fetch('/forgot', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{\"username\":\"ada@example.org\"}' }).then((r) => r.status)");
+    const token = await link("ada@example.org", "new password", "reset");
+    await ada.eval(`location.hash = "reset=${token}"`);
+    await ada.until("whose it is", "document.getElementById('link-name').value === 'ada'");
+    assert.equal(await ada.eval("location.hash"), "#ben");
+    await ada.type("#link-password", NEW_PASSWORD);
+    await ada.click("#link-go");
+    await ada.saveKey();
+    await ada.until("the end of the form", `!${dialog}.open`);
+    await ada.ready();
+    await ada.until("the conversations", "document.querySelectorAll('#talks li').length === 1");
+    assert.equal(await ada.accountKey("ada"), before, "the old messages would be lost");
+    assert.equal(await ada.eval("import('/keys.js').then((k) => k.kept('ada')).then((k) => k.version)"), 1);
+    const t = await Tab.open(await profile());
+    await t.account("ada@example.org", NEW_PASSWORD);
+    await t.ready();
+    assert.equal(await t.accountKey("ada"), before);
+    await t.close();
+  }],
+  ["an owner locked out by strangers gets back in with a link", async () => {
+    const t = await Tab.open(await profile());
+    const strangers = async (from) => { for (let i = 0; i < 40; i++) await post("/login", { username: "ada", secret: "ab".repeat(32) }, { "X-Forwarded-For": `10.7.${from}.${i}` }); };
+    await strangers(0);
+    await t.account("ada", NEW_PASSWORD);
+    await t.error("account-error", "Too many attempts");
+    await t.until("the way out", "document.getElementById('locked-way').checkVisibility()");
+    await t.shot("email-locked-out");
+    await t.click("#locked");
+    await t.error("account-done", "a link is on its way");
+    await t.eval(`location.hash = "device=${await link("ada@example.org", "Log in", "device")}"`);
+    await t.until("the question", `${dialog}.open`);
+    await t.click("#link-go");
+    await t.error("account-done", "try your password now");
+    assert.equal(await t.eval("document.getElementById('username').value"), "ada");
+    assert.equal(await t.eval("fetch('/me').then((r) => r.status)"), 401, "the link alone logged in");
+    await t.eval("document.getElementById('password').value = ''");
+    await t.type("#password", "not my password");
+    await t.click("#enter");
+    await t.error("account-error", "match");
+    await t.eval("document.getElementById('password').value = ''");
+    await t.type("#password", NEW_PASSWORD);
+    await t.click("#enter");
+    await t.ready();
+    // From the same address without the link, it is still closed.
+    const start = await (await post("/login/start", { username: "ada" })).json();
+    await prepare(wasmUrl);
+    const { secret } = await fromPassword(NEW_PASSWORD, start);
+    await strangers(1);
+    assert.equal((await post("/login", { username: "ada", secret }, { "X-Forwarded-For": "10.8.0.1" })).status, 429);
+    await t.close();
+  }],
+  ["an address can be removed again, and then no longer logs in", async () => {
+    await ben.click("#settings-open");
+    await ben.until("the address", "document.getElementById('email-now').textContent.includes('ben@example.org')");
+    await ben.type("#old-password", NEW_PASSWORD);
+    await ben.click("#remove-email");
+    await ben.error("settings-done", "Your address is removed");
+    assert.match(await ben.text("#email-now"), /^You have no email address/);
+    await ben.click("#settings-close");
+    await mailbox.next("ben@example.org", "was changed");
+    const t = await Tab.open(await profile());
+    await t.account("ben@example.org", NEW_PASSWORD);
+    await t.error("account-error", "match");
+    await t.close();
+  }],
+  ["logging out leaves no address in the page", async () => {
+    await ada.click("#logout");
+    await ada.until("the door", "!document.getElementById('door').hidden");
+    assert.ok(!(await ada.eval("document.documentElement.outerHTML + JSON.stringify({ ...localStorage, ...sessionStorage })")).includes("example.org"));
+  }],
+  ["on a server without email, the page doesn't speak of it", async () => {
+    const t = await Tab.open(await profile(), { before: "{ const honest = window.fetch; window.fetch = (to, how) => (to === '/ways' ? Promise.resolve(Response.json({ email: false })) : honest(to, how)); }" });
+    assert.equal(await t.text("#username-label"), "Username");
+    await t.click("#forgot");
+    assert.ok(!(await t.visible("#mail-way")));
+    await t.click("#switch");
+    await t.click("#switch");
+    assert.ok(!(await t.visible("#email")));
+    await t.click("#switch");
+    await t.signUp("dee");
+    await t.click("#settings-open");
+    await sleep(200);
+    assert.ok(!(await t.visible("#email-part")) && !(await t.visible("#suggest")));
+    await t.close();
+  }],
+  ["no password, key or link is in the database, its log or the server's log", async () => {
+    const found = await databaseSearch();
+    assert.ok(found("ada") && found("ada@example.org") && found("Before the reset"), "looking in the wrong place");
+    assert.equal(accountKeys.length, 3);
+    for (const p of [PASSWORD, NEW_PASSWORD, SMTP_PASSWORD]) assert.ok(!found(p) && !serverLog.includes(p), "a password");
+    for (const name of ["ada", "ada@example.org", "ben"]) {
+      const settings = await (await post("/login/start", { username: name }, { "X-Forwarded-For": "10.8.0.2" })).json();
+      assert.ok(found.either(settings.salt), "looking in the wrong place");
+      const { secret } = await fromPassword(NEW_PASSWORD, settings);
+      assert.ok(!found.either(secret) && !serverLog.includes(secret), "a login secret");
+    }
+    for (const k of accountKeys) assert.ok(!found.either(k) && !serverLog.includes(k), "an account key");
+    for (const k of recoveryKeys) assert.ok(!found(k) && !found(k.replaceAll("-", "")) && !serverLog.includes(k), "a recovery key");
+    assert.ok(links.length >= 5);
+    for (const l of links) assert.ok(!found.either(l) && !serverLog.includes(l), "a link");
+    for (const what of ["password reset by email, ben, ", "email address confirmed, ada, ", "a browser may log in again by email, ada, ", "email address asked for or removed, ben, "]) assert.ok(serverLog.includes(`security: ${what}`), what);
+    // The service is given the login of the settings, and nothing else gets in there.
+    for (const m of mailbox.mails) assert.deepEqual(m.login, ["chat@example.com", SMTP_PASSWORD]);
+  }],
+  ["nothing went wrong unseen here either", nothingUnseen],
 ];
 
+const part = process.argv[2];
+const checks = [...(part === "email" ? [] : chatChecks), ...(part === "chat" ? [] : emailChecks)];
 let failed = null;
 try {
   await startServer();
@@ -605,7 +877,7 @@ try {
       console.log(`FAIL  ${name}\n${e.stack}`);
       let n = 0;
       for (const t of tabs.values()) {
-        const said = await t.eval("['account-error', 'settings-error', 'recovery-error', 'status'].map((id) => document.getElementById(id).textContent).filter(Boolean).join(' / ')").catch(() => null);
+        const said = await t.eval("['account-error', 'account-done', 'settings-error', 'settings-done', 'recovery-error', 'link-title', 'link-text', 'link-error', 'status'].map((id) => document.getElementById(id).textContent).filter(Boolean).join(' / ')").catch(() => null);
         if (said === null) continue; // Closed.
         console.log(`      tab ${++n} said: ${said}`);
         await t.shot(`failed-${n}`);
@@ -615,6 +887,7 @@ try {
   }
 } finally {
   if (server?.exitCode === null) await stopServer("SIGTERM");
+  mailbox.close();
   chrome.removeAllListeners("exit");
   const closed = new Promise((r) => chrome.once("exit", r));
   await call("Browser.close");

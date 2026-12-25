@@ -14,6 +14,15 @@ priv const ROUTE_RECOVER: u32 = 9
 priv const ROUTE_UNLOCK: u32 = 10
 priv const ROUTE_PASSWORD: u32 = 11
 priv const ROUTE_RECOVERY: u32 = 12
+priv const ROUTE_WAYS: u32 = 13
+priv const ROUTE_ADDRESS: u32 = 14
+priv const ROUTE_EMAIL: u32 = 15
+priv const ROUTE_EMAIL_CONFIRM: u32 = 16
+priv const ROUTE_FORGOT: u32 = 17
+priv const ROUTE_RESET_START: u32 = 18
+priv const ROUTE_RESET: u32 = 19
+priv const ROUTE_DEVICE: u32 = 20
+priv const ROUTE_DEVICE_OPEN: u32 = 21
 /// The page's files have the numbers from here on, in the order of `pages`.
 priv const ROUTE_PAGES: u32 = 100
 
@@ -24,20 +33,27 @@ priv const MAX_BODY: u64 = 4096
 /// WebSocket close code: the session behind this connection was logged out, or ran out.
 priv const CLOSE_SESSION_OVER: u16 = 4001
 priv const MAX_TRACKED: u64 = 10_000
+/// Requests for a link that wait for the next round. More than one second can bring.
+priv const MAX_ASKS: u64 = 1000
 
 /// Where the app is served, which decides whose requests are trusted.
 pub struct Site {
     priv origins: Vec<str>
     /// Cookies are bound to exactly this site, and marked `Secure`, so browsers send them over HTTPS only.
     priv secure: bool
+    /// Whether we can send email. Without it, nobody can add an address.
+    priv email: bool
 }
 
-pub fn Site.new(origin: Option<str>, port: u16) -> Site {
+pub fn Site.new(origin: Option<str>, port: u16, email: bool) -> Site {
     match origin {
-        .Some(o) => Site { origins: [o.clone()], secure: o.starts_with("https://") }
-        .None => Site { origins: ["http://127.0.0.1:$port", "http://localhost:$port"], secure: false }
+        .Some(o) => Site { origins: [o.clone()], secure: o.starts_with("https://"), email }
+        .None => Site { origins: ["http://127.0.0.1:$port", "http://localhost:$port"], secure: false, email }
     }
 }
+
+/// The address that links in emails start with.
+pub fn Site.address(s: Site) -> str { s.origins[0].clone() }
 
 /// The full name of one of our cookies. Browsers take a `__Host-` one only over HTTPS and from this very
 /// host, so nothing on a neighbouring subdomain can plant one.
@@ -55,6 +71,8 @@ pub struct Gate {
     /// Everything one address asks about accounts.
     priv addresses: ratelimit.KeyedLimiter<str>
     priv signups: ratelimit.KeyedLimiter<str>
+    /// Addresses that one person asks to confirm.
+    priv addings: ratelimit.KeyedLimiter<str>
     /// Guesses at one account from one place: an address, a session or a known device.
     priv guesses: ratelimit.KeyedLimiter<str>
     /// Guesses at one password from all places that aren't known. It is higher, so that guessing from a
@@ -68,6 +86,8 @@ pub struct Gate {
     /// Who each upgrading connection belongs to, until its socket is handed over. A connection
     /// slot is reused only with a new generation, so an abandoned entry is replaced, never matched.
     priv upgrading: Map<u32, Admission>
+    /// Links that were asked for since the last round.
+    priv asks: Vec<blood_chat.mail.Ask>
 }
 
 @derive(Copy, Eq, Show)
@@ -84,12 +104,14 @@ pub fn Gate.new() -> Gate fails { ratelimit.Error } {
     Gate {
         addresses: limiter(ratelimit.Rate.per_minute(120), 40)?,
         signups: limiter(ratelimit.Rate.per_hour(20), 10)?,
+        addings: limiter(ratelimit.Rate.per_hour(5), 5)?,
         guesses: limiter(ratelimit.Rate.per_minute(5), 5)?,
         names: limiter(ratelimit.Rate.per_minute(30), 30)?,
         sockets: limiter(ratelimit.Rate.per_minute(60), 120)?,
         lines: ratelimit.Limiter.new(ratelimit.Config { rate: ratelimit.Rate.per_minute(60), burst: 100 }),
         left_out: 0,
         upgrading: Map.new(),
+        asks: [],
     }
 }
 
@@ -104,6 +126,9 @@ priv fn counts(mut l: ratelimit.KeyedLimiter<str>, key: str, now_ns: u64) -> boo
     l.clear()
     l.allow(key, now_ns) ?? false
 }
+
+/// The links that were asked for since the last call.
+pub fn Gate.take_asks(mut g: Gate) -> Vec<blood_chat.mail.Ask> { std.mem.replace(mut g.asks, []) }
 
 pub fn Gate.admit(mut g: Gate, id: http.ConnId, user_id: i64, group: u64, expires_at: i64) {
     g.upgrading.insert(id.slot, Admission { user_id, group, expires_at, id })
@@ -143,6 +168,15 @@ pub layer Web(
         b.add(.Post, "/recovery", ROUTE_RECOVERY, body)?
         b.add(.Post, "/logout", ROUTE_LOGOUT, body)?
         b.add(.Get, "/me", ROUTE_ME)?
+        b.add(.Get, "/ways", ROUTE_WAYS)?
+        b.add(.Get, "/email", ROUTE_ADDRESS)?
+        b.add(.Post, "/email", ROUTE_EMAIL, body)?
+        b.add(.Post, "/email/confirm", ROUTE_EMAIL_CONFIRM, body)?
+        b.add(.Post, "/forgot", ROUTE_FORGOT, body)?
+        b.add(.Post, "/reset/start", ROUTE_RESET_START, body)?
+        b.add(.Post, "/reset", ROUTE_RESET, body)?
+        b.add(.Post, "/device", ROUTE_DEVICE, body)?
+        b.add(.Post, "/device/open", ROUTE_DEVICE_OPEN, body)?
         for i in 0..pages.len() { b.add(.Get, pages[i].path, ROUTE_PAGES + i.to_u32())? }
     }
 
@@ -197,6 +231,7 @@ priv struct RegisterForm {
     username: str
     password: blood_chat.auth.NewPassword
     recovery: blood_chat.auth.NewRecovery
+    email: Option<str>
 }
 
 /// `secret` is what the password gives for logging in, or what the recovery key gives.
@@ -230,6 +265,43 @@ priv struct RecoveryForm {
     recovery: blood_chat.auth.NewRecovery
 }
 
+/// An empty `email` removes the address.
+@derive(std.Json)
+priv struct EmailForm {
+    secret: str
+    email: str
+    by_email: Option<blood_chat.auth.ByEmail>
+}
+
+/// `token` comes from a link in an email.
+@derive(std.Json)
+priv struct TokenForm { token: str }
+
+@derive(std.Json)
+priv struct ResetForm {
+    token: str
+    key_version: i64
+    password: blood_chat.auth.NewPassword
+    recovery: blood_chat.auth.NewRecovery
+}
+
+@derive(std.Json)
+priv struct NameView { username: str }
+
+@derive(std.Json)
+priv struct ResetView {
+    username: str
+    key_version: i64
+}
+
+/// What this server offers besides usernames and passwords.
+@derive(std.Json, Copy)
+priv struct WaysView { email: bool }
+
+/// The confirmed address of whoever asks, or "".
+@derive(std.Json)
+priv struct EmailView { email: str }
+
 @derive(std.Json)
 priv struct UserView {
     id: i64
@@ -253,6 +325,10 @@ priv enum Turndown {
     /// The hub has no room to hear which connections to close, so nothing was changed.
     Busy
     NotLoggedIn
+    /// This server sends no email.
+    NoEmail
+    /// This person has asked to confirm too many addresses.
+    TooManyEmails
 }
 
 priv enum Answer {
@@ -298,11 +374,13 @@ priv fn respond(
     let route = req.route_id()
     if route >= ROUTE_PAGES { return .Reply(pages[(route - ROUTE_PAGES).to_u64()].response(req.header("Accept-Encoding"))) }
     if route == ROUTE_HEALTH { return .Reply(http.Response.ok("ok\n")) }
+    if route == ROUTE_WAYS { return .Reply(http.Response.json(200, WaysView { email: site.email })) }
     if route == ROUTE_WS {
         if move upgrade_refusal(req) is .Some(res) { return .Reply(move res) }
     }
     let address = client_address(req.header("X-Forwarded-For"))
-    if route != ROUTE_ME && !site.trusts(req.header("Origin")) {
+    let looks = route == ROUTE_ME || route == ROUTE_ADDRESS
+    if !looks && !site.trusts(req.header("Origin")) {
         note(gate, "a request from another site, $address")
         return .Reply(refuse(403, "bad_origin", "this request came from another site"))
     }
@@ -314,7 +392,7 @@ priv fn respond(
         }
         return .Reply(set_cookie(http.Response.no_content(), site, SESSION, "", 0))
     }
-    if route != ROUTE_WS && route != ROUTE_ME {
+    if route != ROUTE_WS && !looks {
         let text = std.bytes.to_str(req.body_bytes()) ?? ""
         let res = try { account_request(site, gate, inbox, bell, req, text, address, token, known)? } catch {
             Turndown.NotJson => refuse(415, "not_json", "send application/json")
@@ -322,11 +400,16 @@ priv fn respond(
             Turndown.TooOften => too_often()
             Turndown.Busy => refuse(503, "busy", "try again in a moment")
             Turndown.NotLoggedIn => refuse(401, "not_logged_in", "log in first")
+            Turndown.NoEmail => refuse(404, "no_email", "this server sends no email")
+            Turndown.TooManyEmails => refuse(429, "too_many_emails", "try again in an hour").with_header("Retry-After", "3600")
             blood_chat.auth.Refusal.BadUsername => refuse(422, "bad_username", "use 3 to 32 letters, digits or underscores")
             blood_chat.auth.Refusal.BadKeys => refuse(422, "bad_keys", "a salt, secret, sealed key or setting is not allowed")
             blood_chat.auth.Refusal.UsernameTaken => refuse(409, "username_taken", "that name is taken")
             blood_chat.auth.Refusal.WrongLogin => refuse(401, "wrong_login", "wrong username or password")
             blood_chat.auth.Refusal.WrongRecovery => refuse(401, "wrong_recovery", "wrong username or recovery key")
+            blood_chat.auth.Refusal.BadEmail => refuse(422, "bad_email", "that is not an email address we can use")
+            blood_chat.auth.Refusal.EmailTaken => refuse(409, "email_taken", "that address belongs to another account")
+            blood_chat.auth.Refusal.BadLink => refuse(410, "bad_link", "that link no longer works")
             _ => ?
         }
         if news(route, res.status, known.is_some()) is .Some(what) { note(gate, "$what, ${subject(text, known)?}, $address") }
@@ -343,6 +426,7 @@ priv fn respond(
         }
         return .Upgrade { user_id: user.id, group: blood_chat.auth.session_group(token), expires_at: user.expires_at }
     }
+    if route == ROUTE_ADDRESS { return .Reply(private(http.Response.json(200, EmailView { email: blood_chat.store.address_of(user.id)? ?? "" }))) }
     .Reply(private(http.Response.json(200, UserView { id: user.id, username: user.username })))
 }
 
@@ -358,6 +442,8 @@ pub fn news(route: u32, status: u16, logged_in: bool) -> Option<str> {
     if route == ROUTE_PASSWORD { return .Some("password changed") }
     if route == ROUTE_RECOVERY { return .Some("recovery key changed") }
     if route == ROUTE_RECOVER { return .Some("account recovered") }
+    // Uses of links are logged where they happen, because the request doesn't say whose they are.
+    if route == ROUTE_EMAIL { return .Some("email address asked for or removed") }
     .None
 }
 
@@ -365,7 +451,7 @@ pub fn news(route: u32, status: u16, logged_in: bool) -> Option<str> {
 /// their password there by mistake.
 priv fn subject(text: str, known: Option<blood_chat.store.SessionUser>) -> str needs { sql.Db } fails { sql.Error } {
     let form = std.json.decode<NameForm>(text) ?? NameForm { username: "" }
-    let name = blood_chat.auth.clean_username(form.username) ?? ""
+    let name = blood_chat.auth.username_of(form.username)?
     if name != "" { return if blood_chat.store.has_user(name)? { name } else { "an unknown name" } }
     if known is .Some(user) { user.username.clone() } else { "an unknown name" }
 }
@@ -399,6 +485,12 @@ priv fn end_session(gate: Shared<Mutex<Gate>>, inbox: std.sync.Channel<blood_cha
     true
 }
 
+/// Tells every session of a user, but the one of `but`, about a changed way into the account.
+priv fn tell_sessions(inbox: std.sync.Channel<blood_chat.hub.Mail>, bell: std.sys.Waker, user_id: i64, but: str, changed: str) needs { std.sys.Net } {
+    let news = blood_chat.protocol.Reply.Account { changed: changed.clone() }
+    let _ = post(inbox, bell, blood_chat.hub.Mail.tell(user_id, blood_chat.auth.session_group(but), news.encode()))
+}
+
 /// Everything about accounts that is sent as JSON.
 priv fn account_request(
     site: Site,
@@ -411,7 +503,7 @@ priv fn account_request(
     token: str,
     known: Option<blood_chat.store.SessionUser>,
 ) -> http.Response
-    needs { sql.Db, std.sys.Net, std.sys.Clock, std.sys.Random } fails { Turndown, blood_chat.auth.Refusal, sql.Error, std.os.Errno }
+    needs { sql.Db, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Turndown, blood_chat.auth.Refusal, sql.Error, std.os.Errno }
 {
     // A form on another site can't send this type without the browser asking us first.
     let kind = (req.header("Content-Type") ?? "").split(";")[0].trim()
@@ -437,25 +529,66 @@ priv fn account_request(
         return private(http.Response.json(200, key))
     }
 
-    if route == ROUTE_REGISTER || route == ROUTE_LOGIN || route == ROUTE_RECOVER {
+    if route == ROUTE_FORGOT || route == ROUTE_DEVICE {
+        let form = read<NameForm>(text)?
+        admit(gate, .Look, "", address, "")?
+        if !site.email { fail .NoEmail }
+        let kind = if route == ROUTE_FORGOT { blood_chat.store.RESET } else { blood_chat.store.DEVICE }
+        let name = blood_chat.auth.clean_name(form.username)
+        // The same answer whether anyone has the name or not. The next round finds out.
+        if name != "" && !gate.with_mutex({ mut g => g.ask(kind, name) }) { fail Turndown.Busy }
+        return private(http.Response.no_content())
+    }
+    if route == ROUTE_RESET_START || route == ROUTE_EMAIL_CONFIRM || route == ROUTE_DEVICE_OPEN {
+        let form = read<TokenForm>(text)?
+        admit(gate, .Look, "", address, "")?
+        if route == ROUTE_RESET_START {
+            let l = blood_chat.auth.check_link(blood_chat.store.RESET, form.token)?
+            return private(http.Response.json(200, ResetView { username: l.username, key_version: l.key_version }))
+        }
+        if route == ROUTE_EMAIL_CONFIRM {
+            let user = blood_chat.auth.confirm_email(form.token)?
+            tell_sessions(inbox, bell, user.id, "", "email")
+            note(gate, "email address confirmed, ${user.username}, $address")
+            return private(http.Response.json(200, NameView { username: user.username }))
+        }
+        let name = blood_chat.auth.open_device_link(form.token)?
+        note(gate, "a browser may log in again by email, $name, $address")
+        let device = blood_chat.auth.new_device(name)?
+        return set_cookie(http.Response.json(200, NameView { username: name }), site, DEVICE, device, blood_chat.auth.DEVICE_SECONDS)
+    }
+
+    if route == ROUTE_REGISTER || route == ROUTE_LOGIN || route == ROUTE_RECOVER || route == ROUTE_RESET {
         let (status, opened, key) = if route == ROUTE_REGISTER {
             let form = read<RegisterForm>(text)?
             admit(gate, .Signup, "", address, "")?
-            (201u16, blood_chat.auth.register(form.username, form.password, form.recovery)?, Option<blood_chat.auth.SealedKey>.None)
+            if form.email.is_some() && !site.email { fail .NoEmail }
+            (201u16, blood_chat.auth.register(form.username, form.password, form.recovery, form.email)?, Option<blood_chat.auth.SealedKey>.None)
         } else if route == ROUTE_LOGIN {
             let form = read<SecretForm>(text)?
             admit(gate, .Password, form.username, address, place(form.username, known, token, mark)?)?
             let (session, key) = blood_chat.auth.login(form.username, form.secret)?
             (200u16, move session, Option<blood_chat.auth.SealedKey>.Some(move key))
+        } else if route == ROUTE_RESET {
+            let form = read<ResetForm>(text)?
+            admit(gate, .Look, "", address, "")?
+            let l = blood_chat.auth.check_link(blood_chat.store.RESET, form.token)?
+            if !blood_chat.auth.can_follow(form.key_version, l.key_version) { fail blood_chat.auth.Refusal.BadKeys }
+            let _ = form.password.checked()?
+            let _ = form.recovery.checked()?
+            hang_up(gate, inbox, bell, blood_chat.auth.session_groups(l.user_id, "")?)?
+            let session = blood_chat.auth.reset(l, form.key_version, form.password, form.recovery)?
+            note(gate, "password reset by email, ${l.username}, $address")
+            (200u16, move session, Option<blood_chat.auth.SealedKey>.None)
         } else {
             let form = read<RecoverForm>(text)?
             admit(gate, .Recovery, form.username, address, place(form.username, known, token, mark)?)?
-            let (user, _) = blood_chat.auth.check_recovery(form.username, form.secret)?
+            let (user, old) = blood_chat.auth.check_recovery(form.username, form.secret)?
             // Before their connections are closed, so that a mistake changes nothing.
             let _ = form.password.checked()?
             let _ = form.recovery.checked()?
             hang_up(gate, inbox, bell, blood_chat.auth.session_groups(user.id, "")?)?
-            (200u16, blood_chat.auth.recover(move user, form.password, form.recovery)?, Option<blood_chat.auth.SealedKey>.None)
+            (200u16, blood_chat.auth.recover(move user, old.key_version, form.password, form.recovery)?, Option<blood_chat.auth.SealedKey>.None)
         }
         // The new cookie replaces the old one, so nobody could log that session out any more. Its tabs
         // have to go too, or they would come back as the person who has just logged in.
@@ -489,10 +622,28 @@ priv fn account_request(
         blood_chat.auth.change_password(user.id, form.password, token)?
         return private(http.Response.no_content())
     }
+    if route == ROUTE_EMAIL {
+        let form = read<EmailForm>(text)?
+        admit(gate, .Password, user.username, address, here)?
+        let _ = blood_chat.auth.check_password(user.username, form.secret)?
+        if form.email == "" {
+            blood_chat.auth.remove_email(user.id)?
+            tell_sessions(inbox, bell, user.id, token, "email")
+            return private(http.Response.no_content())
+        }
+        if !site.email { fail .NoEmail }
+        if blood_chat.auth.clean_email(form.email) is .None { fail blood_chat.auth.Refusal.BadEmail }
+        let now = std.sys.Clock.now()
+        if !gate.with_mutex({ mut g => counts(mut g.addings, "${user.id}", now) }) { fail .TooManyEmails }
+        // The answer doesn't say whether someone has the address. Its owner is told.
+        blood_chat.auth.ask_to_confirm(user.id, form.email, form.by_email)?
+        return private(http.Response.no_content())
+    }
     let form = read<RecoveryForm>(text)?
     admit(gate, .Password, user.username, address, here)?
     let _ = blood_chat.auth.check_password(user.username, form.secret)?
     blood_chat.auth.change_recovery(user.id, form.recovery)?
+    tell_sessions(inbox, bell, user.id, token, "recovery")
     private(http.Response.no_content())
 }
 
@@ -509,6 +660,13 @@ priv fn hang_up(gate: Shared<Mutex<Gate>>, inbox: std.sync.Channel<blood_chat.hu
     }
 }
 
+/// Notes that someone wants a link. Answers false when too many wait.
+priv fn Gate.ask(mut g: Gate, kind: str, name: str) -> bool {
+    if g.asks.len() >= MAX_ASKS { return false }
+    g.asks.push(blood_chat.mail.Ask { kind: kind.clone(), name: name.clone() })
+    true
+}
+
 /// What a request is counted as.
 @derive(Copy, Eq, Show)
 pub enum Attempt {
@@ -521,18 +679,20 @@ pub enum Attempt {
     Recovery
 }
 
-/// Where a guess at this account comes from, if someone proved there before to be its owner. Otherwise
+/// Where a guess at this account, by username or address, comes from, if someone proved there before to be its owner. Otherwise
 /// it is "", and only the address counts.
 priv fn place(username: str, known: Option<blood_chat.store.SessionUser>, token: str, mark: str) -> str
     needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno }
 {
-    let name = blood_chat.auth.clean_username(username) ?? ""
+    let name = blood_chat.auth.username_of(username)?
     if known is .Some(user) && user.username == name { return "session ${blood_chat.auth.session_group(token)}" }
     if blood_chat.auth.known_device(name, mark)? is .Some(nonce) { "device $nonce" } else { "" }
 }
 
 priv fn admit(gate: Shared<Mutex<Gate>>, attempt: Attempt, name: str, address: str, place: str) needs { std.sys.Clock } fails { Turndown } {
-    let clean = blood_chat.auth.clean_username(name) ?? ""
+    // An address and its username count apart. If they shared their guesses, running out of them with one
+    // and looking at the other would show that they belong together.
+    let clean = blood_chat.auth.clean_name(name)
     let now = std.sys.Clock.now()
     if !gate.with_mutex({ mut g => g.allows(attempt, clean, address, place, now) }) { fail .TooOften }
 }

@@ -1,0 +1,224 @@
+/// Sends email over SMTP (RFC 5321), on a thread of its own, so that a slow service holds up nobody else.
+/// It speaks plain text and only to this machine. There another program, such as stunnel, makes the
+/// secure connection and checks the certificate. It knows nothing about the application.
+namespace blood_chat.smtp
+
+/// How long one letter may take in all.
+pub const PATIENCE_NS: u64 = 30_000_000_000
+/// How soon it notices that it should stop.
+priv const SLICE_NS: u64 = 100_000_000
+/// Far more than any answer we need.
+priv const MAX_ANSWER: u64 = 16_384
+priv const MAX_REASON: u64 = 200
+
+/// The local program that leads to the email service, and our account there. No `user` means no login.
+pub struct Server {
+    pub port: u16
+    pub user: str
+    pub password: str
+}
+
+/// `sender` and `to` have to be checked addresses: they go into the commands as they are.
+pub struct Letter {
+    /// Chosen by whoever sends it, to know the receipt by.
+    pub id: i64
+    pub sender: str
+    pub to: str
+    /// The whole message with its headers. Lines end in `\n`.
+    pub text: str
+}
+
+@derive(Eq, Show)
+pub enum Outcome {
+    Sent
+    /// The service says that this address can't get email, so trying again is useless.
+    Refused(str)
+    /// Anything else that went wrong. It may work later.
+    Later(str)
+}
+
+pub struct Receipt {
+    pub id: i64
+    pub outcome: Outcome
+}
+
+/// Sends the letters that arrive, one at a time, until `letters` is closed. `receipts` should have no
+/// limit, because one that doesn't fit is lost. Cancelling the task ends what it is doing.
+pub fn run(letters: std.sync.Channel<Letter>, receipts: std.sync.Channel<Receipt>, server: Server, patience_ns: u64 = PATIENCE_NS)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    while (try letters.recv()).ok() is .Some(l) {
+        let outcome = deliver(server, l, patience_ns)
+        let _ = receipts.try_send(Receipt { id: l.id, outcome })
+    }
+}
+
+/// Why a conversation ended early.
+priv struct Stop { outcome: Outcome }
+
+priv fn later(why: str) -> Stop { Stop { outcome: .Later(why.clone()) } }
+
+pub fn deliver(server: Server, letter: Letter, patience_ns: u64) -> Outcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    try {
+        converse(server, letter, std.sys.Clock.now() + patience_ns)?
+        .Sent
+    } catch {
+        Stop { outcome } => outcome
+        std.sys.IoError { kind, path } => .Later("no connection: ${std.text.show(std.sys.io(kind, path))}")
+    }
+}
+
+priv fn converse(server: Server, letter: Letter, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop, std.sys.IoError } {
+    let fd = std.sys.Net.connect(std.sys.SocketAddr.localhost(server.port), .Some(std.os.Timespec { sec: 2, nsec: 0 }))?
+    defer std.sys.Net.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    let poller = std.sys.Poll.open()?
+    defer { std.sys.Poll.close(mut poller) ?? () }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), ONLY, std.sys.Interest.of(.Readable))?
+    let got = std.bytes.Bytes.new()
+
+    expect(220, "the greeting", hear(fd, mut poller, mut got, deadline)?)?
+    say(fd, mut poller, "EHLO localhost\r\n", deadline)?
+    expect(250, "EHLO", hear(fd, mut poller, mut got, deadline)?)?
+    if server.user != "" {
+        say(fd, mut poller, "AUTH PLAIN ${std.enc.base64_str(std.bytes.of_str("\0${server.user}\0${server.password}"), .Standard)}\r\n", deadline)?
+        expect(235, "the login", hear(fd, mut poller, mut got, deadline)?)?
+    }
+    say(fd, mut poller, "MAIL FROM:<${letter.sender}>\r\n", deadline)?
+    expect(250, "the sender", hear(fd, mut poller, mut got, deadline)?)?
+    say(fd, mut poller, "RCPT TO:<${letter.to}>\r\n", deadline)?
+    let taken = hear(fd, mut poller, mut got, deadline)?
+    if taken.no_such_address() { fail Stop { outcome: .Refused(taken.told()) } }
+    if taken.code != 251 { expect(250, "the recipient", taken)? }
+    say(fd, mut poller, "DATA\r\n", deadline)?
+    expect(354, "DATA", hear(fd, mut poller, mut got, deadline)?)?
+    say(fd, mut poller, on_the_wire(letter.text), deadline)?
+    expect(250, "the message", hear(fd, mut poller, mut got, deadline)?)?
+    // It has the letter now, so whatever happens to the goodbye doesn't matter.
+    let _ = try { say(fd, mut poller, "QUIT\r\n", deadline)?; true } catch { Stop { .. } => false, std.sys.IoError { .. } => false }
+}
+
+priv const ONLY: std.sys.Token = std.sys.Token { raw: 0 }
+
+priv fn expect(code: u16, what: str, a: Answer) fails { Stop } {
+    if a.code != code { fail later("the service refused $what: ${a.told()}") }
+}
+
+/// A message as it goes over the line: a line that starts with a dot gets a second one, because a dot
+/// alone is the end.
+pub fn on_the_wire(text: str) -> str {
+    let out = ""
+    for line in text.trim_end().split("\n") {
+        if line.starts_with(".") { out.push(".") }
+        out.push(line)
+        out.push("\r\n")
+    }
+    out.push(".\r\n")
+    out
+}
+
+/// What the service said: the code of its last line, and that line's text.
+@derive(Eq, Show)
+pub struct Answer {
+    pub code: u16
+    pub text: str
+}
+
+/// Whether a refused recipient is the address's own fault. A code such as 5.4.5, too many emails today,
+/// says nothing about the address.
+pub fn Answer.no_such_address(a: Answer) -> bool {
+    if a.code < 500 || a.code > 599 { return false }
+    let first = a.text.trim().split(" ")[0]
+    let parts = first.split(".")
+    let detailed = parts.len() == 3 && parts[0] == "5"
+    !detailed || parts[1] == "1" || parts[1] == "2"
+}
+
+/// For the log: one short line of plain characters, whatever the service sent.
+pub fn Answer.told(a: Answer) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_u64(a.code.to_u64())
+    out.push_byte(' ')
+    for i in 0..std.num.min(a.text.len(), MAX_REASON) {
+        let c = a.text.byte(i)
+        out.push_byte(if c >= ' ' && c <= '~' { c } else { '?' })
+    }
+    out.to_str() ?? ""
+}
+
+/// Not what an SMTP service says.
+@derive(Copy)
+pub struct Garbled {}
+
+/// The first whole answer in `got` and its length, or `.None` when more has to arrive. An answer can have
+/// several lines: a hyphen after the code says that another one follows.
+pub fn first_answer(got: [u8]) -> Option<(Answer, u64)> fails { Garbled } {
+    let at: u64 = 0
+    loop {
+        let end = at
+        while end < got.len() && got[end] != '\n' { end += 1 }
+        if end == got.len() { return .None }
+        let line = std.text.from_utf8_lossy(got[at..end]).trim()
+        if line.len() < 3 { fail Garbled {} }
+        let code: u16 = 0
+        for i in 0..3 {
+            let c = line.byte(i)
+            if c < '0' || c > '9' { fail Garbled {} }
+            code = code * 10 + (c - '0').to_u16()
+        }
+        at = end + 1
+        if line.len() == 3 { return .Some((Answer { code, text: "" }, at)) }
+        if line.byte(3) == ' ' { return .Some((Answer { code, text: line[4..].clone() }, at)) }
+        if line.byte(3) != '-' { fail Garbled {} }
+    }
+}
+
+priv fn hear(fd: std.os.Fd, mut poller: std.sys.Poller, mut got: std.bytes.Bytes, deadline: u64) -> Answer
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop, std.sys.IoError }
+{
+    loop {
+        let found = first_answer(got.view_of()) catch { Garbled { .. } => fail later("the service doesn't speak SMTP") }
+        if found is .Some(a) {
+            got.consume(a.1)
+            return a.0.clone()
+        }
+        if got.len() >= MAX_ANSWER { fail later("the service said too much") }
+        let n = std.sys.Net.recv_upto(fd, mut got, MAX_ANSWER) catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is .WouldBlock) { fail std.sys.io(kind, path) }
+                wait_for(fd, mut poller, .Readable, deadline)?
+                continue
+            }
+        }
+        if n == 0 { fail later("the service hung up") }
+    }
+}
+
+priv fn say(fd: std.os.Fd, mut poller: std.sys.Poller, words: str, deadline: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { Stop, std.sys.IoError }
+{
+    let tx = std.bytes.Bytes.new()
+    tx.push_str(words)
+    while tx.len() > 0 {
+        let n = std.sys.Net.send_from(fd, tx, 0) catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is .WouldBlock) { fail std.sys.io(kind, path) }
+                wait_for(fd, mut poller, .Writable, deadline)?
+                0
+            }
+        }
+        tx.consume(n)
+    }
+}
+
+priv fn wait_for(fd: std.os.Fd, mut poller: std.sys.Poller, what: std.sys.InterestFlag, deadline: u64)
+    needs { std.sys.Poll, std.sys.Clock } fails { Stop, std.sys.IoError }
+{
+    std.sys.Poll.modify_fd(mut poller, fd.borrow(), ONLY, std.sys.Interest.of(what))?
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        if std.tasks.scope_cancelled() { fail later("stopped") }
+        if std.sys.Clock.now() >= deadline { fail later("the service took too long") }
+        if std.sys.Poll.wait(mut poller, mut events, .Some(SLICE_NS))? > 0 { return }
+    }
+}

@@ -7,9 +7,7 @@ set -eu
 cd "$(dirname "$0")"
 PATH="$HOME/.blood/bin:$PATH"
 work=$(mktemp -d)
-server=
 cleanup() {
-  [ -z "$server" ] || kill "$server" 2>/dev/null || :
   rm -r "${work:?}"
 }
 trap cleanup EXIT
@@ -21,16 +19,30 @@ blood check
 blood build
 (blood test && blood lint src/*.blood) >"$work/unit" 2>&1 & unit=$!
 (client-crypto/build.sh --check && node client-crypto/test.mjs) >"$work/keys" 2>&1 & keys=$!
-node browser/run.mjs >"$work/browser" 2>&1 & browser=$!
-PORT=0 DATABASE="$work/chat.db" ./blood_chat >"$work/server" 2>&1 & server=$!
-until grep -q "listening on" "$work/server"; do kill -0 "$server"; sleep 0.1; done
-address=$(sed -n 's/.*http:/ws:/p' "$work/server")
-node conformance/run.mjs "$address/ws" >"$work/conformance" 2>&1 & conformance=$!
+node browser/run.mjs chat >"$work/browser" 2>&1 & browser=$!
+node browser/run.mjs email >"$work/browser-email" 2>&1 & browser_email=$!
+# The protocol in three parts, each against a server of its own: chat, a server with email, and one without.
+conformance() {
+  if [ "$1" = email ]; then
+    SMTP_PORT=$(node -e 'const s = require("net").createServer().listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); })')
+    export SMTP_PORT MAIL_FROM=chat@example.com
+  fi
+  PORT=0 DATABASE="$work/$1.db" ./blood_chat >"$work/server-$1" 2>&1 & server=$!
+  trap 'kill "$server" 2>/dev/null || :' EXIT
+  until grep -q "listening on" "$work/server-$1"; do kill -0 "$server"; sleep 0.1; done
+  node conformance/run.mjs "$(sed -n 's/.*http:/ws:/p' "$work/server-$1")/ws" "$2"
+}
+(conformance chat chat) >"$work/conformance" 2>&1 & conformance=$!
+(conformance email email) >"$work/conformance-email" 2>&1 & conformance_email=$!
+(conformance none email) >"$work/conformance-none" 2>&1 & conformance_none=$!
 
 failed=0
 wait "$unit" || failed=1
 wait "$keys" || failed=1
 wait "$browser" || failed=1
+wait "$browser_email" || failed=1
 wait "$conformance" || failed=1
-for part in unit keys browser conformance server; do echo "== $part"; cat "$work/$part"; done
+wait "$conformance_email" || failed=1
+wait "$conformance_none" || failed=1
+for part in unit keys browser browser-email conformance conformance-email conformance-none server-chat server-email server-none; do echo "== $part"; cat "$work/$part"; done
 exit "$failed"

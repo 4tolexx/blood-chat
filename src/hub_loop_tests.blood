@@ -76,6 +76,8 @@ priv enum Script {
     Crowd
     /// The first sends 60 messages at once and then one more, the second says hello meanwhile.
     Flood
+    /// Everyone but the first has been told something. The first says hello.
+    Told
 }
 
 /// What the clients received, and how long two of the waits took.
@@ -97,6 +99,7 @@ priv fn play(script: Script, clients: Vec<std.os.Fd>) -> Seen needs { std.sys.Ne
             Seen { got: [pings, read(clients[1], 100)?, echo(clients[0])?] }
         }
         .Crowd => Seen { got: [read(clients[2], 4)?, echo(clients[0])?, echo(clients[1])?] }
+        .Told => Seen { got: [echo(clients[0])?, read(clients[1], 6)?, read(clients[2], 6)?] }
         .Flood => {
             let start = std.sys.Clock.now()
             say(clients[0], http.WS_OPCODE_TEXT, b"x", 60)?
@@ -128,7 +131,7 @@ priv fn echo(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } fails { std.sys.IoE
     read(fd, 4)?
 }
 
-/// Connects `count` clients of owner 1 to a hub on its own thread, and lets them play.
+/// Connects `count` clients of owner 1, each a group of its own, to a hub on its own thread, and lets them play.
 priv fn with_hub(script: Script, count: u64, ends: Ending, limits: Limits) -> Seen
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError }
 {
@@ -141,20 +144,17 @@ priv fn with_hub(script: Script, count: u64, ends: Ending, limits: Limits) -> Se
     let handover = std.sync.Channel.new<std.sys.Poller>(1)
     defer std.sync.Channel.release(move handover)
     let _ = handover.try_send(move poller)
-    let inbox = std.sync.Channel.new<Mail>(count)
+    let inbox = std.sync.Channel.new<Mail>(count + 2)
     defer inbox.close_drain { move m => Mail.discard(move m) }
     let clients: Vec<std.os.Fd> = Vec.new_linear()
     defer hang_up(move clients)
-    for _ in 0..count {
+    for i in 0..count {
         clients.push_linear(std.sys.Net.connect(addr, .None)?)
-        let conn = NewConn.new(std.sys.Net.accept_nonblocking(listener)?, std.bytes.Bytes.new(), 1, 1, ends)
-        match move inbox.try_send(.Adopt(move conn)) {
-            .Ok(_) => {}
-            .Err(refused) => match move refused {
-                .Full(m) => Mail.discard(move m)
-                .Closed(m) => Mail.discard(move m)
-            }
-        }
+        put(inbox, .Adopt(NewConn.new(std.sys.Net.accept_nonblocking(listener)?, std.bytes.Bytes.new(), 1, i, ends)))
+    }
+    if script is .Told {
+        put(inbox, Mail.tell(2, 0, "not you"))
+        put(inbox, Mail.tell(1, 0, "news"))
     }
     bell.wake()
     scope {
@@ -164,6 +164,16 @@ priv fn with_hub(script: Script, count: u64, ends: Ending, limits: Limits) -> Se
         bell.wake()
         hub.join()?
         seen?
+    }
+}
+
+priv fn put(inbox: std.sync.Channel<Mail>, move mail: Mail) needs { std.sys.Net } {
+    match move inbox.try_send(move mail) {
+        .Ok(_) => {}
+        .Err(refused) => match move refused {
+            .Full(m) => Mail.discard(move m)
+            .Closed(m) => Mail.discard(move m)
+        }
     }
 }
 
@@ -194,6 +204,14 @@ test "connections past one owner's share, or past the total, are turned away" {
             assert seen.got[0] == [0x88, 0x02, 0x03, 0xf5]
             assert seen.got[1] == HI && seen.got[2] == HI
         }
+    }
+}
+
+test "news for an owner reaches all their connections but those of one group, and nobody else" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen = with_hub(.Told, 3, FOREVER, Limits {})?
+        assert seen.got[0] == HI
+        for i in 1u64..3 { assert seen.got[i] == [0x81, 0x04, 'n', 'e', 'w', 's'] }
     }
 }
 

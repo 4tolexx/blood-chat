@@ -9,13 +9,17 @@ Bodies are JSON and need `Content-Type: application/json`. Bytes are written as 
 | Request | Body | Success |
 |---|---|---|
 | `POST /register/start` | `{"username"}` | 204: the name is allowed and free right now |
-| `POST /register` | `{"username","password":PASSWORD,"recovery":RECOVERY}` | 201, `{"id","username"}`, sets the cookie |
-| `POST /login/start` | `{"username"}` | 200, `{"salt","memory_kib","passes"}` |
-| `POST /login` | `{"username","secret"}` | 200, `{"id","username","key_version","sealed_key"}`, sets the cookie |
+| `POST /register` | `{"username","password":PASSWORD,"recovery":RECOVERY,"email"?}` | 201, `{"id","username"}`, sets the cookie |
+| `POST /login/start` | `{"username"}`, a username or an email address | 200, `{"salt","memory_kib","passes"}` |
+| `POST /login` | `{"username","secret"}`, the same one | 200, `{"id","username","key_version","sealed_key"}`, sets the cookie. `username` is always the username |
 | `POST /recover/start` | `{"username","secret"}`, the secret of the recovery key | 200, `{"key_version","sealed_key"}` |
 | `POST /recover` | `{"username","secret","password":PASSWORD,"recovery":RECOVERY}`, the secret of the old recovery key | 200, `{"id","username"}`, sets the cookie. Every older session ends |
+| `GET /ways` | none | 200, `{"email"}`: whether this server sends email. If not, what needs it gets a 404 `no_email` |
+| `POST /forgot` | `{"username"}`, a username or an email address | 204. A link for a new password is on its way, if that account has a confirmed address |
+| `POST /device` | the same | 204. The same for a link that lets a browser try the password again |
 | `POST /logout` | none | 204, clears the cookie |
 | `GET /me` | none | 200, `{"id","username"}` |
+| `GET /email` | none, but a session | 200, `{"email"}`: the confirmed address, or `""` |
 
 These also need a session, and the secret of the current password, because a session alone could be someone at an unlocked screen:
 
@@ -24,17 +28,37 @@ These also need a session, and the secret of the current password, because a ses
 | `POST /unlock` | `{"secret"}` | 200, `{"key_version","sealed_key"}` |
 | `POST /password` | `{"secret","password":PASSWORD}` | 204. Every other session ends |
 | `POST /recovery` | `{"secret","recovery":RECOVERY}` | 204. The old recovery key stops working |
+| `POST /email` | `{"secret","email","by_email":BY_EMAIL?}` | 204. The address is sent a link to confirm it. An empty `email` removes the one there is |
 
-`PASSWORD` is `{"salt","memory_kib","passes","secret","sealed_key"}` and `RECOVERY` is `{"secret","sealed_key"}`. "Keys" says how a client makes them.
+These need the token of a link from an email. "Email" says more:
+
+| Request | Body | Success |
+|---|---|---|
+| `POST /email/confirm` | `{"token"}` | 200, `{"username"}` |
+| `POST /reset/start` | `{"token"}` | 200, `{"username","key_version"}`. The link stays good |
+| `POST /reset` | `{"token","key_version","password":PASSWORD,"recovery":RECOVERY}` | 200, `{"id","username"}`, sets the cookie. Every older session ends |
+| `POST /device/open` | `{"token"}` | 200, `{"username"}`, sets the cookie `device` and no other |
+
+`PASSWORD` is `{"salt","memory_kib","passes","secret","sealed_key","by_email":BY_EMAIL?}`, `BY_EMAIL` is `{"salt","secret","sealed_key"}` and `RECOVERY` is `{"secret","sealed_key"}`. "Keys" says how a client makes them. What has a `?` may be left out or `null`.
 
 - The session is a cookie named `session`. It lasts 30 days. A server with an `https` address calls it `__Host-session`, which browsers accept only over HTTPS and from exactly this host.
 - Registering, logging in and recovering also set a cookie `device`, or `__Host-device`, for a year. It opens nothing. A client that sends it back keeps five guesses of its own at this name's password, so other people's wrong guesses can't lock it out. A client may ignore it.
 - Logging in, registering or recovering with the cookie of a running session ends that session, as `POST /logout` does. So a browser holds one session at a time.
 - A client that reconnects with a stored cookie should ask `GET /me` first whether it is still the same person: another tab may have changed the cookie.
 - A username is 3 to 32 letters, digits or underscores. Case is ignored, and the server always answers in lowercase.
-- `/login/start` answers for a name nobody has too, with a salt that stays the same. `/register` does say whether a name is taken.
-- Failures are `{"code","message"}`: 400 `bad_request`, 401 `wrong_login`, `wrong_recovery` or `not_logged_in`, 403 `bad_origin`, 409 `username_taken`, 415 `not_json`, 422 `bad_username` or `bad_keys`, 429 `too_many_attempts` with `Retry-After` in seconds, 500 `server_error`, 503 `busy`.
+- `/login/start` answers for a name or an address nobody has too, with a salt that stays the same. `/register` does say whether a name is taken.
+- Failures are `{"code","message"}`: 400 `bad_request`, 401 `wrong_login`, `wrong_recovery` or `not_logged_in`, 403 `bad_origin`, 404 `no_email`, 409 `username_taken` or `email_taken`, 410 `bad_link`, 415 `not_json`, 422 `bad_username`, `bad_email` or `bad_keys`, 429 `too_many_attempts` or `too_many_emails` with `Retry-After` in seconds, 500 `server_error`, 503 `busy`.
 - Requests are limited for each client address, and new accounts more strictly. Every request with a `secret` counts as a guess, and guesses are limited for each name as well. Those from a running session of that name, or with its `device` cookie, count apart from everyone else's. Guesses at a recovery key count for each address only. A server behind a proxy takes the address from the end of `X-Forwarded-For`, which the proxy adds. For IPv6 the first 64 bits count, and the first 48 for new accounts. Opening chat connections is limited for each person.
+
+### Email
+
+An address is optional and private: no other person can see it or be found by it.
+
+- It counts only once its link is opened. Until then it logs nobody in, and anyone else may confirm it first. The answers don't say whether an address is known: its owner is told by email instead. Only whoever holds a link to it can get `email_taken`.
+- Links look like `https://chat.example.com/#confirm=TOKEN`, `#reset=TOKEN` or `#device=TOKEN`. What stands after the `#` never reaches a server or its log. A client should take the token out of the address at once, and ask before it uses one, because mail scanners open links.
+- A link works once, for its own purpose and for 30 minutes. Any later one works beside it. A new password, a reset, a recovery and a new or removed address take back all of an account's links. Asking to confirm another address takes back the last one to confirm. Whatever is wrong with a link, the answer is `bad_link`.
+- **Reset.** `key_version` says which account key the new password and recovery key hold. A client that still has the key of the version that `/reset/start` names uses that key and sends that version. Any other makes a new account key and sends a version one higher. The recovery key is always a new one.
+- An address gets 3 links an hour of each kind. Beyond that, asking changes nothing, and the answer stays 204. One person can ask to confirm 5 addresses an hour.
 
 ### Keys
 
@@ -46,12 +70,14 @@ The password and the recovery key never leave the client, and the server can't c
    - `blood-chat v1 KIND login` gives the `secret` that goes to the server. The server stores only its SHA-256.
    - `blood-chat v1 KIND unlock` gives the unlock key, which stays in the client.
 4. **Account key.** 32 random bytes, made once when signing up. `sealed_key` is a random nonce of 12 bytes, the account key encrypted with AES-256-GCM under the unlock key, and the tag of 16 bytes: 60 bytes in all. The additional data is `blood-chat v1 account key|KIND|USERNAME|VERSION`, with the username in lowercase and `key_version` in decimal, which is 1 for a new account.
+5. **The password once more, for the email address.** `by_email` is made from the same password and account key as in steps 1, 3 and 4, with a random salt of its own, and the same 65,536 KiB and 3 passes. The additional data has the username, not the address. With one salt for both, `/login/start` would show which username an address belongs to, so the server refuses that. Make it with every new password and whenever an address is added. A new password without it takes away logging in by address until the next one that has it.
 
 A client must not trust the server with any of this. It refuses:
 
 - fewer than 65,536 KiB or 3 passes, before it sends a secret, or a hacked server could make the password cheap to guess. A client should also refuse more than 1,048,576 KiB or 16 passes, and the server does.
 - a `sealed_key` that doesn't open.
 - a `key_version` lower than one it has seen for this account.
+- a login by username that is answered with another username.
 
 To check an implementation:
 
@@ -78,6 +104,7 @@ Connect to `GET /ws` with the session cookie. Every message is one JSON text fra
 | | `read{by,from,up_to}` |
 | | `presence{user,online}` |
 | | `typing{from}` |
+| | `account{changed}` |
 | | `error{code,client_id?}` |
 
 `id` is a positive integer that grows with each message on the server, so ids seen by one user have gaps. `created_at` is Unix time in milliseconds. `from` and `to` are usernames.
@@ -118,6 +145,10 @@ Status passes only between two people who have **both written to each other**. U
 **Catching up.** Just before the first `sync_done` of a connection where `more` is false, the server sends the status as it stands: your own read positions, and for everyone you share status with, theirs and their `presence`. A position that is not mentioned is 0. This list comes once for each connection. After that, changes arrive as they happen, also while a later `sync` is under way. The first list covers up to 500 conversations, those with the newest read messages first. Later changes reach everyone they concern.
 
 When your connection ends, you no longer know who is online.
+
+### Changes to the account
+
+`account{changed}` says that a way into this account was changed elsewhere, so that the owner notices when it wasn't them. `changed` is `recovery` for a new recovery key, or `email` for an address that was confirmed or removed. It goes to every connection of the person except those of the session that made the change. After a new password there is no such message, because every other session ends.
 
 ### Errors
 

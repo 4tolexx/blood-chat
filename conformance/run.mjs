@@ -1,10 +1,14 @@
 // Black-box checks against a running server. Needs Node 22 and no packages.
-//   node conformance/run.mjs ws://127.0.0.1:3000/ws
+//   node conformance/run.mjs ws://127.0.0.1:3000/ws [email|chat]
+// The second word runs only what needs email, or only the rest, so that two servers can be checked at once.
 // It creates accounts, so point the server at a throwaway DATABASE.
+// With SMTP_PORT it stands in for the email service on that port, and also checks what needs email. Start the
+// server with the same SMTP_PORT, and MAIL_FROM=chat@example.com. Without it those checks are left out.
 // Invalid frames go over a plain TCP socket, because a WebSocket client refuses to send them.
 import net from "node:net";
 import assert from "node:assert/strict";
 import { randomBytes, createHash } from "node:crypto";
+import { Mailbox, linkOf } from "./mailbox.mjs";
 
 if (typeof WebSocket === "undefined") { console.error(`This needs Node 22 or later. This is Node ${process.version}.`); process.exit(2); }
 const url = new URL(process.argv[2] ?? "ws://127.0.0.1:3000/ws");
@@ -117,7 +121,9 @@ const hex = (n) => randomBytes(n).toString("hex");
 /** The server can't tell how a client made its secrets and sealed keys, so here they are made up. */
 const secretOf = (words) => createHash("sha256").update(words).digest("hex");
 const PASSWORD = "correct horse", RECOVERY = "0123";
-const newPassword = (words = PASSWORD) => ({ salt: hex(16), memory_kib: 65536, passes: 3, secret: secretOf(words), sealed_key: hex(60) });
+const newPassword = (words = PASSWORD) => ({ salt: hex(16), memory_kib: 65536, passes: 3, secret: secretOf(words), sealed_key: hex(60), by_email: byEmail(words) });
+/** The same password for logging in with an address, which has a secret of its own. */
+const byEmail = (words = PASSWORD) => ({ salt: hex(16), secret: secretOf(`${words} by email`), sealed_key: hex(60) });
 const newRecovery = (words = RECOVERY) => ({ secret: secretOf(words), sealed_key: hex(60) });
 const logIn = (username, password = PASSWORD, headers) => post("/login", { username, secret: secretOf(password) }, headers);
 const register = (username, headers, change = {}) => post("/register", { username, password: newPassword(), recovery: newRecovery(), ...change }, headers);
@@ -139,11 +145,11 @@ async function refused(response, status, code) {
   assert.equal((await r.json()).code, code);
   return r;
 }
-async function signUp(username = newName()) {
+async function signUp(username = newName(), change = {}) {
   const password = newPassword(), recovery = newRecovery();
   let r;
   // The checks need more accounts than the server lets anyone create at once.
-  while ((r = await register(username, {}, { password, recovery })).status === 429) await new Promise((ok) => setTimeout(ok, 500));
+  while ((r = await register(username, {}, { password, recovery, ...change })).status === 429) await new Promise((ok) => setTimeout(ok, 500));
   assert.equal(r.status, 201);
   return { username, password, recovery, cookie: cookieOf(r), response: r };
 }
@@ -193,6 +199,30 @@ async function friends() {
   const first = (await a.deliver(ben.username, "hi")).id, reply = (await b.deliver(ada.username, "hello")).id;
   await leave(a); await leave(b);
   return { ada, ben, first, reply };
+}
+
+const mailbox = process.env.SMTP_PORT ? await Mailbox.open(Number(process.env.SMTP_PORT)) : null;
+const newAddress = () => `${newName()}@example.org`;
+/** Someone with a confirmed address. */
+async function withAddress() {
+  const email = newAddress(), user = await signUp(newName(), { email });
+  const r = await post("/email/confirm", { token: linkOf(await mailbox.next(email, "Confirm"), "confirm") });
+  assert.equal(r.status, 200); assert.deepEqual(await r.json(), { username: user.username });
+  return { ...user, email };
+}
+const emailOf = async (cookie) => (await (await fetch(`${base}/email`, { headers: { Cookie: cookie } })).json()).email;
+const setEmail = (cookie, email, change = {}) => post("/email", { secret: secretOf(PASSWORD), email, by_email: byEmail(), ...change }, { Cookie: cookie });
+/** Asks for a link and answers its token. */
+async function linkFor(path, username, email, subject, kind) {
+  assert.equal((await post(path, { username })).status, 204);
+  return linkOf(await mailbox.next(email, subject), kind);
+}
+const resetLink = (name, email) => linkFor("/forgot", name, email, "new password", "reset");
+const deviceLink = (name, email) => linkFor("/device", name, email, "Log in", "device");
+/** Uses up the guesses that strangers have at one name. */
+async function lockOut(name) {
+  for (let i = 0; i < 40; i++) await logIn(name, "wrong horse", { "X-Forwarded-For": `10.99.${randomBytes(1)[0]}.${i}` });
+  await refused(logIn(name), 429, "too_many_attempts");
 }
 
 const tests = {
@@ -335,7 +365,7 @@ const tests = {
     const { username, cookie } = await signUp();
     await refused(logIn(username, PASSWORD, { Origin }), 403, "bad_origin");
     await refused(register(newName(), { Origin }), 403, "bad_origin");
-    for (const path of ["/logout", "/register/start", "/login/start", "/recover/start", "/recover", "/unlock", "/password", "/recovery"]) await refused(post(path, {}, { Origin, Cookie: cookie }), 403, "bad_origin");
+    for (const path of ["/logout", "/register/start", "/login/start", "/recover/start", "/recover", "/unlock", "/password", "/recovery", "/email", "/email/confirm", "/forgot", "/reset/start", "/reset", "/device", "/device/open"]) await refused(post(path, {}, { Origin, Cookie: cookie }), 403, "bad_origin");
     assert.equal((await me(cookie)).status, 200);
   },
   async "guessing one account's password is slowed down, without locking its owner out"() {
@@ -762,12 +792,218 @@ const tests = {
   },
 };
 
+/** These share nothing, and mostly wait for the server's round of emails, so they run all at once. */
+const emailTests = {
+  async "an address counts once it is confirmed, and then logs in without showing whose it is"() {
+    const email = newAddress(), { username, cookie, password } = await signUp(newName(), { email: email.toUpperCase() });
+    assert.deepEqual(await (await fetch(`${base}/ways`)).json(), { email: true });
+    const settings = async (name) => (await post("/login/start", { username: name })).json();
+    const before = await settings(email);
+    assert.notEqual(before.salt, password.salt); assert.notEqual(before.salt, password.by_email.salt);
+    await refused(logIn(email, `${PASSWORD} by email`), 401, "wrong_login");
+    assert.equal(await emailOf(cookie), "");
+    const mail = await mailbox.next(email, "Confirm");
+    assert.equal(mail.from, "chat@example.com"); assert.ok(mail.text.includes(`"${username}"`));
+    const c = await openLive(cookie), token = linkOf(mail, "confirm");
+    assert.equal((await post("/email/confirm", { token })).status, 200);
+    assert.deepEqual(await c.json(), { type: "account", changed: "email" }); c.sock.destroy();
+    await refused(post("/email/confirm", { token }), 410, "bad_link");
+    assert.equal(await emailOf(cookie), email);
+    assert.deepEqual(await settings(email), { salt: password.by_email.salt, memory_kib: 65536, passes: 3 });
+    const user = await (await logIn(email.toUpperCase(), `${PASSWORD} by email`)).json();
+    assert.equal(user.username, username); assert.equal(user.sealed_key, password.by_email.sealed_key);
+    await refused(logIn(email), 401, "wrong_login");
+    assert.equal((await fetch(`${base}/email`)).status, 401);
+  },
+  async "adding, changing and removing an address needs the password, and the old address hears of it"() {
+    const { cookie, email } = await withAddress(), next = newAddress();
+    await refused(post("/email", { secret: secretOf(PASSWORD), email: next }), 401, "not_logged_in");
+    await refused(setEmail(cookie, next, { secret: secretOf("wrong horse") }), 401, "wrong_login");
+    // Each of these is a guess at the password, too, and there are only five a minute.
+    const other = await signUp();
+    for (const bad of ["ada", "a@b", "a b@x.org", `a@x.org\r\nRCPT TO:<${next}>`]) await refused(setEmail(other.cookie, bad), 422, "bad_email");
+    await refused(setEmail(other.cookie, next, { by_email: { ...byEmail(), salt: "" } }), 422, "bad_keys");
+    // A client that knows no `by_email` may leave it out or send null.
+    const links = [];
+    for (const change of [{ by_email: undefined }, { by_email: null }]) {
+      assert.equal((await setEmail(cookie, next, change)).status, 204);
+      links.push(linkOf(await mailbox.next(next, "Confirm"), "confirm"));
+    }
+    const [first, second] = links;
+    assert.equal(await emailOf(cookie), email);
+    await refused(post("/email/confirm", { token: first }), 410, "bad_link");
+    assert.equal((await post("/email/confirm", { token: second })).status, 200);
+    assert.equal(await emailOf(cookie), next);
+    assert.match((await mailbox.next(email, "was changed")).text, /no longer belongs to your account/);
+    assert.equal((await setEmail(cookie, "")).status, 204);
+    assert.equal(await emailOf(cookie), "");
+    await mailbox.next(next, "was changed");
+  },
+  async "one person can't ask to confirm addresses without end"() {
+    const { cookie } = await signUp();
+    for (let i = 0; i < 5; i++) assert.equal((await setEmail(cookie, newAddress())).status, 204);
+    // Each is a guess at the password too, and those come back one in twelve seconds.
+    await refused(setEmail(cookie, newAddress()), 429, "too_many_attempts");
+    await new Promise((ok) => setTimeout(ok, 12_200));
+    const r = await refused(setEmail(cookie, newAddress()), 429, "too_many_emails");
+    assert.equal(r.headers.get("retry-after"), "3600");
+  },
+  async "someone else's address is not given away, and its owner is told"() {
+    const ada = await withAddress(), ben = await signUp();
+    assert.equal((await setEmail(ben.cookie, ada.email)).status, 204);
+    const mail = await mailbox.next(ada.email, "already in use");
+    assert.ok(mail.text.includes(`"${ben.username}"`) && !mail.text.includes("/#"));
+    // Both ask before either confirms: the first one wins.
+    const both = newAddress(), cy = await signUp(newName(), { email: both }), dan = await signUp(newName(), { email: both });
+    const tokens = [];
+    for (const u of [cy, dan]) { const m = await mailbox.next(both, "Confirm"); tokens.push([u, m, linkOf(m, "confirm")]); }
+    assert.equal((await post("/email/confirm", { token: tokens[0][2] })).status, 200);
+    await refused(post("/email/confirm", { token: tokens[1][2] }), 409, "email_taken");
+  },
+  async "asking for a link always answers the same"() {
+    const { username, email } = await withAddress(), { username: without } = await signUp();
+    for (const path of ["/forgot", "/device"]) for (const name of [username, email, without, newName(), newAddress(), "", "not a name", "@"]) {
+      const r = await post(path, { username: name });
+      assert.equal(r.status, 204); assert.equal(r.headers.get("set-cookie"), null);
+    }
+  },
+  async "a link by email gives a new password, once, and ends every session"() {
+    const { username, cookie, email } = await withAddress(), c = await open("", cookie);
+    const token = await resetLink(email, email), other = await resetLink(username.toUpperCase(), email);
+    const password = newPassword("new horse"), recovery = newRecovery("4567");
+    const reset = (change = {}) => post("/reset", { token, key_version: 2, password, recovery, ...change });
+    for (let i = 0; i < 2; i++) assert.deepEqual(await (await post("/reset/start", { token })).json(), { username, key_version: 1 });
+    for (const key_version of [0, 3, -1]) await refused(reset({ key_version }), 422, "bad_keys");
+    await refused(reset({ password: { ...password, salt: "" } }), 422, "bad_keys");
+    await refused(reset({ token: hex(32) }), 410, "bad_link");
+    // For another purpose.
+    for (const path of ["/email/confirm", "/device/open"]) await refused(post(path, { token }), 410, "bad_link");
+    assert.equal((await me(cookie)).status, 200, "a refused reset ended a session");
+    const r = await reset();
+    assert.equal(r.status, 200); assert.equal((await r.json()).username, username);
+    await c.closed(4001);
+    await refused(me(cookie), 401, "not_logged_in");
+    assert.equal((await me(cookieOf(r))).status, 200);
+    for (const t of [token, other]) await refused(post("/reset/start", { token: t }), 410, "bad_link");
+    await refused(logIn(username), 401, "wrong_login");
+    await refused(logIn(email, `${PASSWORD} by email`), 401, "wrong_login");
+    const user = await (await logIn(username, "new horse")).json();
+    assert.equal(user.key_version, 2); assert.equal(user.sealed_key, password.sealed_key);
+    assert.equal((await logIn(email, "new horse by email")).status, 200);
+    await refused(post("/recover/start", { username, secret: secretOf(RECOVERY) }), 401, "wrong_recovery");
+    assert.match((await mailbox.next(email, "was changed")).text, /link sent to this address was used/);
+  },
+  async "a browser that still has the account key keeps it through a reset"() {
+    const { username, email } = await withAddress(), token = await resetLink(username, email);
+    assert.equal((await post("/reset", { token, key_version: 1, password: newPassword("new horse"), recovery: newRecovery() })).status, 200);
+    assert.equal((await (await logIn(username, "new horse")).json()).key_version, 1);
+  },
+  async "every change to a way in is told to the address and the other sessions, and takes back the links"() {
+    const { username, cookie, email } = await withAddress(), other = await openLive(cookieOf(await logIn(username)));
+    const token = await resetLink(username, email), Cookie = cookie;
+    assert.equal((await post("/recovery", { secret: secretOf(PASSWORD), recovery: newRecovery("4567") }, { Cookie })).status, 204);
+    assert.deepEqual(await other.json(), { type: "account", changed: "recovery" });
+    assert.match((await mailbox.next(email, "was changed")).text, /has a new recovery key/);
+    assert.equal((await post("/password", { secret: secretOf(PASSWORD), password: newPassword("new horse") }, { Cookie })).status, 204);
+    assert.match((await mailbox.next(email, "was changed")).text, /password of your account .* was changed/);
+    await refused(post("/reset/start", { token }), 410, "bad_link");
+    assert.equal((await post("/recover", { username, secret: secretOf("4567"), password: newPassword(), recovery: newRecovery() })).status, 200);
+    assert.match((await mailbox.next(email, "was changed")).text, /recovery key of your account .* was used/);
+    other.sock.destroy();
+  },
+  async "an owner whom strangers locked out gets in with a link, and the link without the password gives nothing"() {
+    const { username, email } = await withAddress();
+    await lockOut(username);
+    await lockOut(email);
+    const token = await deviceLink(email, email);
+    const r = await post("/device/open", { token });
+    assert.equal(r.status, 200); assert.deepEqual(await r.json(), { username });
+    const cookies = r.headers.getSetCookie();
+    assert.equal(cookies.length, 1, "more than the mark of a known browser was handed out");
+    const device = cookies[0].split(";")[0];
+    assert.match(device, /^device=/);
+    await refused(me(device), 401, "not_logged_in");
+    await refused(logIn(username, "wrong horse", { Cookie: device }), 401, "wrong_login");
+    assert.equal((await logIn(username, PASSWORD, { Cookie: device })).status, 200);
+    // With the address as well, and nowhere else.
+    assert.equal((await logIn(email, `${PASSWORD} by email`, { Cookie: device })).status, 200);
+    await refused(logIn(username), 429, "too_many_attempts");
+    await refused(post("/device/open", { token }), 410, "bad_link");
+  },
+  async "strangers can send someone three links an hour, and use up only their own kind"() {
+    const { username, email } = await withAddress();
+    for (let i = 0; i < 8; i++) assert.equal((await post("/forgot", { username })).status, 204);
+    // This one is asked for last, so whatever else was coming is there when it is.
+    const device = await deviceLink(username, email);
+    const resets = mailbox.mails.filter((m) => m.to === email && m.subject.includes("new password"));
+    assert.equal(resets.length, 3);
+    assert.equal((await post("/device/open", { token: device })).status, 200);
+    // All of them work, so that a stranger who asks can't break the owner's.
+    for (const m of resets) assert.equal((await post("/reset/start", { token: linkOf(m, "reset") })).status, 200);
+  },
+  async "an address the service refuses doesn't hold up the others"() {
+    await signUp(newName(), { email: `nobody_${newAddress()}` });
+    const { email } = await withAddress();
+    assert.ok(email);
+  },
+};
+const stuckTest = {
+  async "an email service that never answers holds up neither logins nor chat"() {
+    const { username, email, cookie } = await withAddress(), c = await openLive(cookie), people = [];
+    // Enough that no name gets more logins than it may.
+    for (let i = 0; i < 10; i++) people.push((await signUp()).username);
+    const median = (all) => all.sort((a, b) => a - b)[all.length >> 1];
+    // In turns, because this computer changes its speed by itself.
+    const times = { quiet: { login: [], ack: [] }, stuck: { login: [], ack: [] } };
+    const measure = async (into) => {
+      for (let i = 0; i < 25; i++) {
+        const t = performance.now(); assert.equal((await logIn(people[i % 10])).status, 200); into.login.push(performance.now() - t);
+        const u = performance.now(); await c.deliver(username, "to myself"); into.ack.push(performance.now() - u);
+      }
+    };
+    for (let round = 0; round < 3; round++) {
+      await measure(times.quiet);
+      mailbox.hold();
+      const visits = mailbox.visits;
+      assert.equal((await post("/forgot", { username })).status, 204);
+      while (mailbox.visits === visits) await new Promise((r) => setTimeout(r, 20));
+      await measure(times.stuck);
+      mailbox.release();
+      await mailbox.next(email, "new password");
+    }
+    const [login, ack] = ["login", "ack"].map((what) => [median(times.quiet[what]), median(times.stuck[what])]);
+    console.log(`      login ${login.map((n) => n.toFixed(1)).join(" -> ")} ms, ack ${ack.map((n) => n.toFixed(1)).join(" -> ")} ms`);
+    for (const [quiet, stuck] of [login, ack]) assert.ok(stuck < 2 * quiet + 5, `${quiet} ms became ${stuck} ms`);
+    c.sock.destroy();
+  },
+};
+const withoutEmail = {
+  async "a server without email says so"() {
+    const { cookie, username } = await signUp();
+    assert.deepEqual(await (await fetch(`${base}/ways`)).json(), { email: false });
+    await refused(setEmail(cookie, newAddress()), 404, "no_email");
+    await refused(register(newName(), {}, { email: newAddress() }), 404, "no_email");
+    for (const path of ["/forgot", "/device"]) await refused(post(path, { username }), 404, "no_email");
+    for (const path of ["/reset/start", "/device/open", "/email/confirm"]) await refused(post(path, { token: hex(32) }), 410, "bad_link");
+  },
+};
+const part = process.argv[3];
 ({ cookie: session, username: myself } = await signUp());
-let failed = 0;
-for (const [name, run] of Object.entries(tests)) {
-  const t = performance.now();
-  try { await run(); console.log(`ok    ${name} (${Math.round(performance.now() - t)} ms)`); }
-  catch (e) { failed++; console.log(`FAIL  ${name}\n      ${e.message}`); }
+let count = 0, failed = 0;
+async function check(tests, together = false) {
+  const all = Object.entries(tests).map(([name, run]) => async () => {
+    const t = performance.now();
+    count++;
+    try { await run(); console.log(`ok    ${name} (${Math.round(performance.now() - t)} ms)`); }
+    catch (e) { failed++; console.log(`FAIL  ${name}\n      ${e.message}`); }
+  });
+  if (together) await Promise.all(all.map((run) => run()));
+  else for (const run of all) await run();
 }
-console.log(failed ? `${failed} of ${Object.keys(tests).length} failed` : `all ${Object.keys(tests).length} passed`);
+if (part !== "email") await check(tests);
+if (part !== "chat") {
+  if (mailbox) { await check(emailTests, true); await check(stuckTest); }
+  else { console.log("SMTP_PORT isn't set, so what needs email is not checked"); await check(withoutEmail); }
+}
+console.log(failed ? `${failed} of ${count} failed` : `all ${count} passed`);
 process.exit(failed ? 1 : 0);

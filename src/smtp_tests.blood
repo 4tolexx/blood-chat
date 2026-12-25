@@ -1,0 +1,122 @@
+namespace blood_chat.smtp
+
+priv const SECOND: u64 = 1_000_000_000
+
+priv fn letter(id: i64) -> Letter { Letter { id, sender: "chat@example.com", to: "ada@example.org", text: "Subject: Hi\n\nHello\n.\n..two\n" } }
+
+/// Answers the next client with all of `lines` at once, and answers with everything it said.
+priv fn serve(listener: std.os.Fd, lines: Vec<str>) -> str needs { std.sys.Net } fails { std.sys.IoError } {
+    let fd = std.sys.Net.accept(listener)?
+    defer std.sys.Net.close_quiet(move fd)
+    for l in lines { std.sys.Net.send(fd, "$l\r\n")? }
+    std.sys.Net.shutdown_write(fd)?
+    let heard = std.bytes.Bytes.new()
+    while (std.sys.Net.recv(fd, mut heard) ?? 0) > 0 {}
+    heard.to_str() ?? ""
+}
+
+/// What a client says to a service that answers with `lines` in turn, and how it ends. The service has
+/// everything ready from the start, so this needs no second thread.
+priv fn talk(user: str, lines: Vec<str>) -> (Outcome, str) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    let listener = http.listen_on(http.LOOPBACK, 0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let port = std.sys.Net.local_port(listener)?
+    scope {
+        let client = fork { deliver(Server { port, user: user.clone(), password: "secret" }, letter(1), 2 * SECOND) }
+        let heard = try { serve(listener, lines)? }
+        let outcome = client.join_ok()
+        (outcome, heard?)
+    }
+}
+
+test "a letter goes out with a login, and its dots survive" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (outcome, heard) = talk("ada", ["220-hello", "220 there", "250-me", "250-SIZE 1", "250 AUTH PLAIN", "235 ok", "250 ok", "250 ok", "354 go", "250 queued"])?
+        assert outcome == .Sent
+        // `openssl base64` gives the same for "\0ada\0secret".
+        assert heard == "EHLO localhost\r\nAUTH PLAIN AGFkYQBzZWNyZXQ=\r\nMAIL FROM:<chat@example.com>\r\nRCPT TO:<ada@example.org>\r\nDATA\r\nSubject: Hi\r\n\r\nHello\r\n..\r\n...two\r\n.\r\nQUIT\r\n"
+    }
+}
+
+test "without a user it doesn't log in" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (outcome, heard) = talk("", ["220 hi", "250 me", "250 ok", "251 ok", "354 go", "250 queued"])?
+        assert outcome == .Sent && !heard.contains("AUTH")
+    }
+}
+
+/// The service answers the recipient with `answer`.
+priv fn told_of_recipient(answer: str) -> Outcome needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError } {
+    talk("", ["220 hi", "250 me", "250 ok", answer.clone()])?.0
+}
+
+test "only an address that can't get email is given up on" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        for bad in ["550 5.1.1 no such user", "550 no such user", "553 bad", "552 5.2.2 full"] { assert told_of_recipient(bad)? is .Refused(_) }
+        for busy in ["450 4.2.1 later", "550 5.4.5 too many emails today", "550 5.7.1 looks like spam", "250-", "nonsense"] { assert told_of_recipient(busy)? is .Later(_) }
+        // Anywhere else a refusal is about us or the letter, not the address.
+        let (outcome, heard) = talk("ada", ["220 hi", "250 me", "535-5.7.8 wrong password", "535 5.7.8 see \tthe\x01 manual"])?
+        assert outcome == .Later("the service refused the login: 535 5.7.8 see ?the? manual")
+        assert !heard.contains("MAIL")
+    }
+}
+
+test "an answer is taken only when all of it is there" {
+    let whole = "250-a\r\n250-b\r\n250 c d\r\n"
+    for i in 0..whole.len() { assert first_answer(whole[..i])? is .None }
+    let .Some(found) = first_answer("${whole}354 next")? else { return assert false }
+    assert found.0 == Answer { code: 250, text: "c d" } && found.1 == whole.len()
+    assert first_answer("250\n")? is .Some(_)
+    for bad in ["25\n", "abc d\n", "2500 x\n", "\n", "250-ok\nhello\n"] { assert (try first_answer(bad)) is .Err(_) }
+}
+
+/// How long it took to give up on a service that accepts the connection and says nothing.
+priv fn wait_on_silence(patience_ns: u64, cancel_after_ns: Option<u64>) -> (Vec<Outcome>, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks } fails { std.sys.IoError }
+{
+    let listener = http.listen_on(http.LOOPBACK, 0)?
+    defer std.sys.Net.close_quiet(move listener)
+    let server = Server { port: std.sys.Net.local_port(listener)?, user: "", password: "" }
+    let letters = std.sync.Channel.unbounded<Letter>()
+    defer std.sync.Channel.release(move letters)
+    let receipts = std.sync.Channel.unbounded<Receipt>()
+    defer std.sync.Channel.release(move receipts)
+    for id in 1i64..=2 { let _ = letters.try_send(letter(id)) }
+    letters.close()
+    let before = std.sys.Clock.now()
+    let out: Vec<Outcome> = []
+    scope {
+        let sender = fork { run(letters, receipts, server, patience_ns) }
+        if cancel_after_ns is .Some(ns) {
+            let _ = receipts.recv_timeout(ns)
+            sender.cancel()
+        } else {
+            for id in 1i64..=2 { if receipts.recv_timeout(5 * SECOND) is .Ok(r) && r.id == id { out.push(r.outcome) } }
+            sender.join_ok()
+        }
+    }
+    (out, std.sys.Clock.now() - before)
+}
+
+test "a service that never answers is given up on, and the next letter is tried" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (outcomes, took) = wait_on_silence(300_000_000, .None)?
+        assert outcomes == [.Later("the service took too long"), .Later("the service took too long")]
+        assert took >= 600_000_000 && took < 2 * SECOND
+    }
+}
+
+test "stopping doesn't wait for a service that never answers" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        assert wait_on_silence(60 * SECOND, .Some(200_000_000))?.1 < 2 * SECOND
+    }
+}
+
+test "nobody listening is a reason to try later" {
+    provide { std.sys.Host } {
+        let listener = http.listen_on(http.LOOPBACK, 0)?
+        let port = try { std.sys.Net.local_port(listener)? }
+        std.sys.Net.close_quiet(move listener)
+        assert deliver(Server { port: port?, user: "", password: "" }, letter(1), SECOND) is .Later(_)
+    }
+}

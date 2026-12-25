@@ -1,6 +1,6 @@
 // Getting into an account and changing its keys: PROTOCOL.md, "Accounts". Knows nothing about the page.
 // The password and the keys never go to the server, only what keys.js makes of them.
-import { BadServer, MIN_PASSWORD, fromPassword, fromRecoveryKey, isRecoveryKey, keep, kept, newAccountKey, newRecoveryKey, passwordFor, recoveryFor, unseal } from "/keys.js";
+import { BadServer, MIN_PASSWORD, fromPassword, fromRecoveryKey, half, isRecoveryKey, keep, kept, newAccountKey, newRecoveryKey, passwordFor, recoveryFor, unseal } from "/keys.js";
 
 /** The server said no, or we did before asking it. `code` says why. */
 export class Refused extends Error {
@@ -16,6 +16,9 @@ async function ask(path, body) {
   if (!res.ok) throw new Refused(answer.code);
   return answer;
 }
+
+/** Whether this server sends email, so that an address is of any use. */
+export const sendsEmail = () => fetch("/ways").then((r) => r.json()).then((ways) => ways.email === true, () => false);
 
 /** Names are kept in small letters, and the keys are bound to the name, so it has to be the same here. */
 const clean = (name) => name.trim().toLowerCase();
@@ -34,24 +37,31 @@ async function open(answer, opener, username) {
 /** Without a place to keep the key, as in some private windows, the account still works. */
 const remember = (username, key, version) => keep(username, key, version).catch((e) => console.warn("The account key isn't kept in this browser.", e));
 
-/** `showKey` gets the new recovery key and answers whether the person has saved it. If not, nothing happens. */
-export async function signUp(name, password, showKey) {
+/** `showKey` gets the new recovery key and answers whether the person has saved it. If not, nothing happens.
+    `email` may be empty. Otherwise it is sent a link, and counts once that is opened. */
+export async function signUp(name, password, email, showKey) {
   const username = clean(name);
   checkLength(password);
+  // The server knows better, but by then the person would have saved a recovery key for nothing.
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Refused("bad_email");
   await ask("/register/start", { username });
   const recoveryKey = newRecoveryKey();
   if (!(await showKey(recoveryKey))) return null;
   const key = newAccountKey();
-  const user = await ask("/register", { username, password: await passwordFor(password, key, username, 1), recovery: await recoveryFor(recoveryKey, key, username, 1) });
+  const user = await ask("/register", { username, password: await passwordFor(password, key, username, 1), recovery: await recoveryFor(recoveryKey, key, username, 1), email: email || null });
   await remember(username, key, 1);
   return user;
 }
 
+/** `name` is a username or a confirmed email address. */
 export async function logIn(name, password) {
-  const username = clean(name);
-  const opener = await fromPassword(password, await ask("/login/start", { username }));
-  const user = await ask("/login", { username, secret: opener.secret });
+  const typed = clean(name);
+  const opener = await fromPassword(password, await ask("/login/start", { username: typed }));
+  const user = await ask("/login", { username: typed, secret: opener.secret });
+  const { username } = user;
   try {
+    // Only behind an address may there be another name than the one that was typed.
+    if (!typed.includes("@") && username !== typed) throw new BadServer("another name");
     await remember(username, await open(user, opener, username), user.key_version);
   } catch (e) {
     await fetch("/logout", { method: "POST" }).catch(() => {});
@@ -95,4 +105,42 @@ export async function changeRecovery(username, password, showKey) {
   if (!(await showKey(fresh))) return false;
   await ask("/recovery", { secret, recovery: await recoveryFor(fresh, key, username, version) });
   return true;
+}
+
+// Email.
+
+/** The confirmed address of whoever is logged in, "" for none, or null when we can't tell. */
+export const emailAddress = () => fetch("/email").then((r) => (r.ok ? r.json() : null)).then((a) => a?.email ?? null, () => null);
+
+/** Asks to make `email` the address of the account, or removes the one it has when `email` is empty. */
+export async function changeEmail(username, password, email) {
+  const { secret, key, version } = await unlock(username, password);
+  await ask("/email", { secret, email: email.trim(), by_email: email.trim() ? await half(password, key, username, version) : null });
+}
+
+/** Asks for a link by email: "forgot" for a new password, "device" to try the old one here after others used
+    up the tries. The answer never says whether anyone has this name. */
+export const askForLink = (what, name) => ask(`/${what}`, { username: clean(name) });
+
+/** These use up the link they came with, and answer with the username it was for. */
+export const confirmEmail = async (token) => (await ask("/email/confirm", { token })).username;
+export const openDevice = async (token) => (await ask("/device/open", { token })).username;
+
+/** Whose password a link resets. The link stays good. */
+export const checkReset = (token) => ask("/reset/start", { token });
+
+/** A new password and recovery key by email. The account key stays the same if this browser still has it.
+    Otherwise there is a new one, because the server can't open the old one either. */
+export async function reset(token, password, showKey) {
+  checkLength(password);
+  const { username, key_version } = await checkReset(token);
+  if (!Number.isSafeInteger(key_version) || key_version < 1) throw new BadServer("no version");
+  const known = await kept(username).catch(() => null);
+  if (known && known.version > key_version) throw new BadServer("an older key");
+  const [key, version] = known?.version === key_version ? [known.key, key_version] : [newAccountKey(), key_version + 1];
+  const recoveryKey = newRecoveryKey();
+  if (!(await showKey(recoveryKey))) return null;
+  const user = await ask("/reset", { token, key_version: version, password: await passwordFor(password, key, username, version), recovery: await recoveryFor(recoveryKey, key, username, version) });
+  await remember(username, key, version);
+  return user;
 }

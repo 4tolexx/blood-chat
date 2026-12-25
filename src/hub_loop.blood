@@ -98,17 +98,22 @@ pub linear enum Mail {
     Adopt(NewConn)
     /// Close every connection of this group with this code.
     Close { group: u64, code: u16 }
+    /// Send this text to every connection of an owner, except those of the group `but`.
+    Tell { owner: i64, but: u64, text: str }
 }
 
 pub fn Mail.adopt(move c: NewConn) -> Mail { .Adopt(move c) }
 
 pub fn Mail.close(group: u64, code: u16) -> Mail { .Close { group, code } }
 
+pub fn Mail.tell(owner: i64, but: u64, move text: str) -> Mail { .Tell { owner, but, text } }
+
 /// Disposes of mail nobody will read.
 pub fn Mail.discard(move m: Mail) needs { std.sys.Net } {
     match move m {
         .Adopt(c) => NewConn.close(move c)
         .Close { .. } => {}
+        .Tell { .. } => {}
     }
 }
 
@@ -192,6 +197,7 @@ pub fn run(move poller: std.sys.Poller, inbox: std.sync.Channel<Mail>, limits: L
                 .Ok(mail) => match move mail {
                     .Adopt(c) => adopt(mut t, mut poller, move c)
                     .Close { group, code } => close_group(mut t, mut poller, group, code)
+                    .Tell { owner, but, text } => tell_owner(mut t, mut poller, owner, but, text)
                 }
                 .Err(why) => {
                     if why is .Closed { open = false }
@@ -246,6 +252,14 @@ priv fn close_group(mut t: Table, mut poller: std.sys.Poller, group: u64, code: 
 {
     for slot in 0..t.conns.len() {
         if is_open(t, slot) && t.conns[slot].group == group { say_goodbye(mut t, mut poller, slot, code) }
+    }
+}
+
+priv fn tell_owner(mut t: Table, mut poller: std.sys.Poller, owner: i64, but: u64, text: str) needs { std.sys.Net, std.sys.Poll } {
+    for slot in 0..t.conns.len() {
+        if !is_open(t, slot) || t.conns[slot].close_by > 0 || t.conns[slot].owner != owner || t.conns[slot].group == but { continue }
+        queue(mut t, slot, http.WS_OPCODE_TEXT, text)
+        push_out(mut t, mut poller, slot)
     }
 }
 

@@ -2,13 +2,15 @@ namespace blood_chat.auth
 
 /// `n` stands for a password or a recovery key: every byte of what comes from it is `n`.
 priv fn hex(n: u8, len: u64) -> str { std.enc.hex_str(Vec.filled(len, n)) }
-priv fn new_password(n: u8) -> NewPassword { NewPassword { salt: hex(n, 16), memory_kib: MEMORY_KIB, passes: PASSES, secret: hex(n, 32), sealed_key: hex(n, 60) } }
+priv fn new_password(n: u8) -> NewPassword { NewPassword { salt: hex(n, 16), memory_kib: MEMORY_KIB, passes: PASSES, secret: hex(n, 32), sealed_key: hex(n, 60), by_email: .Some(by_email(n + 100)) } }
+/// The same password for logging in with an address.
+priv fn by_email(n: u8) -> ByEmail { ByEmail { salt: hex(n, 16), secret: hex(n, 32), sealed_key: hex(n, 60) } }
 priv fn new_recovery(n: u8) -> NewRecovery { NewRecovery { secret: hex(n, 32), sealed_key: hex(n, 60) } }
 
 priv fn try_register(name: str, password: NewPassword, recovery: NewRecovery) -> Option<Refusal>
     needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno }
 {
-    try { let _ = register(name, password, recovery)?; .None } catch { Refusal.BadUsername => .Some(.BadUsername), Refusal.BadKeys => .Some(.BadKeys), Refusal.UsernameTaken => .Some(.UsernameTaken), Refusal.WrongLogin => .Some(.WrongLogin), Refusal.WrongRecovery => .Some(.WrongRecovery), _ => ? }
+    try { let _ = register(name, password, recovery, .None)?; .None } catch { Refusal.BadUsername => .Some(.BadUsername), Refusal.BadKeys => .Some(.BadKeys), Refusal.UsernameTaken => .Some(.UsernameTaken), Refusal.WrongLogin => .Some(.WrongLogin), Refusal.WrongRecovery => .Some(.WrongRecovery), Refusal.BadEmail => .Some(.BadEmail), Refusal.EmailTaken => .Some(.EmailTaken), Refusal.BadLink => .Some(.BadLink), _ => ? }
 }
 
 /// Whether the secret is the right one. Anything but the plain refusal fails the test.
@@ -30,7 +32,7 @@ test "usernames are lowercased and limited to safe characters" {
 test "register, log in, look up, log out" {
     provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
         blood_chat.store.migrate()?
-        let first = register("Ada", new_password(1), new_recovery(2))?
+        let first = register("Ada", new_password(1), new_recovery(2), .None)?
         assert first.user.username == "ada"
         let found = who(first.token)? ?? return assert false
         assert found.id == first.user.id && found.username == first.user.username
@@ -49,14 +51,14 @@ test "register, log in, look up, log out" {
 test "a wrong secret and an unknown name are refused alike" {
     provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
         blood_chat.store.migrate()?
-        let _ = register("ada", new_password(1), new_recovery(2))?
+        let _ = register("ada", new_password(1), new_recovery(2), .None)?
         for (name, secret) in [("ada", hex(3, 32)), ("nobody", hex(1, 32)), ("ada", ""), ("ada", "zz"), ("not a name!", hex(1, 32)), ("ada", hex(2, 32)), ("ada", hex(1, 31))] {
             assert !logs_in(name, secret)?
         }
         for (name, secret) in [("ada", hex(3, 32)), ("nobody", hex(2, 32)), ("ada", ""), ("ada", hex(1, 32))] {
             assert !recovers(name, secret)?
         }
-        assert check_password("ada", hex(1, 32))?.0 == 1
+        assert check_password("ada", hex(1, 32))?.0.id == 1
         assert check_recovery("ADA", hex(2, 32))?.1.sealed_key == hex(2, 60)
     }
 }
@@ -64,7 +66,7 @@ test "a wrong secret and an unknown name are refused alike" {
 test "names are unique whatever their case, and keys have the right size and settings" {
     provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
         blood_chat.store.migrate()?
-        let _ = register("ada", new_password(1), new_recovery(2))?
+        let _ = register("ada", new_password(1), new_recovery(2), .None)?
         assert try_register("ADA", new_password(3), new_recovery(4))? == .Some(.UsernameTaken)
         assert try_register("b", new_password(3), new_recovery(4))? == .Some(.BadUsername)
         for bad in [
@@ -81,7 +83,7 @@ test "names are unique whatever their case, and keys have the right size and set
 test "a name nobody has gets settings that look real and stay the same" {
     provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
         blood_chat.store.migrate()?
-        let _ = register("ada", new_password(1), new_recovery(2))?
+        let _ = register("ada", new_password(1), new_recovery(2), .None)?
         assert settings("Ada")? == Settings { salt: hex(1, 16), memory_kib: MEMORY_KIB, passes: PASSES }
         let nobody = settings("nobody")?
         assert nobody.salt.len() == 32 && nobody.memory_kib == MEMORY_KIB && nobody.passes == PASSES
@@ -94,7 +96,7 @@ test "a name nobody has gets settings that look real and stay the same" {
 test "a new password ends the other sessions, and recovering ends them all" {
     provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
         blood_chat.store.migrate()?
-        let first = register("ada", new_password(1), new_recovery(2))?
+        let first = register("ada", new_password(1), new_recovery(2), .None)?
         let (second, _) = login("ada", hex(1, 32))?
         assert session_groups(first.user.id, first.token)? == [session_group(second.token)]
         change_password(first.user.id, new_password(3), first.token)?
@@ -104,7 +106,7 @@ test "a new password ends the other sessions, and recovering ends them all" {
         assert check_password("ada", hex(3, 32))?.1.sealed_key == hex(3, 60)
 
         let (user, _) = check_recovery("ada", hex(2, 32))?
-        let third = recover(move user, new_password(5), new_recovery(6))?
+        let third = recover(move user, 1, new_password(5), new_recovery(6))?
         assert who(first.token)? is .None
         assert who(third.token)? is .Some(_)
         // The old recovery key is used up.
@@ -116,7 +118,7 @@ test "a new password ends the other sessions, and recovering ends them all" {
 test "sessions expire, and expired ones are deleted at the next login" {
     provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
         blood_chat.store.migrate()?
-        let old = register("ada", new_password(1), new_recovery(2))?
+        let old = register("ada", new_password(1), new_recovery(2), .None)?
         std.sys.Clock.TestControl.advance(std.time.seconds(SESSION_SECONDS.to_i64() - 1))
         assert who(old.token)? is .Some(_)
         std.sys.Clock.TestControl.advance(std.time.seconds(1))
@@ -129,7 +131,7 @@ test "sessions expire, and expired ones are deleted at the next login" {
 test "the database holds neither the secrets nor the token" {
     provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
         blood_chat.store.migrate()?
-        let s = register("ada", new_password(1), new_recovery(2))?
+        let s = register("ada", new_password(1), new_recovery(2), .None)?
         let token = s.token
         assert sql"SELECT count(*) FROM sessions WHERE token_hash = $token".scalar<i64>()? == 0
         assert sql.scalar<i64>("SELECT count(*) FROM passwords WHERE length(secret_hash) = 32 AND secret_hash <> x'${hex(1, 32)}'", [])? == 1
@@ -148,5 +150,100 @@ test "a device is known by a mark that only we can make, and for one name" {
         for bad in ["", ".", nonce.clone(), "$nonce.", "$nonce.${"0".repeat(64)}", "$mark.x", "${"0".repeat(32)}${mark[32..]}"] {
             assert known_device("ada", bad)? is .None
         }
+    }
+}
+
+test "only plain addresses pass, in small letters" {
+    assert clean_email("Ada.L+chat@Example.co.UK") == .Some("ada.l+chat@example.co.uk")
+    assert clean_email("o'neil_$$1@a-b.xn--p1ai") == .Some("o'neil_$$1@a-b.xn--p1ai")
+    let long = "a".repeat(64)
+    assert clean_email("$long@x.org") is .Some(_)
+    for bad in [
+        "", "@", "ada", "ada@", "@x.org", "ada@x", "ada@x.", "ada@.org", "ada@x..org", "a@b@x.org", ".a@x.org", "a.@x.org", "a..b@x.org",
+        "a b@x.org", "a@x.org ", "a@x.org\r\nRCPT TO:<b@x.org>", "a@x.org\n", "a\0@x.org", "<a@x.org>", "a@x.org>", "\"a b\"@x.org", "a@[127.0.0.1]", "a@127.0.0.1",
+        "a@-x.org", "a@x-.org", "a@x_y.org", "adé@x.org", "ada@gıthub.com", "${long}a@x.org", "a@${"a".repeat(64)}.org", "a@${"a.".repeat(130)}org",
+    ] { assert clean_email(bad) is .None }
+}
+
+/// Registers Ada with an address that she has confirmed.
+priv fn ada_with_address() -> Session needs { sql.Db, std.sys.Random, std.sys.Clock } fails { Refusal, sql.Error, std.os.Errno } {
+    blood_chat.store.migrate()?
+    let s = register("ada", new_password(1), new_recovery(2), .Some("Ada@x.org"))?
+    let _ = confirm_email(new_link(blood_chat.store.CONFIRM, s.user.id, "ada@x.org")?)?
+    s
+}
+
+test "an address logs in only once confirmed, and nothing shows whose it is" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        blood_chat.store.migrate()?
+        let s = register("ada", new_password(1), new_recovery(2), .Some("ada@x.org"))?
+        let before = settings("ada@x.org")?
+        assert before.salt != hex(1, 16) && before.salt != hex(101, 16)
+        assert !logs_in("ada@x.org", hex(101, 32))?
+        assert confirm_email(new_link(blood_chat.store.CONFIRM, s.user.id, "ada@x.org")?)? == s.user
+        assert settings("ADA@X.org")?.salt == hex(101, 16) && settings("ada")?.salt == hex(1, 16)
+        let (session, key) = login("Ada@X.org", hex(101, 32))?
+        assert session.user == s.user && key.sealed_key == hex(101, 60)
+        // Each way takes only its own secret.
+        assert !logs_in("ada@x.org", hex(1, 32))? && !logs_in("ada", hex(101, 32))?
+        assert username_of("ADA@x.org")? == "ada" && username_of("Ada")? == "ada" && username_of("ben@x.org")? == ""
+    }
+}
+
+test "one salt for name and address is refused" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        blood_chat.store.migrate()?
+        let same = NewPassword { by_email: .Some(ByEmail { salt: hex(1, 16), ..by_email(9) }), ..new_password(1) }
+        assert try_register("ada", same, new_recovery(2))? == .Some(.BadKeys)
+        assert try_register("ada", NewPassword { by_email: .Some(ByEmail { secret: "", ..by_email(9) }), ..new_password(1) }, new_recovery(2))? == .Some(.BadKeys)
+    }
+}
+
+/// Whether a link is refused. Anything but that one refusal fails the test.
+priv fn is_dead(kind: str, token: str) -> bool needs { sql.Db, std.sys.Clock } fails { Refusal, sql.Error } {
+    try { let _ = check_link(kind, token)?; false } catch { Refusal.BadLink => true, _ => ? }
+}
+
+test "a link works once, for its own purpose, for 30 minutes, and while its address is the account's" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        let ada = ada_with_address()?.user.id
+        let device = new_link(blood_chat.store.DEVICE, ada, "ada@x.org")?
+        let reset_link = new_link(blood_chat.store.RESET, ada, "ada@x.org")?
+        assert is_dead(blood_chat.store.RESET, device)? && is_dead(blood_chat.store.CONFIRM, device)? && is_dead(blood_chat.store.DEVICE, reset_link)?
+        assert is_dead(blood_chat.store.DEVICE, "")? && is_dead(blood_chat.store.DEVICE, hex(0, 32))?
+        assert open_device_link(device)? == "ada"
+        assert is_dead(blood_chat.store.DEVICE, device)?
+
+        let first = reset(check_link(blood_chat.store.RESET, reset_link)?, 1, new_password(3), new_recovery(4))?
+        assert who(first.token)? is .Some(_) && is_dead(blood_chat.store.RESET, reset_link)?
+        assert !logs_in("ada", hex(1, 32))? && logs_in("ada", hex(3, 32))? && !logs_in("ada@x.org", hex(101, 32))? && logs_in("ada@x.org", hex(103, 32))?
+
+        let late = new_link(blood_chat.store.RESET, ada, "ada@x.org")?
+        std.sys.Clock.TestControl.advance(std.time.seconds(1799))
+        assert !is_dead(blood_chat.store.RESET, late)?
+        std.sys.Clock.TestControl.advance(std.time.seconds(1))
+        assert is_dead(blood_chat.store.RESET, late)?
+
+        // Even one that was somehow left behind.
+        let _ = blood_chat.store.set_address(ada, .Some("new@x.org"), now_ms())?
+        assert is_dead(blood_chat.store.RESET, new_link(blood_chat.store.RESET, ada, "ada@x.org")?)?
+        assert !is_dead(blood_chat.store.RESET, new_link(blood_chat.store.RESET, ada, "new@x.org")?)?
+    }
+}
+
+test "a reset takes the old account key or the next one, and no other" {
+    assert can_follow(3, 3) && can_follow(4, 3)
+    for bad in [2i64, 5, 0, -1, std.i64.MIN, std.i64.MAX] { assert !can_follow(bad, 3) }
+}
+
+test "whoever asks second for the same address is told that it is taken" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        blood_chat.store.migrate()?
+        for name in ["ada", "ben"] { let _ = register(name, new_password(1), new_recovery(2), .Some("both@x.org"))? }
+        let ada = new_link(blood_chat.store.CONFIRM, 1, "both@x.org")?
+        let ben = new_link(blood_chat.store.CONFIRM, 2, "both@x.org")?
+        assert confirm_email(ben)?.username == "ben"
+        assert try { let _ = confirm_email(ada)?; false } catch { Refusal.EmailTaken => true, _ => ? }
+        assert username_of("both@x.org")? == "ben"
     }
 }

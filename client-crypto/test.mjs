@@ -66,7 +66,12 @@ const tests = {
     const key = keys.newAccountKey();
     const [a, b] = await Promise.all([1, 2].map(() => keys.passwordFor("correct horse", key, "ada", 1)));
     assert.notEqual(a.salt, b.salt); assert.notEqual(a.secret, b.secret); assert.notEqual(a.sealed_key, b.sealed_key);
-    assert.equal(hex(await keys.unseal({ key_version: 1, sealed_key: a.sealed_key }, await keys.fromPassword("correct horse", a), "ada")), hex(key));
+    for (const part of [a, a.by_email]) {
+      const settings = { ...SETTINGS, salt: part.salt };
+      assert.equal(hex(await keys.unseal({ key_version: 1, sealed_key: part.sealed_key }, await keys.fromPassword("correct horse", settings), "ada")), hex(key));
+    }
+    // With one salt for both, the email address would show the username.
+    assert.notEqual(a.salt, a.by_email.salt); assert.notEqual(a.secret, a.by_email.secret);
   },
   async "a lying server gets nothing"() {
     const weaker = [{ memory_kib: 65535 }, { memory_kib: 8 }, { passes: 2 }, { passes: 0 }, { memory_kib: -1 }];

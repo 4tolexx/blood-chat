@@ -1,12 +1,13 @@
 namespace blood_chat.store
 
-priv fn password(n: u8) -> Password { Password { salt: [n], memory_kib: 1, passes: 1, secret_hash: [n], sealed_key: [n] } }
+priv fn password(n: u8) -> Passwords { Passwords { by_name: half(n), by_email: .Some(half(n + 100)) } }
+priv fn half(n: u8) -> Password { Password { salt: [n], memory_kib: 1, passes: 1, secret_hash: [n], sealed_key: [n] } }
 priv fn recovery(n: u8) -> Recovery { Recovery { secret_hash: [n], sealed_key: [n] } }
 
 /// Three users, ids 1 to 3.
 priv fn three_users() needs { sql.Db } fails { sql.Error } {
     migrate()?
-    for name in ["ada", "ben", "cy"] { let _ = add_account(name, password(1), recovery(2), 0)? }
+    for name in ["ada", "ben", "cy"] { let _ = add_account(name, password(1), recovery(2), .None, 0)? }
 }
 
 /// A database as it was after `version`, with users as they were then.
@@ -187,8 +188,8 @@ test "someone who wrote before strangers were limited may write five more" {
     provide { sql.sqlite.Memory } {
         from_before(4, [])?
         up_to(5)?
-        for name in ["ada", "ben"] { let _ = add_account(name, password(1), recovery(2), 0)? }
-        sql.exec_script("INSERT INTO talks(user_id, peer_id, wrote, last_read_id) VALUES (1, 2, 1, 0)")?
+        // `add_account` needs the tables of today.
+        sql.exec_script("INSERT INTO users(username, created_at) VALUES ('ada', 0), ('ben', 0); INSERT INTO talks(user_id, peer_id, wrote, last_read_id) VALUES (1, 2, 1, 0)")?
         migrate()?
         assert stored(try_sending(1, "ben", "a", 7, LOTS)?) == 5
         assert stored(try_sending(2, "ada", "b", 7, LOTS)?) == 7
@@ -231,13 +232,13 @@ test "a database with accounts from before is refused, and left as it was" {
 test "an account is stored whole or not at all" {
     provide { sql.sqlite.Memory } {
         three_users()?
-        assert (try add_account("ada", password(7), recovery(8), 0)) is .Err(sql.Error.UniqueViolation)
+        assert (try add_account("ada", password(7), recovery(8), .None, 0)) is .Err(sql.Error.UniqueViolation)
         sql.exec_script("CREATE TRIGGER no_seven BEFORE INSERT ON recovery_keys WHEN NEW.secret_hash = x'07' BEGIN SELECT RAISE(ABORT, 'seven'); END")?
-        assert (try add_account("dan", password(7), recovery(7), 0)) is .Err(_)
+        assert (try add_account("dan", password(7), recovery(7), .None, 0)) is .Err(_)
         assert !has_user("dan")?
         assert sql.scalar<i64>("SELECT count(*) FROM passwords", [])? == 3
         // Recovering replaces both ways in, or neither.
-        assert (try recover(1, password(7), recovery(7))) is .Err(_)
+        assert (try recover(1, password(7), recovery(7), 1, RECOVERED, 0)) is .Err(_)
         assert (password_of("ada")? ?? return assert false).secret_hash == [1]
     }
 }
@@ -247,15 +248,116 @@ test "changing the password keeps one session, recovering keeps none, and nobody
         three_users()?
         for t in [1u8, 2, 3] { add_session([t], 1, 1000)? }
         add_session([9], 2, 1000)?
-        change_password(1, password(5), [2])?
+        change_password(1, password(5), [2], 0)?
         let left = sessions_of(1)?
         assert left.len() == 1 && left[0].token_hash == [2]
         assert (password_of("ada")? ?? return assert false).sealed_key == [5]
         assert (recovery_of("ada")? ?? return assert false).sealed_key == [2]
-        recover(1, password(6), recovery(7))?
+        recover(1, password(6), recovery(7), 1, RECOVERED, 0)?
         assert sessions_of(1)?.len() == 0 && sessions_of(2)?.len() == 1
         assert (password_of("ada")? ?? return assert false).sealed_key == [6]
         assert (recovery_of("ada")? ?? return assert false).sealed_key == [7]
         assert (password_of("ben")? ?? return assert false).sealed_key == [1]
+    }
+}
+
+/// What waits to be sent, as "kind address", in order.
+priv fn waiting() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for m in due_mail(std.i64.MAX, 100)? { out.push("${m.kind} ${m.address}") }
+    out
+}
+
+test "an address counts once it is confirmed, for one account, and the old one hears of a change" {
+    provide { sql.sqlite.Memory } {
+        three_users()?
+        ask_to_confirm(1, "a@x.org", .Some(half(9)), 0)?
+        ask_to_confirm(2, "a@x.org", .None, 0)?
+        assert address_of(1)? is .None && owner_of("a@x.org")? is .None && password_by_email("a@x.org")? is .None
+        assert waiting()? == ["confirm a@x.org", "confirm a@x.org"]
+        assert set_address(1, .Some("a@x.org"), 0)?
+        assert !set_address(2, .Some("a@x.org"), 0)?
+        assert owner_of("a@x.org")? == .Some(User { id: 1, username: "ada" }) && address_of(2)? is .None
+        assert (password_by_email("a@x.org")? ?? return assert false).secret_hash == [9]
+        // Confirming takes back the account's own links, and nobody else's.
+        assert waiting()? == ["confirm a@x.org"]
+        assert set_address(1, .Some("a@x.org"), 0)? && waiting()?.len() == 1
+        assert set_address(1, .Some("b@x.org"), 0)?
+        assert set_address(1, .None, 0)?
+        assert waiting()? == ["confirm a@x.org", "address gone a@x.org", "address gone b@x.org"]
+        assert set_address(2, .Some("a@x.org"), 0)?
+    }
+}
+
+test "every change to a way in is told to the confirmed address, and takes back all links" {
+    provide { sql.sqlite.Memory } {
+        three_users()?
+        change_password(1, password(5), [], 0)?
+        assert waiting()?.len() == 0
+        let _ = set_address(1, .Some("a@x.org"), 0)?
+        for round in 0..3 {
+            for kind in [CONFIRM, RESET, DEVICE] {
+                add_link(kind, std.bytes.of_str("$kind$round"), 1, "a@x.org", 1000, 0)?
+                queue_mail(kind, 1, "a@x.org", 0)?
+            }
+            add_link(RESET, std.bytes.of_str("ben$round"), 2, "b@x.org", 1000, 0)?
+            if round == 0 { change_password(1, password(6), [], 0)? } else { recover(1, password(6), recovery(6), 1, if round == 1 { RECOVERED } else { WAS_RESET }, 0)? }
+            for kind in [CONFIRM, RESET, DEVICE] { assert link(kind, std.bytes.of_str("$kind$round"), 0)? is .None }
+            assert link(RESET, std.bytes.of_str("ben$round"), 0)? is .Some(_)
+        }
+        change_recovery(1, recovery(7), 0)?
+        assert waiting()? == ["password changed a@x.org", "recovered a@x.org", "was reset a@x.org", "recovery key changed a@x.org"]
+    }
+}
+
+test "a link is good for its purpose and its time, and old ones are cleared away" {
+    provide { sql.sqlite.Memory } {
+        three_users()?
+        add_link(RESET, [1], 1, "a@x.org", 1000, 0)?
+        assert link(RESET, [1], 999)? == .Some(Link { user_id: 1, username: "ada", key_version: 1, address: "a@x.org" })
+        assert link(RESET, [1], 1000)? is .None && link(DEVICE, [1], 0)? is .None && link(RESET, [2], 0)? is .None
+        add_link(RESET, [3], 1, "a@x.org", 3000, 1000)?
+        assert sql.scalar<i64>("SELECT count(*) FROM mail_tokens", [])? == 1
+        remove_link([3])?
+        assert link(RESET, [3], 0)? is .None
+    }
+}
+
+test "a password without its part for the address stops the old one there too" {
+    provide { sql.sqlite.Memory } {
+        three_users()?
+        let _ = set_address(1, .Some("a@x.org"), 0)?
+        assert (password_by_email("a@x.org")? ?? return assert false).secret_hash == [101]
+        change_password(1, Passwords { by_name: half(5), by_email: .None }, [], 0)?
+        assert password_by_email("a@x.org")? is .None
+    }
+}
+
+test "a reset with a new account key keeps what opens the old one" {
+    provide { sql.sqlite.Memory } {
+        three_users()?
+        recover(1, password(5), recovery(6), 1, WAS_RESET, 0)?
+        assert sql.scalar<i64>("SELECT count(*) FROM old_recovery_keys", [])? == 0
+        recover(1, password(7), recovery(8), 2, WAS_RESET, 0)?
+        assert sql.scalar<i64>("SELECT count(*) FROM old_recovery_keys WHERE user_id = 1 AND key_version = 1 AND secret_hash = x'06' AND sealed_key = x'06'", [])? == 1
+        assert (recovery_of("ada")? ?? return assert false).key_version == 2 && (recovery_of("ben")? ?? return assert false).key_version == 1
+    }
+}
+
+test "an email that couldn't be sent waits twice as long each time, up to a limit" {
+    provide { sql.sqlite.Memory } {
+        three_users()?
+        queue_mail(RESET, 1, "a@x.org", 0)?
+        let waits: Vec<i64> = []
+        let now: i64 = 0
+        for _ in 0..5 {
+            postpone_mail(1, now, 10, 60)?
+            let due = sql.scalar<i64>("SELECT due_at FROM mail_queue", [])?
+            assert due_mail(due - 1, 10)?.len() == 0 && due_mail(due, 10)?.len() == 1
+            waits.push(due - now)
+            now = due
+        }
+        assert waits == [10, 20, 40, 60, 60]
+        postpone_mail(99, 0, 10, 60)?
     }
 }

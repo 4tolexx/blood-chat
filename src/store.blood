@@ -93,6 +93,64 @@ priv const KEYS: str = """
 /// on. Whoever wrote before this was counted starts at 0.
 priv const STRANGERS: str = "ALTER TABLE talks ADD COLUMN unanswered INTEGER NOT NULL DEFAULT 0;"
 
+/// Email. `emails` holds confirmed addresses only, so nobody can sit on someone else's. A link's token is
+/// kept as a hash, and is made when its email is about to go out: the waiting ones hold nothing secret.
+/// `email_passwords` is `passwords` once more with a salt of its own, for logging in with the address. With
+/// the same salt, anyone could tell which username an address belongs to.
+/// A reset can leave the account key behind. What still opens it moves to `old_recovery_keys`.
+priv const EMAIL: str = """
+    CREATE TABLE emails (
+        user_id INTEGER PRIMARY KEY REFERENCES users(id),
+        address TEXT NOT NULL UNIQUE
+    );
+    CREATE TABLE email_passwords (
+        user_id INTEGER PRIMARY KEY REFERENCES users(id),
+        salt BLOB NOT NULL,
+        memory_kib INTEGER NOT NULL,
+        passes INTEGER NOT NULL,
+        secret_hash BLOB NOT NULL,
+        sealed_key BLOB NOT NULL
+    );
+    CREATE TABLE mail_queue (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        address TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        due_at INTEGER NOT NULL,
+        tries INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE INDEX mail_queue_by_due ON mail_queue(due_at);
+    CREATE INDEX mail_queue_by_user ON mail_queue(user_id);
+    CREATE TABLE mail_tokens (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        token_hash BLOB NOT NULL UNIQUE,
+        kind TEXT NOT NULL,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        address TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
+    );
+    CREATE INDEX mail_tokens_by_expiry ON mail_tokens(expires_at);
+    CREATE INDEX mail_tokens_by_user ON mail_tokens(user_id);
+    CREATE TABLE old_recovery_keys (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        key_version INTEGER NOT NULL,
+        secret_hash BLOB NOT NULL,
+        sealed_key BLOB NOT NULL
+    );
+    """
+
+/// Emails with a link that does something. The rest only tell about a change that was made.
+pub const CONFIRM: str = "confirm"
+pub const RESET: str = "reset"
+pub const DEVICE: str = "device"
+pub const PASSWORD_CHANGED: str = "password changed"
+pub const RECOVERY_CHANGED: str = "recovery key changed"
+pub const RECOVERED: str = "recovered"
+pub const WAS_RESET: str = "was reset"
+pub const ADDRESS_GONE: str = "address gone"
+
 /// What someone may write to a person who has never written to them.
 priv const MAX_UNANSWERED: i64 = 5
 priv const ANSWERED: i64 = -1
@@ -114,6 +172,14 @@ pub struct Password {
     pub sealed_key: Vec<u8>
 }
 
+/// The same password for logging in with the username, and with the email address. Clients from before
+/// email don't make the second.
+@derive(Eq)
+pub struct Passwords {
+    pub by_name: Password
+    pub by_email: Option<Password>
+}
+
 /// The same for a recovery key, which is random and needs no salt.
 @derive(Eq)
 pub struct Recovery {
@@ -124,6 +190,7 @@ pub struct Recovery {
 @derive(sql.Row, Eq)
 pub struct PasswordRow {
     pub user_id: i64
+    pub username: str
     pub key_version: i64
     pub salt: Vec<u8>
     pub memory_kib: i64
@@ -148,6 +215,7 @@ priv fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 4, name: "space", up: SPACE },
         sql.Migration { version: 5, name: "keys", up: KEYS },
         sql.Migration { version: 6, name: "strangers", up: STRANGERS },
+        sql.Migration { version: 7, name: "email", up: EMAIL },
     ]
 }
 
@@ -165,13 +233,15 @@ pub fn server_secret(name: str, fresh: Vec<u8>) -> Vec<u8> needs { sql.Db } fail
     sql"SELECT value FROM server_secrets WHERE name = $name".scalar<Vec<u8>>()?
 }
 
-/// Adds an account and answers its id. Fails `UniqueViolation` when the name is taken.
-pub fn add_account(username: str, password: Password, recovery: Recovery, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+/// Adds an account and answers its id. Fails `UniqueViolation` when the name is taken. `address` is sent a
+/// link to confirm it, and doesn't count before.
+pub fn add_account(username: str, password: Passwords, recovery: Recovery, address: Option<str>, now_ms: i64) -> i64 needs { sql.Db } fails { sql.Error } {
     sql.tx_write({ mut t =>
         provide { sql.InTx(t.id()) } {
             let id = sql"INSERT INTO users(username, created_at) VALUES($username, $now_ms) RETURNING id".scalar<i64>()?
             put_password(id, password)?
             put_recovery(id, recovery)?
+            if address is .Some(a) { queue_mail(CONFIRM, id, a, now_ms)? }
             id
         }
     })?
@@ -182,7 +252,12 @@ pub fn has_user(username: str) -> bool needs { sql.Db } fails { sql.Error } {
 }
 
 pub fn password_of(username: str) -> Option<PasswordRow> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT p.user_id, u.key_version, p.salt, p.memory_kib, p.passes, p.secret_hash, p.sealed_key FROM users u JOIN passwords p ON p.user_id = u.id WHERE u.username = $username".query_opt<PasswordRow>()?
+    sql"SELECT p.user_id, u.username, u.key_version, p.salt, p.memory_kib, p.passes, p.secret_hash, p.sealed_key FROM users u JOIN passwords p ON p.user_id = u.id WHERE u.username = $username".query_opt<PasswordRow>()?
+}
+
+/// The same for whoever has confirmed `address`.
+pub fn password_by_email(address: str) -> Option<PasswordRow> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT p.user_id, u.username, u.key_version, p.salt, p.memory_kib, p.passes, p.secret_hash, p.sealed_key FROM emails e JOIN users u ON u.id = e.user_id JOIN email_passwords p ON p.user_id = e.user_id WHERE e.address = $address".query_opt<PasswordRow>()?
 }
 
 pub fn recovery_of(username: str) -> Option<RecoveryRow> needs { sql.Db } fails { sql.Error } {
@@ -190,41 +265,220 @@ pub fn recovery_of(username: str) -> Option<RecoveryRow> needs { sql.Db } fails 
 }
 
 /// Replaces the password, and ends every session but the one behind `keep`.
-pub fn change_password(user_id: i64, password: Password, keep: Vec<u8>) needs { sql.Db } fails { sql.Error } {
+pub fn change_password(user_id: i64, password: Passwords, keep: Vec<u8>, now_ms: i64) needs { sql.Db } fails { sql.Error } {
     sql.tx_write({ mut t =>
         provide { sql.InTx(t.id()) } {
             put_password(user_id, password)?
             for s in sessions_of(user_id)? { if s.token_hash != keep { remove_session_row(s.id)? } }
+            cancel_links(user_id)?
+            tell_owner(PASSWORD_CHANGED, user_id, now_ms)?
         }
     })?
 }
 
-/// Replaces the password and the recovery key together, and ends every session.
-pub fn recover(user_id: i64, password: Password, recovery: Recovery) needs { sql.Db } fails { sql.Error } {
+pub fn change_recovery(user_id: i64, recovery: Recovery, now_ms: i64) needs { sql.Db } fails { sql.Error } {
     sql.tx_write({ mut t =>
         provide { sql.InTx(t.id()) } {
+            put_recovery(user_id, recovery)?
+            tell_owner(RECOVERY_CHANGED, user_id, now_ms)?
+        }
+    })?
+}
+
+/// Replaces the password and the recovery key together, and ends every session. `how` is `RECOVERED` or
+/// `WAS_RESET`. They hold the account key of `key_version`, and if that is a new one, the old recovery key
+/// is kept beside: it is all that still opens the old account key.
+pub fn recover(user_id: i64, password: Passwords, recovery: Recovery, key_version: i64, how: str, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } {
+            if sql"SELECT key_version FROM users WHERE id = $user_id".scalar<i64>()? != key_version {
+                let _ = sql"INSERT INTO old_recovery_keys(user_id, key_version, secret_hash, sealed_key) SELECT r.user_id, u.key_version, r.secret_hash, r.sealed_key FROM users u JOIN recovery_keys r ON r.user_id = u.id WHERE u.id = $user_id".exec()?
+                let _ = sql"UPDATE users SET key_version = $key_version WHERE id = $user_id".exec()?
+            }
             put_password(user_id, password)?
             put_recovery(user_id, recovery)?
             for s in sessions_of(user_id)? { remove_session_row(s.id)? }
+            cancel_links(user_id)?
+            tell_owner(how, user_id, now_ms)?
         }
     })?
 }
 
-priv fn put_password(user_id: i64, p: Password) needs { sql.Db } fails { sql.Error } {
+priv fn put_password(user_id: i64, p: Passwords) needs { sql.Db } fails { sql.Error } {
+    let salt = p.by_name.salt
+    let memory_kib = p.by_name.memory_kib
+    let passes = p.by_name.passes
+    let secret_hash = p.by_name.secret_hash
+    let sealed_key = p.by_name.sealed_key
+    let _ = sql"DELETE FROM passwords WHERE user_id = $user_id".exec()?
+    let _ = sql"INSERT INTO passwords(user_id, salt, memory_kib, passes, secret_hash, sealed_key) VALUES($user_id, $salt, $memory_kib, $passes, $secret_hash, $sealed_key)".exec()?
+    // The old one goes in any case, or the old password would still work with the address.
+    let _ = sql"DELETE FROM email_passwords WHERE user_id = $user_id".exec()?
+    if p.by_email is .Some(e) { put_email_password(user_id, e)? }
+}
+
+priv fn put_email_password(user_id: i64, p: Password) needs { sql.Db } fails { sql.Error } {
     let salt = p.salt
     let memory_kib = p.memory_kib
     let passes = p.passes
     let secret_hash = p.secret_hash
     let sealed_key = p.sealed_key
-    let _ = sql"DELETE FROM passwords WHERE user_id = $user_id".exec()?
-    let _ = sql"INSERT INTO passwords(user_id, salt, memory_kib, passes, secret_hash, sealed_key) VALUES($user_id, $salt, $memory_kib, $passes, $secret_hash, $sealed_key)".exec()?
+    let _ = sql"DELETE FROM email_passwords WHERE user_id = $user_id".exec()?
+    let _ = sql"INSERT INTO email_passwords(user_id, salt, memory_kib, passes, secret_hash, sealed_key) VALUES($user_id, $salt, $memory_kib, $passes, $secret_hash, $sealed_key)".exec()?
 }
 
-pub fn put_recovery(user_id: i64, r: Recovery) needs { sql.Db } fails { sql.Error } {
+priv fn put_recovery(user_id: i64, r: Recovery) needs { sql.Db } fails { sql.Error } {
     let secret_hash = r.secret_hash
     let sealed_key = r.sealed_key
     let _ = sql"DELETE FROM recovery_keys WHERE user_id = $user_id".exec()?
     let _ = sql"INSERT INTO recovery_keys(user_id, secret_hash, sealed_key) VALUES($user_id, $secret_hash, $sealed_key)".exec()?
+}
+
+// Email.
+
+/// The confirmed address of a user.
+pub fn address_of(user_id: i64) -> Option<str> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT address FROM emails WHERE user_id = $user_id".scalar_opt<str>()?
+}
+
+/// Whoever has confirmed `address`.
+pub fn owner_of(address: str) -> Option<User> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT u.id, u.username FROM emails e JOIN users u ON u.id = e.user_id WHERE e.address = $address".query_opt<User>()?
+}
+
+@derive(sql.Row, Eq, Show)
+pub struct Confirmed {
+    pub id: i64
+    pub address: str
+}
+
+/// The user behind a username or an address, if they have confirmed one.
+pub fn confirmed(name: str) -> Option<Confirmed> needs { sql.Db } fails { sql.Error } {
+    if name.contains("@") { return sql"SELECT user_id AS id, address FROM emails WHERE address = $name".query_opt<Confirmed>()? }
+    sql"SELECT u.id, e.address FROM users u JOIN emails e ON e.user_id = u.id WHERE u.username = $name".query_opt<Confirmed>()?
+}
+
+/// Sends `address` a link that will make it the user's. What waits for another address no longer counts.
+pub fn ask_to_confirm(user_id: i64, address: str, password: Option<Password>, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } {
+            if password is .Some(p) { put_email_password(user_id, p)? }
+            cancel(user_id, .Some(CONFIRM))?
+            queue_mail(CONFIRM, user_id, address, now_ms)?
+        }
+    })?
+}
+
+/// Sets the confirmed address of a user, or removes it, and tells the one it replaces. Answers false,
+/// having done nothing, when someone else has confirmed the address meanwhile.
+pub fn set_address(user_id: i64, address: Option<str>, now_ms: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } {
+            if address is .Some(a) && owner_of(a)? is .Some(other) && other.id != user_id { return false }
+            let old = address_of(user_id)?
+            if old is .Some(o) && address != old { queue_mail(ADDRESS_GONE, user_id, o, now_ms)? }
+            let _ = sql"DELETE FROM emails WHERE user_id = $user_id".exec()?
+            if address is .Some(a) { let _ = sql"INSERT INTO emails(user_id, address) VALUES($user_id, $a)".exec()? }
+            // Links that went to the old address, too.
+            cancel_links(user_id)?
+            true
+        }
+    })?
+}
+
+/// An email that waits to be sent.
+@derive(sql.Row, Eq, Show)
+pub struct Mail {
+    pub id: i64
+    pub kind: str
+    pub user_id: i64
+    pub username: str
+    pub address: str
+    pub created_at: i64
+    pub tries: i64
+}
+
+pub fn queue_mail(kind: str, user_id: i64, address: str, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO mail_queue(kind, user_id, address, created_at, due_at) VALUES($kind, $user_id, $address, $now_ms, $now_ms)".exec()?
+}
+
+/// Tells the confirmed address, if there is one, about a change to the account.
+priv fn tell_owner(kind: str, user_id: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    if address_of(user_id)? is .Some(a) { queue_mail(kind, user_id, a, now_ms)? }
+}
+
+/// Up to `limit` emails that should go out now, the longest due first.
+pub fn due_mail(now_ms: i64, limit: i64) -> Vec<Mail> needs { sql.Db } fails { sql.Error } {
+    let rows = sql"SELECT id FROM mail_queue INDEXED BY mail_queue_by_due WHERE due_at <= $now_ms ORDER BY due_at LIMIT $limit".query_as<RowId>()?
+    let out: Vec<Mail> = []
+    for r in rows {
+        let id = r.id
+        out.push(sql"SELECT m.id, m.kind, m.user_id, u.username, m.address, m.created_at, m.tries FROM mail_queue m JOIN users u ON u.id = m.user_id WHERE m.id = $id".query_one<Mail>()?)
+    }
+    out
+}
+
+pub fn remove_mail(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM mail_queue WHERE id = $id".exec()?
+}
+
+/// Tries an email again after `first_ms`, then twice that, and so on up to `most_ms`.
+pub fn postpone_mail(id: i64, now_ms: i64, first_ms: i64, most_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let .Some(tries) = sql"SELECT tries FROM mail_queue WHERE id = $id".scalar_opt<i64>()? else { return }
+    let wait = first_ms
+    for _ in 0..tries { if wait < most_ms { wait = std.num.min(2 * wait, most_ms) } }
+    let due_ms = now_ms + wait
+    let _ = sql"UPDATE mail_queue SET due_at = $due_ms, tries = tries + 1 WHERE id = $id".exec()?
+}
+
+/// What a link in an email is good for, while it is.
+@derive(sql.Row, Eq, Show)
+pub struct Link {
+    pub user_id: i64
+    pub username: str
+    pub key_version: i64
+    pub address: str
+}
+
+/// Remembers a link until `expires_at`, and forgets some that ran out.
+pub fn add_link(kind: str, token_hash: Vec<u8>, user_id: i64, address: str, expires_at: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let old = sql"SELECT id FROM mail_tokens INDEXED BY mail_tokens_by_expiry WHERE expires_at <= $now_ms ORDER BY expires_at LIMIT 100".query_as<RowId>()?
+    for r in old { remove_link_row(r.id)? }
+    let _ = sql"INSERT INTO mail_tokens(token_hash, kind, user_id, address, expires_at) VALUES($token_hash, $kind, $user_id, $address, $expires_at)".exec()?
+}
+
+/// The link behind a token, if it is of this kind and still counts.
+pub fn link(kind: str, token_hash: Vec<u8>, now_ms: i64) -> Option<Link> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT t.user_id, u.username, u.key_version, t.address FROM mail_tokens t JOIN users u ON u.id = t.user_id WHERE t.token_hash = $token_hash AND t.kind = $kind AND t.expires_at > $now_ms".query_opt<Link>()?
+}
+
+pub fn remove_link(token_hash: Vec<u8>) needs { sql.Db } fails { sql.Error } {
+    let found = sql"SELECT id FROM mail_tokens WHERE token_hash = $token_hash".scalar_opt<i64>()?
+    if found is .Some(id) { remove_link_row(id)? }
+}
+
+/// Takes back every link of a user, sent or still to be sent. A change to a way in calls this, or whoever
+/// got in before could finish what they began.
+priv fn cancel_links(user_id: i64) needs { sql.Db } fails { sql.Error } { cancel(user_id, .None)? }
+
+/// The same for the links of one kind.
+priv fn cancel(user_id: i64, only: Option<str>) needs { sql.Db } fails { sql.Error } {
+    let sent = sql"SELECT id, kind FROM mail_tokens INDEXED BY mail_tokens_by_user WHERE user_id = $user_id".query_as<OfKind>()?
+    for r in sent { if (only ?? r.kind) == r.kind { remove_link_row(r.id)? } }
+    let waiting = sql"SELECT id, kind FROM mail_queue INDEXED BY mail_queue_by_user WHERE user_id = $user_id".query_as<OfKind>()?
+    for r in waiting { if has_link(r.kind) && (only ?? r.kind) == r.kind { remove_mail(r.id)? } }
+}
+
+pub fn has_link(kind: str) -> bool { kind == CONFIRM || kind == RESET || kind == DEVICE }
+
+priv fn remove_link_row(id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM mail_tokens WHERE id = $id".exec()?
+}
+
+@derive(sql.Row)
+priv struct OfKind {
+    id: i64
+    kind: str
 }
 
 @derive(sql.Row)
@@ -260,12 +514,12 @@ pub fn remove_session(token_hash: Vec<u8>) needs { sql.Db } fails { sql.Error } 
 
 /// Removes some of the expired sessions. Each login calls this, so they go faster than they come.
 pub fn remove_expired_sessions(now_ms: i64) needs { sql.Db } fails { sql.Error } {
-    let rows = sql"SELECT rowid AS id FROM sessions INDEXED BY sessions_by_expiry WHERE expires_at <= $now_ms ORDER BY expires_at LIMIT 100".query_as<SessionRow>()?
+    let rows = sql"SELECT rowid AS id FROM sessions INDEXED BY sessions_by_expiry WHERE expires_at <= $now_ms ORDER BY expires_at LIMIT 100".query_as<RowId>()?
     for r in rows { remove_session_row(r.id)? }
 }
 
 @derive(sql.Row, Copy)
-priv struct SessionRow { id: i64 }
+priv struct RowId { id: i64 }
 
 /// Blood's SQLite scans the whole table for a DELETE by any other column, even an indexed one.
 priv fn remove_session_row(row: i64) needs { sql.Db } fails { sql.Error } {

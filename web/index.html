@@ -17,18 +17,24 @@
     <h1>Blood chat</h1>
     <p id="motto">Red goes out. Blue comes back.</p>
     <form id="account" method="post" action="/login">
-      <label for="username">Username</label>
+      <label for="username" id="username-label">Username</label>
       <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required>
       <label for="recovery-key" class="recovering" hidden>Recovery key</label>
       <input id="recovery-key" class="recovering" autocomplete="off" autocapitalize="characters" spellcheck="false" hidden>
       <label for="password" id="password-label">Password</label>
       <input id="password" name="password" type="password" autocomplete="current-password" required aria-describedby="hint">
       <p id="hint" hidden></p>
+      <label for="email" class="joining" hidden>Email address (optional)</label>
+      <input id="email" class="joining" type="text" inputmode="email" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="254" aria-describedby="email-hint" hidden>
+      <p id="email-hint" class="joining" hidden>With one you can set a new password if you forget yours. Nobody else sees it.</p>
       <p id="account-error" class="error" role="alert"></p>
+      <p id="account-done" role="status"></p>
       <button id="enter">Log in</button>
     </form>
+    <p id="locked-way" hidden>Did someone else use up the tries? <button id="locked" type="button" class="plain">Get a link to log in here</button></p>
     <p id="other-way"><span id="question">New here?</span> <button id="switch" type="button" class="plain">Create an account</button></p>
     <p id="forgot-way"><button id="forgot" type="button" class="plain">Forgot your password?</button></p>
+    <p id="mail-way" hidden><button id="by-mail" type="button" class="plain">No recovery key? Get a link by email</button></p>
   </div>
 </main>
 
@@ -47,6 +53,11 @@
       <p id="find-error" class="error" role="alert"></p>
     </form>
     <ul id="talks"></ul>
+    <div id="suggest" hidden>
+      <p>Add an email address, so that you can set a new password if you forget yours.</p>
+      <button id="suggest-add" type="button" class="plain">Add an address</button>
+      <button id="suggest-not" type="button" class="plain">Not now</button>
+    </div>
     <p id="no-talks" hidden>No conversations yet. Enter someone’s username above to write to them.</p>
   </nav>
 
@@ -81,6 +92,13 @@
     <button id="change-password">Change password</button>
     <p class="quiet">Lost your recovery key? Make a new one with your current password. The old one stops working.</p>
     <button id="change-recovery">Make a new recovery key</button>
+    <div id="email-part" hidden>
+      <p id="email-now" class="quiet"></p>
+      <label for="new-email">New email address</label>
+      <input id="new-email" type="text" inputmode="email" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="254">
+      <button id="change-email">Send a link to confirm it</button>
+      <button id="remove-email" class="plain" hidden>Remove my address</button>
+    </div>
     <p id="settings-error" class="error" role="alert"></p>
     <p id="settings-done" role="status"></p>
     <button id="settings-close" type="button" class="plain">Close</button>
@@ -90,7 +108,7 @@
 <dialog id="recovery" aria-labelledby="recovery-title">
   <form id="saved">
     <h2 id="recovery-title">Your recovery key</h2>
-    <p>If you forget your password, this key is the only way back into your account. Write it down or put it in your password manager. You won’t see it again.</p>
+    <p>If you forget your password, this key brings your account back as it was. Write it down or put it in your password manager. You won’t see it again.</p>
     <p id="recovery-text"></p>
     <button id="copy" type="button" class="plain">Copy the key</button>
     <label for="last-group">Type its last 4 characters, to show that you have it</label>
@@ -98,6 +116,23 @@
     <p id="recovery-error" class="error" role="alert"></p>
     <button id="recovery-done">I have saved it</button>
     <button id="recovery-cancel" type="button" class="plain">Cancel</button>
+  </form>
+</dialog>
+
+<dialog id="link" aria-labelledby="link-title">
+  <form id="follow">
+    <h2 id="link-title"></h2>
+    <p id="link-text"></p>
+    <div id="link-new" hidden>
+      <label for="link-name">Username</label>
+      <input id="link-name" autocomplete="username" readonly>
+      <label for="link-password">New password</label>
+      <input id="link-password" type="password" autocomplete="new-password" aria-describedby="link-hint">
+      <p id="link-hint"></p>
+    </div>
+    <p id="link-error" class="error" role="alert"></p>
+    <button id="link-go"></button>
+    <button id="link-close" type="button" class="plain">Close</button>
   </form>
 </dialog>
 

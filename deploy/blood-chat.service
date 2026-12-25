@@ -12,6 +12,10 @@ Environment=WEB=/opt/blood-chat/web
 Environment=DATABASE=/var/lib/blood-chat/chat.db
 # The address people use. Without the right one, nobody can log in.
 Environment=ORIGIN=https://chat.example.com
+# For email, which README.md explains. The password stays in a file that only root can read, and systemd
+# hands a copy to this service.
+#Environment=SMTP_PORT=465 SMTP_USER=chat@example.com SMTP_PASSWORD_FILE=%d/smtp-password
+#LoadCredential=smtp-password:/etc/blood-chat/smtp-password
 Restart=always
 RestartSec=1
 # One for each connection, and some to spare. Keep it above MAX_CONNECTIONS (10000 by default).

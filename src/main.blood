@@ -1,4 +1,4 @@
-/// Starts the chat server: this thread serves HTTP, a second one runs the hub.
+/// Starts the chat server: this thread serves HTTP, a second one runs the hub, a third sends email.
 namespace blood_chat
 
 priv const DEFAULT_PORT: u16 = 3000
@@ -22,6 +22,15 @@ priv const CHECKPOINT_PAGES: u64 = 4000
 /// The environment variable `name` needs a number up to `most`.
 pub struct BadNumber { name: str, given: str, most: u64 }
 
+/// The settings for email don't fit together.
+pub struct BadMail { why: str }
+
+/// Where emails go, and who they come from.
+priv struct Post {
+    server: blood_chat.smtp.Server
+    sender: str
+}
+
 /// The C library's own call. Blood has none for it.
 priv extern service Umask { fn umask(mask: u32) -> u32 = "umask"; }
 /// New files are for the server's own user: the database holds everyone's messages.
@@ -37,6 +46,25 @@ priv fn number(name: str, text: Option<str>, default: u64, most: u64) -> u64 fai
     n
 }
 
+/// The settings for email, or `.None` when `SMTP_PORT` isn't set. The password is in a file, because
+/// environment variables are easier to see.
+priv fn post_from_settings() -> Option<Post> needs { std.sys.Env, std.sys.Fs } fails { BadNumber, BadMail } {
+    let port = number("SMTP_PORT", std.sys.Env.var("SMTP_PORT"), 0, 65_535)?
+    if port == 0 { return .None }
+    let user = std.sys.Env.var("SMTP_USER") ?? ""
+    let .Some(sender) = blood_chat.auth.clean_email(std.sys.Env.var("MAIL_FROM") ?? user) else {
+        fail BadMail { why: "MAIL_FROM, or SMTP_USER without it, must be the email address to send from" }
+    }
+    let password = ""
+    if user != "" {
+        let .Some(file) = std.sys.Env.var("SMTP_PASSWORD_FILE") else { fail BadMail { why: "SMTP_USER needs a password, in the file that SMTP_PASSWORD_FILE names" } }
+        password = std.sys.Fs.read_text(file) catch { _ => fail BadMail { why: "can't read the file \"$file\" of SMTP_PASSWORD_FILE" } }
+        password = password.trim()
+        if password == "" { fail BadMail { why: "the file \"$file\" of SMTP_PASSWORD_FILE is empty" } }
+    }
+    .Some(Post { server: blood_chat.smtp.Server { port: port.to_u16(), user, password }, sender })
+}
+
 pub fn main() -> u8 {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         provide { Umask } { let _ = Umask.umask(PRIVATE) }
@@ -45,14 +73,16 @@ pub fn main() -> u8 {
             let port = parse_port(std.sys.Env.var("PORT"))?
             let most = number("MAX_CONNECTIONS", std.sys.Env.var("MAX_CONNECTIONS"), DEFAULT_CONNECTIONS, 1_000_000)?
             let max_mb = number("MAX_DATABASE_MB", std.sys.Env.var("MAX_DATABASE_MB"), DEFAULT_DATABASE_MB, 1_000_000_000)?
+            let post = post_from_settings()?
             let pages = blood_chat.page.load(std.sys.Env.var("WEB") ?? DEFAULT_WEB)?
             provide { sql.sqlite.Open(database, database_options()) } {
                 blood_chat.store.migrate()?
-                serve(port, std.sys.Env.var("ORIGIN"), database, max_mb.to_i64() * 1_000_000, pages, blood_chat.hub.Limits { connections: most })?
+                serve(port, std.sys.Env.var("ORIGIN"), database, max_mb.to_i64() * 1_000_000, pages, post, blood_chat.hub.Limits { connections: most })?
             }
             0
         } catch {
             BadNumber { name, given, most } => complain("$name must be a number from 0 to $most, not \"$given\"")
+            BadMail { why } => complain(why)
             std.sys.IoError { kind, path } => complain(std.text.show(std.sys.io(kind, path)))
             // Only the check in migration 5 breaks a constraint while the server starts.
             sql.Error.Constraint => complain("the database \"$database\" has accounts from before passwords stayed in the browser, and they can't be carried over. It was not changed. Set it aside, or set DATABASE to another file")
@@ -72,7 +102,7 @@ priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
 
 /// `origin` is the address people use, such as `https://chat.example.com`. Without it only
 /// loopback addresses are accepted.
-priv fn serve(port: u16, origin: Option<str>, database: str, max_database: i64, pages: Vec<blood_chat.page.File>, limits: blood_chat.hub.Limits)
+priv fn serve(port: u16, origin: Option<str>, database: str, max_database: i64, pages: Vec<blood_chat.page.File>, post: Option<Post>, limits: blood_chat.hub.Limits)
     needs { sql.Db, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
@@ -93,7 +123,13 @@ priv fn serve(port: u16, origin: Option<str>, database: str, max_database: i64, 
     let inbox = std.sync.Channel.new<blood_chat.hub.Mail>(INBOX_SIZE)
     defer inbox.close_drain { move m => blood_chat.hub.Mail.discard(move m) }
 
-    let site = blood_chat.web.Site.new(origin, std.sys.Net.local_port(listener)?)
+    let letters = std.sync.Channel.unbounded<blood_chat.smtp.Letter>()
+    defer std.sync.Channel.release(move letters)
+    let receipts = std.sync.Channel.unbounded<blood_chat.smtp.Receipt>()
+    defer std.sync.Channel.release(move receipts)
+    let site = blood_chat.web.Site.new(origin, std.sys.Net.local_port(listener)?, post.is_some())
+    let sender = if post is .Some(p) { p.sender.clone() } else { "" }
+    let office = blood_chat.mail.Office.new(site.address(), sender) catch { err => fail std.sys.io(.Invalid, "rate limits: ${std.text.show(err)}") }
     let gate = Shared.new_mutex(blood_chat.web.Gate.new() catch {
         err => fail std.sys.io(.Invalid, "rate limits: ${std.text.show(err)}")
     })
@@ -104,8 +140,11 @@ priv fn serve(port: u16, origin: Option<str>, database: str, max_database: i64, 
         }
         scope {
             let hub = fork { run_hub(handover, inbox, database, max_database, limits)? }
-            let served = try { serve_http(listener, signals, router, inbox)? }
-            // Tell the hub to finish, whether HTTP ended by request or by failure.
+            let postman = fork { run_postman(letters, receipts, post) }
+            let served = try { serve_http(listener, signals, router, inbox, gate, move office, letters, receipts)? }
+            // Tell the others to finish, whether HTTP ended by request or by failure.
+            letters.close()
+            postman.cancel()
             inbox.close()
             bell.wake()
             let finished = hub.join()
@@ -133,14 +172,25 @@ priv fn run_hub(handover: std.sync.Channel<std.sys.Poller>, inbox: std.sync.Chan
     }
 }
 
+/// The thread that sends email. It never touches the database.
+priv fn run_postman(letters: std.sync.Channel<blood_chat.smtp.Letter>, receipts: std.sync.Channel<blood_chat.smtp.Receipt>, post: Option<Post>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock }
+{
+    if post is .Some(p) { blood_chat.smtp.run(letters, receipts, p.server) }
+}
+
 /// Serves HTTP until a signal arrives or the hub stops (which closes `inbox`).
 priv fn serve_http(
     listener: std.os.Fd,
     signals: std.sys.SignalWatcher,
     router: http.Router,
     inbox: std.sync.Channel<blood_chat.hub.Mail>,
+    gate: Shared<Mutex<blood_chat.web.Gate>>,
+    move office: blood_chat.mail.Office,
+    letters: std.sync.Channel<blood_chat.smtp.Letter>,
+    receipts: std.sync.Channel<blood_chat.smtp.Receipt>,
 )
-    needs { http.StreamApp, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio }
+    needs { http.StreamApp, sql.Db, std.sys.Random, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio }
     fails { std.sys.IoError }
 {
     let config = http.Config { idle_ms: REQUEST_MS }
@@ -152,8 +202,21 @@ priv fn serve_http(
         let now = cycle.begin(mut reactor, mut transport, signals)?
         reactor.dispatch_stream_service_sockets(transport, router, now)?
         if cycle.due(reactor, now.ms) is .Some(_) {
+            if office.is_open() { send_mail(mut office, gate, letters, receipts) }
             let action: http.TickAction = if inbox.is_closed() { .Stop } else { .Continue }
             cycle.end(mut reactor, mut transport, now, action)
         }
     }
+}
+
+/// The round of the emails, once a second. Its trouble is logged, and never stops the server.
+priv fn send_mail(mut office: blood_chat.mail.Office, gate: Shared<Mutex<blood_chat.web.Gate>>, letters: std.sync.Channel<blood_chat.smtp.Letter>, receipts: std.sync.Channel<blood_chat.smtp.Receipt>)
+    needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio }
+{
+    let asks = gate.with_mutex { mut g => g.take_asks() }
+    let trouble = try { office.turn(asks, letters, receipts)? } catch {
+        std.os.Errno { code } => .Some("random source: errno $code")
+        err => .Some("the emails' database: ${std.text.show(err)}")
+    }
+    if trouble is .Some(why) { std.sys.Stdio.eprintln("error: $why") }
 }
