@@ -144,8 +144,8 @@ A build for other people needs a public address: `./gradlew :app:assembleRelease
 | Guesses at one name's password or recovery key | 5 a minute from one address. At the password also 30 from all, but a browser that was logged in as that person before has its own 5 |
 | New accounts from one address, or one /48 of IPv6 | 10 at once, then 20 an hour |
 | New passwords | At least 8 characters, and none of the common ones |
-| A session | Ends when it isn't used for 30 days |
-| An account whose address isn't confirmed | Deleted after 7 days |
+| A session | Ends when it isn't used for 30 days. One person has 100 at most, and one more ends the one unused for longest |
+| An account whose address isn't confirmed | Deleted after 7 days, unless it has messages |
 | Links by email to one address | 3 an hour of each kind. They work once and for 30 minutes |
 | Addresses one person asks to confirm | 5 an hour, and 2 more links to the last one |
 | Requests about accounts from one address | 40 at once, then 120 a minute. A login takes two |

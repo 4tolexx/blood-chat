@@ -142,7 +142,7 @@ priv fn words(m: blood_chat.store.Mail, site: str, link: str) -> (str, str) {
 
             $link
 
-            An account whose address isn't confirmed within ${blood_chat.auth.CONFIRM_DAYS} days is deleted.
+            A new account whose address isn't confirmed within ${blood_chat.auth.CONFIRM_DAYS} days is deleted.
 
             $NOT_YOU
             """)
@@ -169,6 +169,17 @@ priv fn words(m: blood_chat.store.Mail, site: str, link: str) -> (str, str) {
             $link
 
             The link doesn't log you in. You still need your password. $NOT_YOU
+            """)
+    }
+    if kind == blood_chat.store.DELETE {
+        return ("Delete your Blood chat account", """
+            Someone, probably you, logged in with Google to delete your account "$name" on Blood chat.
+
+            Open this link within 30 minutes to delete it for good:
+
+            $link
+
+            This can't be undone. If it wasn't you, don't open the link: someone else could get in. Go to $site, choose "Forgot your password?" there and set a new password at once, and then disconnect Google under "Account".
             """)
     }
     if kind == blood_chat.store.DELETED {
@@ -208,7 +219,7 @@ priv fn taken(name: str, owner: str, site: str) -> (str, str) {
     ("Your email address is already in use", """
         Someone, probably you, wants to use this address for the account "$name" on Blood chat. It already belongs to your account "$owner", and an address can belong to one account only.
 
-        To log in, open $site and enter "$owner" or this address. To use the address for "$name", first remove it from "$owner" under "Account".
+        To log in, open $site and enter "$owner" or this address. To use the address for "$name", first give "$owner" another one under "Account".
 
         If this wasn't you, there is nothing to do.
         """)

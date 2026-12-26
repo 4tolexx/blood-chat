@@ -139,16 +139,16 @@ test "the database holds neither the secrets nor the token" {
     }
 }
 
-test "a device is known by a mark that only we can make, and for one name" {
+test "a device is known by a mark that only we can make, and for one account" {
     provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
         blood_chat.store.migrate()?
-        let mark = new_device("ada")?
-        let nonce = known_device("ada", mark)? ?? return assert false
+        let mark = new_device(1)?
+        let nonce = known_device(1, mark)? ?? return assert false
         assert mark.starts_with(nonce) && nonce.len() == 32
-        assert known_device("ada", new_device("ada")?)? != .Some(nonce.clone())
-        assert known_device("ben", mark)? is .None
+        assert known_device(1, new_device(1)?)? != .Some(nonce.clone())
+        assert known_device(2, mark)? is .None && known_device(11, mark)? is .None
         for bad in ["", ".", nonce.clone(), "$nonce.", "$nonce.${"0".repeat(64)}", "$mark.x", "${"0".repeat(32)}${mark[32..]}"] {
-            assert known_device("ada", bad)? is .None
+            assert known_device(1, bad)? is .None
         }
     }
 }
@@ -224,7 +224,7 @@ test "a link works once, for its own purpose, for 30 minutes, and while its addr
         let reset_link = new_link(blood_chat.store.RESET, ada, "ada@x.org")?
         assert is_dead(blood_chat.store.RESET, device)? && is_dead(blood_chat.store.CONFIRM, device)? && is_dead(blood_chat.store.DEVICE, reset_link)?
         assert is_dead(blood_chat.store.DEVICE, "")? && is_dead(blood_chat.store.DEVICE, hex(0, 32))?
-        assert open_device_link(device)? == "ada"
+        assert open_device_link(device)? == blood_chat.store.User { id: ada, username: "ada" }
         assert is_dead(blood_chat.store.DEVICE, device)?
 
         let first = reset(check_link(blood_chat.store.RESET, reset_link)?, 1, new_password(3), new_recovery(4))?
@@ -325,9 +325,8 @@ test "someone can end one of their sessions, and nobody else's" {
 
 test "nobody gets the name of a deleted account, and the database doesn't hold it" {
     provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
-        blood_chat.store.migrate()?
-        let s = register("ada", new_password(1), new_recovery(2), .None)?
-        delete_account(who(s.token)? ?? return assert false)?
+        let s = ada_with_address()?
+        delete_account(s.user)?
         assert who(s.token)? is .None && !logs_in("ada", hex(1, 32))? && !recovers("ada", hex(2, 32))?
         assert try_register("Ada", new_password(3), new_recovery(4))? == .Some(.UsernameTaken)
         assert joins("77", "ada", .None, .None)? == .Some(.UsernameTaken)
@@ -335,6 +334,45 @@ test "nobody gets the name of a deleted account, and the database doesn't hold i
         assert try_register("deleted-1", new_password(3), new_recovery(4))? == .Some(.BadUsername)
         assert sql.scalar<i64>("SELECT count(*) FROM users WHERE username = 'ada'", [])? == 0
         assert sql.scalar<i64>("SELECT count(*) FROM gone_names WHERE length(mark) = 32", [])? == 1
+    }
+}
+
+test "a name that nobody can have met is free again" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        blood_chat.store.migrate()?
+        for _ in 0..3u64 {
+            let s = register("ada", new_password(1), new_recovery(2), .Some("ada@x.org"))?
+            delete_account(s.user)?
+            assert who(s.token)? is .None
+        }
+        assert sql.scalar<i64>("SELECT count(*) FROM gone_names", [])? == 0
+    }
+}
+
+test "one person can have 100 sessions, and one more ends the one unused for longest" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        blood_chat.store.migrate()?
+        let ben = register("ben", new_password(3), new_recovery(4), .None)?
+        let first = register("ada", new_password(1), new_recovery(2), .None)?
+        std.sys.Clock.TestControl.advance(std.time.seconds(1))
+        let (second, _) = login("ada", hex(1, 32))?
+        for _ in 2..MOST_SESSIONS {
+            std.sys.Clock.TestControl.advance(std.time.seconds(1))
+            let _ = login("ada", hex(1, 32))?
+        }
+        assert surplus_sessions(first.user.id, first.token)? == [] && list_sessions(first.user.id, "")?.len() == MOST_SESSIONS
+        // The first is used again, so the second is the oldest now.
+        std.sys.Clock.TestControl.advance(std.time.seconds(1))
+        place_session(first.token, "", "")?
+        let (last, _) = login("ada", hex(1, 32))?
+        let surplus = surplus_sessions(first.user.id, last.token)?
+        assert surplus == [session_group(second.token)]
+        end_sessions(first.user.id, surplus)?
+        assert who(second.token)? is .None && who(first.token)?.is_some() && who(last.token)?.is_some() && who(ben.token)?.is_some()
+        // The one that has just begun stays, even if it looks oldest.
+        let (one_more, _) = login("ada", hex(1, 32))?
+        let _ = sql.exec("UPDATE sessions SET used_at = 0 WHERE token_hash = x'${std.enc.hex_str(token_hash(one_more.token))}'", [])?
+        assert !surplus_sessions(first.user.id, one_more.token)?.contains(session_group(one_more.token))
     }
 }
 

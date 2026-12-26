@@ -31,6 +31,7 @@ priv const ROUTE_SESSIONS: u32 = 26
 priv const ROUTE_SESSIONS_END: u32 = 27
 priv const ROUTE_SESSIONS_OTHERS: u32 = 28
 priv const ROUTE_DELETE: u32 = 29
+priv const ROUTE_DELETE_CONFIRM: u32 = 30
 /// Going to another service to log in, and coming back, have the numbers from here on, in the order of `Site.logins`.
 priv const ROUTE_GO: u32 = 40
 priv const ROUTE_BACK: u32 = 70
@@ -179,6 +180,11 @@ pub fn Gate.withdraw(mut g: Gate, group: u64) {
     g.upgrading.retain({ _slot, a => a.group != group })
 }
 
+/// The same for all of a user's sessions but `but`.
+pub fn Gate.withdraw_user(mut g: Gate, user_id: i64, but: u64) {
+    g.upgrading.retain({ _slot, a => a.user_id != user_id || a.group == but })
+}
+
 /// `inbox` leads to the hub thread and `bell` wakes it. `calls` leads to the thread that asks other services.
 pub layer Web(
     inbox: std.sync.Channel<blood_chat.hub.Mail>,
@@ -220,6 +226,7 @@ pub layer Web(
         b.add(.Post, "/sessions/end", ROUTE_SESSIONS_END, body)?
         b.add(.Post, "/sessions/end-others", ROUTE_SESSIONS_OTHERS, body)?
         b.add(.Post, "/delete", ROUTE_DELETE, body)?
+        b.add(.Post, "/delete/confirm", ROUTE_DELETE_CONFIRM, body)?
         for i in 0..site.logins.len() {
             b.add(.Post, "/login/${site.logins[i].name}", ROUTE_GO + i.to_u32(), body)?
             b.add(.Get, "/login/${site.logins[i].name}/back", ROUTE_BACK + i.to_u32())?
@@ -366,6 +373,10 @@ priv struct SessionForm { id: str }
 /// Without a `secret`, a visit to another service has to have shown who they are.
 @derive(std.Json)
 priv struct DeleteForm { secret: Option<str> }
+
+/// Where the link went that deletes the account.
+@derive(std.Json)
+priv struct MailedView { email: str }
 
 @derive(std.Json)
 priv struct GoView { url: str }
@@ -553,15 +564,27 @@ priv fn respond(
             note(gate, "too many connections, ${user.username}, $address")
             return .Reply(too_often())
         }
-        let _ = blood_chat.auth.note_use(token, user.used_at, req.header("User-Agent") ?? "", shown(address))?
+        let _ = note_use(token, user.used_at, req.header("User-Agent") ?? "", address)
         return .Upgrade { user_id: user.id, group: blood_chat.auth.session_group(token) }
     }
     if route == ROUTE_SESSIONS { return .Reply(private(http.Response.json(200, SessionsView { sessions: blood_chat.auth.list_sessions(user.id, token)? }))) }
     if route == ROUTE_ADDRESS { return .Reply(private(http.Response.json(200, EmailView { email: blood_chat.store.address_of(user.id)? ?? "", asked: blood_chat.store.asked_address(user.id)? ?? "", password: blood_chat.store.has_password(user.id)?, logins: connected(site, user.id)? }))) }
     let res = http.Response.json(200, UserView { id: user.id, username: user.username, must_confirm: must_confirm(site, user.id)? })
     // Clients ask this before they connect. The cookie has to last as long as the session does.
-    let noted = blood_chat.auth.note_use(token, user.used_at, req.header("User-Agent") ?? "", shown(address))?
+    let noted = note_use(token, user.used_at, req.header("User-Agent") ?? "", address)
     .Reply(if noted { set_cookie(move res, site, SESSION, token, blood_chat.auth.SESSION_SECONDS) } else { private(move res) })
+}
+
+/// Notes a use of the session, and answers whether it did. When it can't, as on a full disk, that is only
+/// logged: people should still get in and read.
+priv fn note_use(token: str, last: i64, user_agent: str, address: str) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    match try blood_chat.auth.note_use(token, last, user_agent, shown(address)) {
+        .Ok(noted) => noted
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: noting the use of a session: ${std.text.show(e)}")
+            false
+        }
+    }
 }
 
 /// An address as the owner of a session sees it. Without a proxy there is none.
@@ -656,10 +679,8 @@ pub fn Gate.room_for_line(mut g: Gate, now_ns: u64) -> Option<u64> {
 priv fn end_session(gate: Shared<Mutex<Gate>>, inbox: std.sync.Channel<blood_chat.hub.Mail>, bell: std.sys.Waker, token: str) -> bool
     needs { sql.Db, std.sys.Net } fails { sql.Error }
 {
-    let group = blood_chat.auth.session_group(token)
-    gate.with_mutex { mut g => g.withdraw(group) }
     // Before the session goes, so that its owner can try again.
-    if !post(inbox, bell, blood_chat.hub.Mail.close(group, CLOSE_SESSION_OVER)) { return false }
+    if !hang_up_one(gate, inbox, bell, blood_chat.auth.session_group(token)) { return false }
     blood_chat.auth.logout(token)?
     true
 }
@@ -719,7 +740,7 @@ priv fn account_request(
         if name != "" && !gate.with_mutex({ mut g => g.ask(kind, name) }) { fail Turndown.Busy }
         return private(http.Response.no_content())
     }
-    if route == ROUTE_RESET_START || route == ROUTE_EMAIL_CONFIRM || route == ROUTE_DEVICE_OPEN {
+    if route == ROUTE_RESET_START || route == ROUTE_EMAIL_CONFIRM || route == ROUTE_DEVICE_OPEN || route == ROUTE_DELETE_CONFIRM {
         let form = read<TokenForm>(text)?
         admit(gate, .Look, "", address, "")?
         if route == ROUTE_RESET_START {
@@ -732,10 +753,17 @@ priv fn account_request(
             note(gate, "email address confirmed, ${user.username}, $address")
             return private(http.Response.json(200, NameView { username: user.username }))
         }
-        let name = blood_chat.auth.open_device_link(form.token)?
-        note(gate, "a browser may log in again by email, $name, $address")
-        let device = blood_chat.auth.new_device(name)?
-        return set_cookie(http.Response.json(200, NameView { username: name }), site, DEVICE, device, blood_chat.auth.DEVICE_SECONDS)
+        if route == ROUTE_DELETE_CONFIRM {
+            let l = blood_chat.auth.check_link(blood_chat.store.DELETE, form.token)?
+            delete_account(gate, inbox, bell, blood_chat.store.User { id: l.user_id, username: l.username.clone() }, address)?
+            let res = private(http.Response.json(200, NameView { username: l.username }))
+            // The link can be opened anywhere, also where someone else is logged in.
+            return if known is .Some(user) && user.id == l.user_id { without_cookies(move res, site) } else { move res }
+        }
+        let user = blood_chat.auth.open_device_link(form.token)?
+        note(gate, "a browser may log in again by email, ${user.username}, $address")
+        let device = blood_chat.auth.new_device(user.id)?
+        return set_cookie(http.Response.json(200, NameView { username: user.username }), site, DEVICE, device, blood_chat.auth.DEVICE_SECONDS)
     }
 
     if route >= ROUTE_GO && route < ROUTE_BACK {
@@ -843,7 +871,7 @@ priv fn account_request(
             if !blood_chat.auth.can_follow(form.key_version, l.key_version) { fail blood_chat.auth.Refusal.BadKeys }
             let _ = form.password.checked()?
             let _ = form.recovery.checked()?
-            hang_up(gate, inbox, bell, blood_chat.auth.session_groups(l.user_id, "")?)?
+            hang_up(gate, inbox, bell, l.user_id, "")?
             let session = blood_chat.auth.reset(l, form.key_version, form.password, form.recovery)?
             note(gate, "password reset by email, ${l.username}, $address")
             (200u16, move session, Option<blood_chat.auth.SealedKey>.None)
@@ -854,7 +882,7 @@ priv fn account_request(
             // Before their connections are closed, so that a mistake changes nothing.
             let _ = form.password.checked()?
             let _ = form.recovery.checked()?
-            hang_up(gate, inbox, bell, blood_chat.auth.session_groups(user.id, "")?)?
+            hang_up(gate, inbox, bell, user.id, "")?
             (200u16, blood_chat.auth.recover(move user, old.key_version, form.password, form.recovery)?, Option<blood_chat.auth.SealedKey>.None)
         }
         return welcome(site, gate, inbox, bell, status, opened, key, known, caller)?
@@ -865,11 +893,13 @@ priv fn account_request(
     if route == ROUTE_SESSIONS_END || route == ROUTE_SESSIONS_OTHERS {
         // Without the password: it takes nothing away that logging in again doesn't bring back.
         admit(gate, .Look, "", address, "")?
-        let groups: Vec<u64> = if route == ROUTE_SESSIONS_OTHERS { blood_chat.auth.session_groups(user.id, token)? }
-            else if blood_chat.auth.group_called(user.id, read<SessionForm>(text)?.id)? is .Some(group) { [group] }
-            else { [] }
-        hang_up(gate, inbox, bell, groups)?
-        blood_chat.auth.end_sessions(user.id, groups)?
+        if route == ROUTE_SESSIONS_OTHERS {
+            hang_up(gate, inbox, bell, user.id, token)?
+            blood_chat.auth.end_sessions(user.id, blood_chat.auth.session_groups(user.id, token)?)?
+        } else if blood_chat.auth.group_called(user.id, read<SessionForm>(text)?.id)? is .Some(group) {
+            if !hang_up_one(gate, inbox, bell, group) { fail Turndown.Busy }
+            blood_chat.auth.end_sessions(user.id, [group])?
+        }
         return private(http.Response.no_content())
     }
     // A session alone is not enough for these, or a minute at an unlocked screen would be.
@@ -886,12 +916,17 @@ priv fn account_request(
             let .Known(person) = stage else { fail Turndown.BadVisit }
             // Asked again, because they may have set a password or disconnected the service meanwhile.
             if purpose != .Delete(user.id) || blood_chat.store.has_password(user.id)? || !belongs_to(provider, person.subject, user.id)? { fail Turndown.BadVisit }
+            // At an unlocked screen, that login can be a single click. So it takes a link as well, where we can send one.
+            if site.email && blood_chat.store.address_of(user.id)? is .Some(email) {
+                if !gate.with_mutex({ mut g => g.ask(blood_chat.store.DELETE, user.username) }) { fail Turndown.Busy }
+                gate.with_mutex { mut g => g.visits.end(ticket) }
+                note(gate, "a link to delete the account asked for, ${user.username}, $address")
+                return private(http.Response.json(202, MailedView { email: email.clone() }))
+            }
         }
-        hang_up(gate, inbox, bell, blood_chat.auth.session_groups(user.id, "")?)?
-        blood_chat.auth.delete_account(user)?
+        delete_account(gate, inbox, bell, blood_chat.store.User { id: user.id, username: user.username.clone() }, address)?
         gate.with_mutex { mut g => g.visits.end(ticket) }
-        note(gate, "account deleted, ${user.username}, $address")
-        return set_cookie(set_cookie(http.Response.no_content(), site, SESSION, "", 0), site, DEVICE, "", 0)
+        return without_cookies(http.Response.no_content(), site)
     }
     if route == ROUTE_UNLOCK {
         let form = read<UnlockForm>(text)?
@@ -903,7 +938,7 @@ priv fn account_request(
         admit(gate, .Password, user.username, address, here)?
         let _ = blood_chat.auth.check_password(user.username, form.secret)?
         let _ = form.password.checked()?
-        hang_up(gate, inbox, bell, blood_chat.auth.session_groups(user.id, token)?)?
+        hang_up(gate, inbox, bell, user.id, token)?
         blood_chat.auth.change_password(user.id, form.password, token)?
         return private(http.Response.no_content())
     }
@@ -936,7 +971,7 @@ priv fn account_request(
         // So nobody can lose their last way in: whoever has no password can't get past this.
         let _ = blood_chat.auth.check_password(user.username, form.secret)?
         if blood_chat.store.is_connected(user.id, form.provider)? {
-            hang_up(gate, inbox, bell, blood_chat.auth.session_groups(user.id, token)?)?
+            hang_up(gate, inbox, bell, user.id, token)?
             let _ = blood_chat.auth.disconnect(user.id, form.provider, token)?
             note(gate, "disconnected from another service, ${user.username}, $address")
         }
@@ -988,22 +1023,50 @@ priv fn welcome(
     } else {
         http.Response.json(status, UserView { id, username: username.clone(), must_confirm })
     }
-    let device = if blood_chat.auth.known_device(username, caller.mark)?.is_some() { caller.mark.clone() } else { blood_chat.auth.new_device(username)? }
+    // Whoever knows the password could open any number of sessions, and the owner would never find them all.
+    let ended: Vec<u64> = []
+    for group in blood_chat.auth.surplus_sessions(id, opened.token)? {
+        // The next login goes on with the rest.
+        if !hang_up_one(gate, inbox, bell, group) { break }
+        ended.push(group)
+    }
+    blood_chat.auth.end_sessions(id, ended)?
+    let device = if blood_chat.auth.known_device(id, caller.mark)?.is_some() { caller.mark.clone() } else { blood_chat.auth.new_device(id)? }
     // The session goes first, for simple clients that take the first cookie there is.
     set_cookie(set_cookie(move res, site, SESSION, opened.token, blood_chat.auth.SESSION_SECONDS), site, DEVICE, device, blood_chat.auth.DEVICE_SECONDS)
 }
 
 priv fn read<T: std.Json>(text: str) -> T fails { Turndown } { std.json.decode<T>(text) ?? fail Turndown.BadRequest }
 
-/// Closes the connections of sessions that are about to end. This thread also admits new ones, so none
-/// can slip in between. Fails when the hub is too busy to hear about all of them.
-priv fn hang_up(gate: Shared<Mutex<Gate>>, inbox: std.sync.Channel<blood_chat.hub.Mail>, bell: std.sys.Waker, groups: Vec<u64>)
+/// Closes all connections of a user but those of the session `but`, because their sessions are about to end.
+/// This thread also admits new ones, so none can slip in between. It takes one message however many there are,
+/// so nobody can fill the hub's inbox with sessions. Fails when the hub is too busy to hear about it.
+priv fn hang_up(gate: Shared<Mutex<Gate>>, inbox: std.sync.Channel<blood_chat.hub.Mail>, bell: std.sys.Waker, user_id: i64, but: str)
     needs { std.sys.Net } fails { Turndown }
 {
-    for group in groups {
-        gate.with_mutex { mut g => g.withdraw(group) }
-        if !post(inbox, bell, blood_chat.hub.Mail.close(group, CLOSE_SESSION_OVER)) { fail .Busy }
-    }
+    let group = blood_chat.auth.session_group(but)
+    gate.with_mutex { mut g => g.withdraw_user(user_id, group) }
+    if !post(inbox, bell, blood_chat.hub.Mail.close_owner(user_id, group, CLOSE_SESSION_OVER)) { fail .Busy }
+}
+
+/// The same for the connections of one session. Answers false when the hub is too busy.
+priv fn hang_up_one(gate: Shared<Mutex<Gate>>, inbox: std.sync.Channel<blood_chat.hub.Mail>, bell: std.sys.Waker, group: u64) -> bool needs { std.sys.Net } {
+    gate.with_mutex { mut g => g.withdraw(group) }
+    post(inbox, bell, blood_chat.hub.Mail.close(group, CLOSE_SESSION_OVER))
+}
+
+/// Deletes an account for good, once whoever asks has shown that it is theirs.
+priv fn delete_account(gate: Shared<Mutex<Gate>>, inbox: std.sync.Channel<blood_chat.hub.Mail>, bell: std.sys.Waker, user: blood_chat.store.User, address: str)
+    needs { sql.Db, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Turndown, sql.Error, std.os.Errno }
+{
+    hang_up(gate, inbox, bell, user.id, "")?
+    blood_chat.auth.delete_account(user)?
+    note(gate, "account deleted, ${user.username}, $address")
+}
+
+/// For a browser whose account is gone.
+priv fn without_cookies(move res: http.Response, site: Site) -> http.Response {
+    set_cookie(set_cookie(move res, site, SESSION, "", 0), site, DEVICE, "", 0)
 }
 
 /// Notes that someone wants a link. Answers false when too many wait.
@@ -1032,7 +1095,8 @@ priv fn place(username: str, known: Option<blood_chat.store.SessionUser>, token:
 {
     let name = blood_chat.auth.username_of(username)?
     if known is .Some(user) && user.username == name { return "session ${blood_chat.auth.session_group(token)}" }
-    if blood_chat.auth.known_device(name, mark)? is .Some(nonce) { "device $nonce" } else { "" }
+    let .Some(id) = blood_chat.store.id_of(name)? else { return "" }
+    if blood_chat.auth.known_device(id, mark)? is .Some(nonce) { "device $nonce" } else { "" }
 }
 
 priv fn admit(gate: Shared<Mutex<Gate>>, attempt: Attempt, name: str, address: str, place: str) needs { std.sys.Clock } fails { Turndown } {

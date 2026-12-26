@@ -187,6 +187,7 @@ priv const LEAVING: str = """
 pub const CONFIRM: str = "confirm"
 pub const RESET: str = "reset"
 pub const DEVICE: str = "device"
+pub const DELETE: str = "delete"
 pub const PASSWORD_CHANGED: str = "password changed"
 pub const RECOVERY_CHANGED: str = "recovery key changed"
 pub const RECOVERED: str = "recovered"
@@ -358,8 +359,10 @@ pub fn has_password(user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
     sql"SELECT user_id FROM passwords WHERE user_id = $user_id".scalar_opt<i64>()? is .Some(_)
 }
 
-pub fn has_user(username: str) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id FROM users WHERE username = $username".scalar_opt<i64>()? is .Some(_)
+pub fn has_user(username: str) -> bool needs { sql.Db } fails { sql.Error } { id_of(username)? is .Some(_) }
+
+pub fn id_of(username: str) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id FROM users WHERE username = $username".scalar_opt<i64>()?
 }
 
 pub fn password_of(username: str) -> Option<PasswordRow> needs { sql.Db } fails { sql.Error } {
@@ -596,22 +599,23 @@ priv fn cancel_links(user_id: i64) needs { sql.Db } fails { sql.Error } { cancel
 
 /// With an address in `but`, only the links to confirm any other one.
 priv fn cancel(user_id: i64, but: Option<str>) needs { sql.Db } fails { sql.Error } {
-    let sent = sql"SELECT id, kind, address FROM mail_tokens INDEXED BY mail_tokens_by_user WHERE user_id = $user_id".query_as<SomeLink>()?
+    let sent = sql"SELECT id, kind, address FROM mail_tokens INDEXED BY mail_tokens_by_user WHERE user_id = $user_id".query_as<SomeMail>()?
     for r in sent { if r.goes(but) { remove_link_row(r.id)? } }
-    let waiting = sql"SELECT id, kind, address FROM mail_queue INDEXED BY mail_queue_by_user WHERE user_id = $user_id".query_as<SomeLink>()?
+    let waiting = sql"SELECT id, kind, address FROM mail_queue INDEXED BY mail_queue_by_user WHERE user_id = $user_id".query_as<SomeMail>()?
     for r in waiting { if has_link(r.kind) && r.goes(but) { remove_mail(r.id)? } }
 }
 
-priv fn SomeLink.goes(l: SomeLink, but: Option<str>) -> bool { if but is .Some(a) { l.kind == CONFIRM && l.address != a } else { true } }
+priv fn SomeMail.goes(m: SomeMail, but: Option<str>) -> bool { if but is .Some(a) { m.kind == CONFIRM && m.address != a } else { true } }
 
-pub fn has_link(kind: str) -> bool { kind == CONFIRM || kind == RESET || kind == DEVICE }
+pub fn has_link(kind: str) -> bool { kind == CONFIRM || kind == RESET || kind == DEVICE || kind == DELETE }
 
 priv fn remove_link_row(id: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql"DELETE FROM mail_tokens WHERE id = $id".exec()?
 }
 
+/// An email that waits, or a link that was sent.
 @derive(sql.Row)
-priv struct SomeLink {
+priv struct SomeMail {
     id: i64
     kind: str
     address: str
@@ -673,6 +677,14 @@ pub fn remove_session(token_hash: Vec<u8>) needs { sql.Db } fails { sql.Error } 
     if found is .Some(row) { remove_session_row(row)? }
 }
 
+/// Removes these rows of `sessions`, all or none.
+pub fn remove_sessions(rows: Vec<i64>) needs { sql.Db } fails { sql.Error } {
+    if rows.len() == 0 { return }
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } { for row in rows { remove_session_row(row)? } }
+    })?
+}
+
 /// Removes some of the expired sessions. Each login calls this, so they go faster than they come.
 pub fn remove_expired_sessions(now_ms: i64) needs { sql.Db } fails { sql.Error } {
     let rows = sql"SELECT rowid AS id FROM sessions INDEXED BY sessions_by_expiry WHERE expires_at <= $now_ms ORDER BY expires_at LIMIT 100".query_as<RowId>()?
@@ -686,25 +698,41 @@ pub fn is_gone(mark: Vec<u8>) -> bool needs { sql.Db } fails { sql.Error } {
     sql"SELECT 1 FROM gone_names WHERE mark = $mark".scalar_opt<i64>()? is .Some(_)
 }
 
-/// Deletes an account: its name, address, keys, sessions and what it read. `mark` stands for its name, which
-/// nobody gets again. Its messages stay with the people they went to, and `clear_leftovers` removes those
-/// that nobody has any more. The owner is told.
+/// Deletes an account: its name, address, keys, sessions and what it read. Its messages stay with the people
+/// they went to, and `clear_leftovers` removes those that nobody has any more. `mark` stands for its name, which
+/// nobody gets again, unless nobody can have met them: no address was ever confirmed, and there is no message.
+/// The owner is told.
 pub fn delete_account(user_id: i64, mark: Vec<u8>, now_ms: i64) needs { sql.Db } fails { sql.Error } {
     sql.tx_write({ mut t =>
         provide { sql.InTx(t.id()) } {
-            let address = address_of(user_id)?
+            let addresses = addresses_to_tell(user_id)?
+            let met = address_of(user_id)?.is_some() || has_chatted(user_id)?
             wipe(user_id)?
-            let _ = sql"INSERT INTO gone_names(mark) VALUES($mark) ON CONFLICT(mark) DO NOTHING".exec()?
             take_name(user_id)?
-            clear_later(user_id)?
-            if address is .Some(a) { queue_mail(DELETED, user_id, a, now_ms)? }
+            if met {
+                let _ = sql"INSERT INTO gone_names(mark) VALUES($mark) ON CONFLICT(mark) DO NOTHING".exec()?
+                clear_later(user_id)?
+            }
+            for a in addresses { queue_mail(DELETED, user_id, a, now_ms)? }
         }
     })?
 }
 
+/// The confirmed address, and any older one that still waits to hear of a change. Without those, someone who got
+/// in could change the address and delete the account before the owner heard of either.
+priv fn addresses_to_tell(user_id: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    if address_of(user_id)? is .Some(a) { out.push(a.clone()) }
+    for m in sql"SELECT id, kind, address FROM mail_queue INDEXED BY mail_queue_by_user WHERE user_id = $user_id".query_as<SomeMail>()? {
+        // One with a link may be on its way to an address that isn't theirs.
+        if !has_link(m.kind) && !out.contains(m.address) { out.push(m.address.clone()) }
+    }
+    out
+}
+
 /// Deletes accounts whose address was asked for before `asked_before` and never confirmed, up to `limit` at a
-/// time, and answers their names, which are free again. Someone who has chatted keeps their account, and is
-/// asked for an address again: they are from before one was needed.
+/// time, and answers their names, which are free again. Someone who has chatted, or was written to, keeps their
+/// account and is asked for an address again. With a free name, what comes next would go to a stranger.
 pub fn delete_unconfirmed(asked_before: i64, limit: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
     let old = sql"SELECT user_id AS id FROM asked_emails INDEXED BY asked_emails_by_time WHERE asked_at <= $asked_before ORDER BY asked_at LIMIT $limit".query_as<RowId>()?
     let out: Vec<str> = []
@@ -718,7 +746,6 @@ pub fn delete_unconfirmed(asked_before: i64, limit: i64) -> Vec<str> needs { sql
                 if address_of(id)?.is_some() || has_chatted(id)? { return false }
                 wipe(id)?
                 take_name(id)?
-                if has_messages(id)? { clear_later(id)? }
                 true
             }
         })?
@@ -727,16 +754,11 @@ pub fn delete_unconfirmed(asked_before: i64, limit: i64) -> Vec<str> needs { sql
     out
 }
 
-/// Whether the user has ever written to someone or read something.
+/// Whether the user has ever written to someone, read something or been written to.
 priv fn has_chatted(user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
     sql"SELECT id FROM talks INDEXED BY talks_by_pair WHERE user_id = $user_id LIMIT 1".scalar_opt<i64>()? is .Some(_)
         || sql"SELECT user_id FROM space WHERE user_id = $user_id".scalar_opt<i64>()? is .Some(_)
-}
-
-/// Whether any message belongs to the user.
-priv fn has_messages(user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id FROM messages INDEXED BY messages_by_recipient WHERE recipient_id = $user_id LIMIT 1".scalar_opt<i64>()? is .Some(_)
-        || sql"SELECT id FROM messages INDEXED BY messages_by_sender WHERE sender_id = $user_id LIMIT 1".scalar_opt<i64>()? is .Some(_)
+        || sql"SELECT id FROM messages INDEXED BY messages_by_recipient WHERE recipient_id = $user_id LIMIT 1".scalar_opt<i64>()? is .Some(_)
 }
 
 /// Removes everything about a user but their messages and their name.
@@ -931,7 +953,10 @@ priv fn save_message(d: Draft, now_ms: i64, most: i64, full: bool) -> Saved need
     let sender_id = d.sender_id
     let to = d.to
     let route = sql"SELECT s.username AS sender, r.id AS recipient_id FROM users s JOIN users r ON r.username = $to WHERE s.id = $sender_id".query_opt<Route>()?
-    let .Some(r) = route else { return .NoSuchUser }
+    let .Some(r) = route else {
+        // It may be here already, from before the recipient deleted their account. Then it gets its ack.
+        return first_sent(sender_id, d.client_id, username(sender_id)?)? ?? Saved.NoSuchUser
+    }
     // It was on its way when they deleted their account.
     if r.sender.starts_with(GONE) { return .NoSuchUser }
     let recipient_id = r.recipient_id
@@ -1008,6 +1033,8 @@ priv fn save_reading(r: Reading) -> Read needs { sql.Db } fails { sql.Error } {
     let sender_id = m.sender_id
     if m.recipient_id != user_id || sender_id == user_id || username(sender_id)? != r.sender { return .NoSuchMessage }
     let reader = username(user_id)?
+    // It was on its way when they deleted their account, which leaves nothing of what they read.
+    if reader.starts_with(GONE) { return .NoSuchMessage }
     let .Some(t) = talk(user_id, sender_id)? else {
         let _ = sql"INSERT INTO talks(user_id, peer_id, wrote, last_read_id) VALUES($user_id, $sender_id, 0, $up_to)".exec()?
         return .Stored { sender_id, reader, up_to, fresh: true, mutual: false }

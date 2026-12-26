@@ -3,7 +3,7 @@
 import { Chat } from "/chat.js";
 import { BadServer, forget, prepare, tidy } from "/keys.js";
 import { MIN_PASSWORD, lengthOf, prepareList, problemWith } from "/passwords.js";
-import { Refused, addresses, arrive, askForLink, changeEmail, changePassword, changeRecovery, checkReset, confirmAgain, confirmEmail, deleteAccount, disconnect, endOtherSessions, endSession, logIn, offers, openDevice, recover, reset, sessions, signUp, signUpFrom, wayTo, wayToProve } from "/account.js";
+import { Refused, addresses, arrive, askForLink, changeEmail, changePassword, changeRecovery, checkReset, confirmAgain, confirmEmail, deleteAccount, deleteByLink, disconnect, endOtherSessions, endSession, logIn, offers, openDevice, recover, reset, sessions, signUp, signUpFrom, wayTo, wayToProve } from "/account.js";
 
 const $ = (id) => document.getElementById(id);
 const MAX_BODY = 4096;
@@ -332,7 +332,7 @@ async function sendLink(what) {
 
 /** The link in the address, if it is one. It is taken out of there at once, so that it doesn't stay on the screen or in the history. */
 function takeLink() {
-  const found = /^#(confirm|reset|device|visit)=(.*)$/.exec(location.hash);
+  const found = /^#(confirm|reset|device|delete|visit)=(.*)$/.exec(location.hash);
   if (!found) return null;
   history.replaceState(null, "", open ? `#${open}` : location.pathname);
   return { what: found[1], token: found[2] };
@@ -371,6 +371,14 @@ async function follow({ what, token }) {
       $("username").value = username;
       $("account-done").textContent = "You can try your password now.";
       $("password").focus();
+    };
+  } else if (what === "delete") {
+    show("Delete your account", "The email says which account this is. It is deleted for good, and that can’t be undone.", "Delete it for good");
+    act = async () => {
+      const here = chat, username = await deleteByLink(token);
+      if (here?.me !== username) return done("The account is deleted", `Nobody can log in as ${username} any more.`);
+      $("link").close();
+      await leaveForGood(here);
     };
   } else {
     show("Set a new password", "Checking the link…");
@@ -541,9 +549,13 @@ $("end-others").onclick = () => atSessions(endOtherSessions, "You are logged out
 
 /** Asks one last time. `proved` is for someone without a password, who has just come back from Google. */
 function askToDelete(proved) {
+  const byLink = proved && mails;
   $("delete-start").hidden = true;
   $("delete").hidden = false;
-  $("delete-error").textContent = "";
+  $("delete-error").textContent = $("delete-done").textContent = "";
+  $("delete-now").textContent = byLink ? "Send me the link" : "Delete it for good";
+  $("delete-proved").textContent = byLink ? "Google confirmed that it’s you. For the last step we send a link to your email address. Your account stays until you open it."
+    : "Google confirmed that it’s you. This is the last step, and it can’t be undone.";
   $("delete-secret").hidden = $("delete-password").disabled = proved;
   $("delete-proved").hidden = !proved;
   $("delete-cancel").scrollIntoView({ block: "nearest" });
@@ -559,23 +571,30 @@ $("delete-cancel").onclick = () => { keepAccount(); $("delete-start").focus(); }
 $("delete-start").onclick = async () => {
   if (!$("with-password").hidden) return askToDelete(false);
   $("delete-start").disabled = true;
-  $("delete-error").textContent = "";
+  $("delete-error").textContent = $("delete-done").textContent = "";
   try { location.assign(await wayToProve("google")); } catch (e) { $("delete-error").textContent = problem(e); } finally { $("delete-start").disabled = false; }
 };
+/** The account of `leaving` is gone, and nothing of it stays in this browser. */
+async function leaveForGood(leaving) {
+  leaving.forget();
+  await forget().catch(() => {});
+  // The server also closes our connection, which may have brought us to the door already.
+  if (chat === leaving) showDoor();
+  $("account-error").textContent = "";
+  $("account").reset();
+  $("account-done").textContent = "Your account is deleted.";
+}
 $("delete").onsubmit = async (e) => {
   e.preventDefault();
   const leaving = chat, proved = $("delete-password").disabled;
   $("delete-now").disabled = true;
   $("delete-error").textContent = "";
   try {
-    await deleteAccount(leaving.me, proved ? null : $("delete-password").value);
-    leaving.forget();
-    await forget().catch(() => {});
-    // The server also closes our connection, which may have brought us to the door already.
-    if (chat === leaving) showDoor();
-    $("account-error").textContent = "";
-    $("account").reset();
-    $("account-done").textContent = "Your account is deleted.";
+    const email = await deleteAccount(leaving.me, proved ? null : $("delete-password").value);
+    if (!email) return await leaveForGood(leaving);
+    keepAccount();
+    $("delete-done").textContent = `We sent a link to ${email}. Open it within 30 minutes to delete your account. No email? Check the spam folder.`;
+    $("delete-done").scrollIntoView({ block: "nearest" });
   } catch (e) {
     $("delete-error").textContent = e.code === "wrong_login" ? "That isn’t your current password." : e.code === "bad_visit" ? "That took too long. Begin again." : problem(e);
     if (e.code === "bad_visit") { $("delete").hidden = true; $("delete-start").hidden = false; }

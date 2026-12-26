@@ -140,6 +140,7 @@ export const askForLink = (what, name) => ask(`/${what}`, { username: clean(name
 /** These use up the link they came with, and answer with the username it was for. */
 export const confirmEmail = async (token) => (await ask("/email/confirm", { token })).username;
 export const openDevice = async (token) => (await ask("/device/open", { token })).username;
+export const deleteByLink = async (token) => (await ask("/delete/confirm", { token })).username;
 
 /** Whose password a link resets. The link stays good. */
 export const checkReset = (token) => ask("/reset/start", { token });
@@ -208,7 +209,8 @@ export const endOtherSessions = () => ask("/sessions/end-others", {});
 /** The address of a service to log in at once more, for someone who has no password to delete their account with. */
 export const wayToProve = async (service) => (await ask(`/login/${service}`, { delete: true })).url;
 
-/** Deletes the account for good. Without a password, `arrive` has to have answered "proved" just before. */
+/** Deletes the account for good. Without a password, `arrive` has to have answered "proved" just before. Then a
+    server that sends email deletes nothing yet: it sends a link, and this answers with the address it went to. */
 export async function deleteAccount(username, password) {
-  await ask("/delete", password === null ? {} : { secret: (await fromPassword(password, await ask("/login/start", { username }))).secret });
+  return (await ask("/delete", password === null ? {} : { secret: (await fromPassword(password, await ask("/login/start", { username }))).secret })).email;
 }

@@ -53,6 +53,30 @@ test "logging out withdraws a connection that is still being handed over" {
     assert gate.claim(http.ConnId { slot: 2, gen: 1 }) is .Some(_)
 }
 
+test "ending someone's sessions withdraws all of their connections but one session's, and nobody else's" {
+    let gate = Gate.new()?
+    for (slot, user, group) in [(1u32, 42i64, 9u64), (2, 42, 8), (3, 42, 7), (4, 43, 6)] { gate.admit(http.ConnId { slot, gen: 1 }, user, group) }
+    gate.withdraw_user(42, 8)
+    assert gate.claim(http.ConnId { slot: 1, gen: 1 }) is .None && gate.claim(http.ConnId { slot: 3, gen: 1 }) is .None
+    assert gate.claim(http.ConnId { slot: 2, gen: 1 }) is .Some(_) && gate.claim(http.ConnId { slot: 4, gen: 1 }) is .Some(_)
+}
+
+test "a use that can't be written down keeps nobody out" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test, std.sys.Stdio.Null } {
+        blood_chat.store.migrate()?
+        let id = blood_chat.store.add_account("ada", .None, blood_chat.store.Recovery { secret_hash: [1], sealed_key: [1] }, .None, 0)?
+        blood_chat.store.add_session(std.slice.to_vec(std.crypto.sha256("abc")), id, 0, 1_000_000_000)?
+        std.sys.Clock.TestControl.advance(std.time.seconds(7200))
+        // Without this column the write fails and reading works, as on a full disk.
+        let _ = sql.exec("ALTER TABLE sessions DROP COLUMN browser", [])?
+        assert (try blood_chat.auth.note_use("abc", 0, "", "direct")) is .Err(_)
+        assert !note_use("abc", 0, "", "direct")
+        assert blood_chat.auth.who("abc")?.is_some()
+        let _ = sql.exec("ALTER TABLE sessions ADD COLUMN browser TEXT NOT NULL DEFAULT ''", [])?
+        assert note_use("abc", 0, "", "direct")
+    }
+}
+
 test "one address guessing at an account doesn't lock its owner out, but many together are slowed" {
     let gate = Gate.new()?
     let start = 100 * SECOND

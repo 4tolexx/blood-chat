@@ -34,7 +34,7 @@ These also need a session, and the secret of the current password, because a ses
 | `POST /recovery` | `{"secret","recovery":RECOVERY}` | 204. The old recovery key stops working |
 | `POST /email` | `{"secret","email","by_email":BY_EMAIL?}` | 204. The address is sent a link to confirm it, and replaces the one there is once that is opened. An account with neither a password nor a confirmed address leaves `secret` out |
 | `POST /disconnect` | `{"provider","secret"}` | 204. That service no longer logs in to this account. Every other session ends |
-| `POST /delete` | `{"secret"}` | 204, clears the cookies. The account is gone: see "Deleting an account". Without a password, `{}` after a new login at a service: see "Other services" |
+| `POST /delete` | `{"secret"}` | 204, clears the cookies. The account is gone: see "Deleting an account". Without a password, `{}` after a new login at a service: see "Other services". A server that sends email then deletes nothing yet: it answers 202, `{"email"}`, and sends a link to that address |
 
 These need the token of a link from an email. "Email" says more:
 
@@ -44,6 +44,7 @@ These need the token of a link from an email. "Email" says more:
 | `POST /reset/start` | `{"token"}` | 200, `{"username","key_version"}`. The link stays good |
 | `POST /reset` | `{"token","key_version","password":PASSWORD,"recovery":RECOVERY}` | 200, `{"id","username"}`, sets the cookie. Every older session ends |
 | `POST /device/open` | `{"token"}` | 200, `{"username"}`, sets the cookie `device` and no other |
+| `POST /delete/confirm` | `{"token"}` | 200, `{"username"}`. That account is gone: see "Deleting an account". Clears the cookies if they are of the same account |
 
 `PASSWORD` is `{"salt","memory_kib","passes","secret","sealed_key","by_email":BY_EMAIL?}`, `BY_EMAIL` is `{"salt","secret","sealed_key"}` and `RECOVERY` is `{"secret","sealed_key"}`. "Keys" says how a client makes them. What has a `?` may be left out or `null`.
 
@@ -58,16 +59,16 @@ These need the token of a link from an email. "Email" says more:
 
 ### Sessions
 
-`/sessions` lists up to 100 sessions of whoever asks, the last used first. `browser` is a few words made from the `User-Agent`, such as `Chrome on Linux`, or `""`. `address` is where it was last used from, or `""` when the server doesn't know. Times are Unix milliseconds, and `last_used` can be an hour old. `current` marks the session that asks. An `id` is good for `/sessions/end` and nothing else.
+`/sessions` lists the sessions of whoever asks, the last used first. One person has 100 at most: a login beyond that ends the one unused for longest. `browser` is a few words made from the `User-Agent`, such as `Chrome on Linux`, or `""`. `address` is where it was last used from, or `""` when the server doesn't know. Times are Unix milliseconds, and `last_used` can be an hour old. `current` marks the session that asks. An `id` is good for `/sessions/end` and nothing else.
 
 ### Deleting an account
 
-- The username, address, passwords, keys, sessions, connected services and read positions are deleted at once, and every connection is closed with 4001. A confirmed address gets a last email.
+- The username, address, passwords, keys, sessions, connected services and read positions are deleted at once, and every connection is closed with 4001. A confirmed address gets a last email, and so does one that was replaced so shortly before that it hasn't heard of that yet.
 - Messages stay with the people they went to. From then on their `from` or `to`, and the names in `read`, are `deleted-` and a number. No username has a hyphen. A client shows such a person as a deleted account. Nobody can write to them: `send` gets `no_such_user`. `read` works.
 - Clients that are connected don't hear of it. What they have already stored keeps the name.
 - Notes to oneself, and messages whose other person has left as well, are deleted a little later.
-- Nobody gets the username again. `/register` answers `username_taken`.
-- **On a server that sends email, an account whose address isn't confirmed 7 days after it was last asked for is deleted in the same way,** unless it has a confirmed one or has chatted before. Its username is free again.
+- Nobody gets the username again. `/register` answers `username_taken`. Only the name of an account that never had a confirmed address or a message is free again.
+- **On a server that sends email, an account whose address isn't confirmed 7 days after it was last asked for is deleted in the same way,** unless it has a confirmed one, has chatted before or was written to. Its username is free again.
 
 ### Email
 
@@ -78,7 +79,7 @@ On a server that sends email, every account has an address. It is private: no ot
 - An address can be changed but not removed. The old one counts until the new one is confirmed.
 
 - It counts only once its link is opened. Until then it logs nobody in, and anyone else may confirm it first. The answers don't say whether an address is known: its owner is told by email instead. Only whoever holds a link to it can get `email_taken`.
-- Links look like `https://chat.example.com/#confirm=TOKEN`, `#reset=TOKEN` or `#device=TOKEN`. What stands after the `#` never reaches a server or its log. A client should take the token out of the address at once, and ask before it uses one, because mail scanners open links.
+- Links look like `https://chat.example.com/#confirm=TOKEN`, `#reset=TOKEN`, `#device=TOKEN` or `#delete=TOKEN`. What stands after the `#` never reaches a server or its log. A client should take the token out of the address at once, and ask before it uses one, because mail scanners open links.
 - A link works once, for its own purpose and for 30 minutes. Any later one works beside it. A new password, a reset, a recovery and a new address take back all of an account's links. Asking to confirm another address takes back the links to the one before. Whatever is wrong with a link, the answer is `bad_link`.
 - **Reset.** `key_version` says which account key the new password and recovery key hold. A client that still has the key of the version that `/reset/start` names uses that key and sends that version. Any other makes a new account key and sends a version one higher. The recovery key is always a new one.
 - An address gets 3 links an hour of each kind. Beyond that, asking changes nothing, and the answer stays 204. One person can ask to confirm 5 addresses an hour, and for 2 more links with `/email/again`.
@@ -102,7 +103,7 @@ After `/#visit=`, ask `/visit` until the answer isn't 202 any more:
 - **200 with an `id`**, as from `/me`: logged in, with the cookie set. There is no `sealed_key`, because the service can't open the account key.
 - **200**, `{"stage":"new","email","confirmed"}`: nobody has this login yet. Ask for a username and send `/visit/register`. If `confirmed` is true, the service runs that mailbox, so the address counts at once and `email` has to be left out. Otherwise `email` is needed as in `/register`, and gets a link.
 - **200**, `{"stage":"connected"}`: the service now logs in to the account that asked.
-- **200**, `{"stage":"proved"}`: they are the owner of the account that they want to delete. Ask one last time, then send `/delete` with `{}`, within the 10 minutes of the visit. **409 `other_login`**: that login isn't the one of this account.
+- **200**, `{"stage":"proved"}`: they are the owner of the account that they want to delete. Ask one last time, then send `/delete` with `{}`, within the 10 minutes of the visit. If the answer is 202, a link by email is the last step. **409 `other_login`**: that login isn't the one of this account.
 - **410 `visit_failed`**: they said no there, or the service's answer couldn't be believed. **410 `bad_visit`**: it took too long, or this browser never began. Begin again.
 - **409 `address_in_use`**: the address belongs to an account that isn't connected to the service. It is never connected by itself. Its owner logs in and connects it. **409 `connected_already`**: that login has another account, or this account another login there.
 

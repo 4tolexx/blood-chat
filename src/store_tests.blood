@@ -489,6 +489,42 @@ test "a deleted account leaves its messages to others, and nothing else but a la
     }
 }
 
+test "an address that was just replaced hears of the end of the account, too" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_users()?
+        let _ = set_address(1, "ada@x.org", 0)?
+        // A question for an address that isn't theirs is no news, and goes.
+        ask_to_confirm(1, "ben@x.org", .None, 0)?
+        let _ = set_address(1, "thief@x.org", 1)?
+        queue_mail(CONFIRM, 1, "ben@x.org", 1)?
+        delete_account(1, [42], 2)?
+        assert waiting()? == ["deleted thief@x.org", "deleted ada@x.org"]
+    }
+}
+
+test "a message that is stored gets its ack again after its recipient has left" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_users()?
+        let first = save([draft(1, "a", "ben", "hi")], [], 10, LOTS)?.sent[0].clone()
+        assert first is .Stored { id: 1, fresh: true, .. }
+        delete_account(2, [42], 20)?
+        assert save([draft(1, "a", "ben", "hi")], [], 30, LOTS)?.sent[0] == .Stored { id: 1, recipient_id: 2, sender: "ada", created_at: 10, fresh: false, met: .None }
+        assert save([draft(1, "b", "ben", "hi")], [], 30, LOTS)?.sent[0] == .NoSuchUser
+        // Someone else's `client_id` is not theirs.
+        assert save([draft(3, "a", "ben", "hi")], [], 30, LOTS)?.sent[0] == .NoSuchUser
+    }
+}
+
+test "reading that arrives after an account ended leaves nothing of it" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_users()?
+        let _ = save([draft(1, "a", "ben", "hi")], [], 10, LOTS)?
+        delete_account(2, [42], 20)?
+        assert save([], [Reading { user_id: 2, sender: "ada", up_to: 1 }], 30, LOTS)?.read[0] == .NoSuchMessage
+        assert traces(2)? == ["leftovers"]
+    }
+}
+
 test "messages go once both of their people have left, however few are looked at in one turn" {
     provide { sql.sqlite.Memory, std.sys.Clock.Test } {
         three_users()?
@@ -511,7 +547,7 @@ test "messages go once both of their people have left, however few are looked at
     }
 }
 
-test "an account goes when its address stays unconfirmed, unless it has another or has chatted" {
+test "an account goes when its address stays unconfirmed, unless it has another, has chatted or was written to" {
     provide { sql.sqlite.Memory, std.sys.Clock.Test } {
         migrate()?
         // Four who never confirmed: one new, one who confirmed before, one who has chatted, one who asked later.
@@ -523,6 +559,9 @@ test "an account goes when its address stays unconfirmed, unless it has another 
         assert delete_unconfirmed(20, 1)? == ["new"]
         assert delete_unconfirmed(20, 9)? == []
         assert !has_user("new")? && has_user("moved")? && has_user("chatty")? && has_user("later")?
+        // Ben has only been written to. Otherwise the next message to him would go to whoever takes his name.
+        ask_to_confirm(5, "ben@x.org", .None, 14)?
+        assert delete_unconfirmed(20, 9)? == [] && has_user("ben")? && asked_address(5)? is .None
         // Nobody gets their number, which other parts of the server may still hold.
         assert traces(1)? == [] && username(1)? == "deleted-1"
         // Their name is free again, and one more link gives the one who asked later more time.

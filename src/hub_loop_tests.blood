@@ -78,6 +78,8 @@ priv enum Script {
     Flood
     /// Everyone but the first has been told something. The first says hello.
     Told
+    /// Everyone but the first is thrown out. The first says hello.
+    Ended
 }
 
 /// What the clients received, and how long two of the waits took.
@@ -100,6 +102,7 @@ priv fn play(script: Script, clients: Vec<std.os.Fd>) -> Seen needs { std.sys.Ne
         }
         .Crowd => Seen { got: [read(clients[2], 4)?, echo(clients[0])?, echo(clients[1])?] }
         .Told => Seen { got: [echo(clients[0])?, read(clients[1], 6)?, read(clients[2], 6)?] }
+        .Ended => Seen { got: [echo(clients[0])?, read(clients[1], 100)?, read(clients[2], 100)?] }
         .Flood => {
             let start = std.sys.Clock.now()
             say(clients[0], http.WS_OPCODE_TEXT, b"x", 60)?
@@ -155,6 +158,10 @@ priv fn with_hub(script: Script, count: u64, ends: Ending, limits: Limits) -> Se
     if script is .Told {
         put(inbox, Mail.tell(2, 0, "not you"))
         put(inbox, Mail.tell(1, 0, "news"))
+    }
+    if script is .Ended {
+        put(inbox, Mail.close_owner(2, 9, 4002))
+        put(inbox, Mail.close_owner(1, 0, 4001))
     }
     bell.wake()
     scope {
@@ -212,6 +219,14 @@ test "news for an owner reaches all their connections but those of one group, an
         let seen = with_hub(.Told, 3, FOREVER, Limits {})?
         assert seen.got[0] == HI
         for i in 1u64..3 { assert seen.got[i] == [0x81, 0x04, 'n', 'e', 'w', 's'] }
+    }
+}
+
+test "one message ends all of an owner's connections but those of one group" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let seen = with_hub(.Ended, 3, FOREVER, Limits {})?
+        assert seen.got[0] == HI
+        for i in 1u64..3 { assert seen.got[i] == [0x88, 0x02, 0x0f, 0xa1] }
     }
 }
 

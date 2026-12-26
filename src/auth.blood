@@ -33,8 +33,9 @@ priv const NOTE_EVERY_MS: i64 = 3_600_000 // an hour
 /// An account whose address isn't confirmed for this long is deleted.
 pub const CONFIRM_DAYS: i64 = 7
 priv const DAY_MS: i64 = 86_400_000
-/// Sessions that its owner is shown, and unconfirmed accounts deleted at once.
-priv const MOST_SHOWN: u64 = 100
+/// Sessions that one person can have. The list shows them all, so none can hide behind the others.
+pub const MOST_SESSIONS: u64 = 100
+/// Unconfirmed accounts deleted at once.
 priv const MOST_DELETED: i64 = 20
 /// Messages looked through at once for those that nobody can read any more. This holds up everything else.
 priv const MOST_CLEARED: i64 = 500
@@ -327,31 +328,32 @@ pub fn reset(l: blood_chat.store.Link, key_version: i64, password: NewPassword, 
 pub fn can_follow(key_version: i64, before: i64) -> bool { key_version == before || (key_version > before && key_version - before == 1) }
 
 /// Uses up a link that lets a browser try the password again, and answers whose account it is for.
-pub fn open_device_link(token: str) -> str needs { sql.Db, std.sys.Clock } fails { Refusal, sql.Error } {
+pub fn open_device_link(token: str) -> blood_chat.store.User needs { sql.Db, std.sys.Clock } fails { Refusal, sql.Error } {
     let l = check_link(blood_chat.store.DEVICE, token)?
     blood_chat.store.remove_link(token_hash(token))?
-    l.username
+    blood_chat.store.User { id: l.user_id, username: l.username }
 }
 
-/// A mark for a device on which someone has just proved to be `name`: a random number, a dot, and our
-/// seal over it and the name. It opens nothing. It only keeps guesses made elsewhere from counting there.
-pub fn new_device(name: str) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+/// A mark for a device on which someone has just proved to be this user: a random number, a dot, and our seal
+/// over it and the user's number. A name can go to someone else, and a number never does. The mark opens
+/// nothing. It only keeps guesses made elsewhere from counting there.
+pub fn new_device(user_id: i64) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
     let nonce = std.enc.hex_str(std.sys.Random.bytes(NONCE_LEN)?.view_of())
-    let seal = device_seal(name, nonce)?
+    let seal = device_seal(user_id, nonce)?
     "$nonce.$seal"
 }
 
-/// The random number in a mark that we made for `name`, or `.None` for any other text.
-pub fn known_device(name: str, mark: str) -> Option<str> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+/// The random number in a mark that we made for this user, or `.None` for any other text.
+pub fn known_device(user_id: i64, mark: str) -> Option<str> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
     let parts = mark.split(".")
     if parts.len() != 2 || parts[0].len() != 2 * NONCE_LEN { return .None }
-    let right = device_seal(name, parts[0])?
+    let right = device_seal(user_id, parts[0])?
     if std.crypto.ct_eq(std.bytes.of_str(right).view_of(), std.bytes.of_str(parts[1]).view_of()) { .Some(parts[0].clone()) } else { .None }
 }
 
-priv fn device_seal(name: str, nonce: str) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+priv fn device_seal(user_id: i64, nonce: str) -> str needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
     let mac = std.crypto.HmacSha256.new(blood_chat.store.server_secret("known devices", std.sys.Random.bytes(HASH_LEN)?)?)
-    mac.update("$nonce $name")
+    mac.update("$nonce $user_id")
     std.enc.hex_str(mac.finish())
 }
 
@@ -391,7 +393,7 @@ pub struct SessionView {
 pub fn list_sessions(user_id: i64, token: str) -> Vec<SessionView> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     let own = token_hash(token)
     let out: Vec<SessionView> = []
-    for s in blood_chat.store.seen_sessions(user_id, now_ms(), MOST_SHOWN)? {
+    for s in blood_chat.store.seen_sessions(user_id, now_ms(), MOST_SESSIONS)? {
         out.push(SessionView { id: session_id(s.token_hash), browser: s.browser.clone(), address: s.address.clone(), first_used: s.created_at, last_used: s.used_at, current: s.token_hash == own })
     }
     out
@@ -408,11 +410,27 @@ pub fn group_called(user_id: i64, id: str) -> Option<u64> needs { sql.Db } fails
 
 /// Ends the user's sessions with these numbers.
 pub fn end_sessions(user_id: i64, groups: Vec<u64>) needs { sql.Db } fails { sql.Error } {
-    for s in blood_chat.store.sessions_of(user_id)? { if groups.contains(group_of(s.token_hash)) { blood_chat.store.remove_session(s.token_hash)? } }
+    let rows: Vec<i64> = []
+    for s in blood_chat.store.sessions_of(user_id)? { if groups.contains(group_of(s.token_hash)) { rows.push(s.id) } }
+    blood_chat.store.remove_sessions(rows)?
+}
+
+/// The numbers of the sessions past `MOST_SESSIONS`, which are those unused for longest. The one behind `but`
+/// has just begun and is never among them. Refusing it instead would let whoever knows the password keep the
+/// owner out.
+pub fn surplus_sessions(user_id: i64, but: str) -> Vec<u64> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let own = token_hash(but)
+    let out: Vec<u64> = []
+    let kept: u64 = 1
+    for s in blood_chat.store.seen_sessions(user_id, now_ms(), std.u64.MAX)? {
+        if s.token_hash == own { continue }
+        if kept < MOST_SESSIONS { kept += 1 } else { out.push(group_of(s.token_hash)) }
+    }
+    out
 }
 
 /// Deletes an account for good. Close its connections first.
-pub fn delete_account(user: blood_chat.store.SessionUser) needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno } {
+pub fn delete_account(user: blood_chat.store.User) needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno } {
     blood_chat.store.delete_account(user.id, gone_mark(user.username)?, now_ms())?
 }
 

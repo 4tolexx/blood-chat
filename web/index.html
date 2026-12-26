@@ -146,11 +146,12 @@
         <label for="delete-password">Your password, to show that it’s you</label>
         <input id="delete-password" type="password" autocomplete="current-password" required>
       </div>
-      <p id="delete-proved" hidden>Google confirmed that it’s you. This is the last step, and it can’t be undone.</p>
+      <p id="delete-proved" hidden></p>
       <button id="delete-now">Delete it for good</button>
       <button id="delete-cancel" type="button" class="plain">Keep my account</button>
     </form>
     <p id="delete-error" class="error" role="alert"></p>
+    <p id="delete-done" role="status"></p>
   </section>
   <button id="settings-close" type="button" class="plain">Close</button>
 </dialog>

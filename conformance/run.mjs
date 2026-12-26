@@ -141,6 +141,7 @@ const post = (path, body = {}, headers = {}) => fetch(base + path, {
 });
 const me = (cookie) => fetch(`${base}/me`, { headers: cookie ? { Cookie: cookie } : {} });
 const cookieOf = (r) => r.headers.get("set-cookie").split(";")[0];
+const deviceOf = (r) => r.headers.getSetCookie().map((c) => c.split(";")[0]).find((c) => c.startsWith("device="));
 async function refused(response, status, code) {
   const r = await response;
   assert.equal(r.status, status);
@@ -704,6 +705,28 @@ const tests = {
     assert.deepEqual((await list(ada.cookie)).map((s) => s.current), [true]);
     assert.equal((await me(ben.cookie)).status, 200);
   },
+  async "one person has 100 sessions at most, and one more ends the one unused for longest"() {
+    const ada = await signUp(), first = await openLive(ada.cookie);
+    const count = async (cookie) => (await (await fetch(`${base}/sessions`, { headers: { Cookie: cookie } })).json()).sessions.length;
+    const enter = async (headers) => { const r = await logIn(ada.username, PASSWORD, headers); assert.equal(r.status, 200); return r; };
+    // As many logins as the limits on guesses let through at once: from 25 new browsers, then from those again.
+    const browsers = (await Promise.all(Array.from({ length: 25 }, () => enter()))).map(deviceOf);
+    await Promise.all(Array.from({ length: 74 }, (_, i) => enter({ Cookie: browsers[i % 25] })));
+    assert.equal(await count(ada.cookie), 100);
+    const r = await enter();
+    await first.closed(4001);
+    assert.equal((await me(ada.cookie)).status, 401); assert.equal((await me(cookieOf(r))).status, 200);
+    assert.equal(await count(cookieOf(r)), 100);
+  },
+  async "a message that is stored gets its ack again, also when its recipient has left meanwhile"() {
+    const { ada, ben } = await friends(), a = await open("", ada.cookie), client_id = newId();
+    const { id } = await a.deliver(ben.username, "are you there?", client_id);
+    assert.equal((await post("/delete", { secret: secretOf(PASSWORD) }, { Cookie: ben.cookie })).status, 204);
+    assert.equal((await a.deliver(ben.username, "are you there?", client_id)).id, id);
+    a.say({ type: "send", client_id: newId(), to: ben.username, body: "really?" });
+    assert.equal((await a.json()).code, "no_such_user");
+    await leave(a);
+  },
   async "a deleted account is gone, and what it wrote stays with the others, without its name"() {
     const { ada, ben, first } = await friends(), a = await openLive(ada.cookie), b = await openLive(ben.cookie);
     // Ben is now online for Ada, and the other way round.
@@ -1033,6 +1056,23 @@ const emailTests = {
     const next = await signUp(undefined, { email: user.email });
     assert.equal((await emailOf(next.cookie)).email, user.email);
   },
+  async "an address that was just replaced hears that the account was deleted"() {
+    const user = await signUp(), next = newAddress(), Cookie = user.cookie;
+    assert.equal((await post("/email", { secret: secretOf(PASSWORD), email: next, by_email: byEmail() }, { Cookie })).status, 204);
+    const token = linkOf(await mailbox.next(next, "Confirm"), "confirm");
+    assert.equal((await post("/email/confirm", { token })).status, 200);
+    assert.equal((await post("/delete", { secret: secretOf(PASSWORD) }, { Cookie })).status, 204);
+    await mailbox.next(next, "was deleted");
+    // Whether the first piece of news got away before the second depends on the moment.
+    assert.match((await mailbox.next(user.email, "Blood chat account was")).text, /no longer belongs to your account|was deleted/);
+  },
+  async "an account that was never confirmed gives its name back when it is deleted, and its old browser counts for nothing"() {
+    const user = await begin(), device = deviceOf(user.response);
+    assert.equal((await post("/delete", { secret: secretOf(PASSWORD) }, { Cookie: user.cookie })).status, 204);
+    const next = await signUp(user.username), from = { "X-Forwarded-For": somewhere() };
+    for (let i = 0; i < 5; i++) await refused(logIn(next.username, "wrong horse", from), 401, "wrong_login");
+    await refused(logIn(next.username, PASSWORD, { ...from, Cookie: device }), 429, "too_many_attempts");
+  },
   async "an owner whom strangers locked out gets in with a link, and the link without the password gives nothing"() {
     const { username, email } = await signUp();
     await lockOut(username);
@@ -1206,7 +1246,7 @@ const googleTests = {
     assert.deepEqual(await waysOf(now), { email: person.email, asked: "", password: true, logins: ["google"] });
     assert.equal((await post("/disconnect", { provider: "google", secret: secretOf(PASSWORD) }, { Cookie: now })).status, 204);
   },
-  async "someone without a password deletes their account by logging in with Google once more"() {
+  async "someone without a password deletes their account by logging in with Google once more and opening a link"() {
     const person = newPerson(), { cookie } = await through(person), username = newName(), Cookie = cookieOf(await join(cookie, { username }));
     const visit = (at) => at.cookie;
     await refused(post("/delete", {}, { Cookie }), 410, "bad_visit");
@@ -1221,8 +1261,21 @@ const googleTests = {
     await refused(post("/delete", {}, { Cookie: `${ben.cookie}; ${visit(back).split("; ").at(-1)}` }), 410, "bad_visit");
     await refused(post("/login/google", { delete: true }, { Cookie: ben.cookie }), 400, "bad_request");
     await refused(post("/login/google", { delete: true }), 401, "not_logged_in");
-    assert.equal((await post("/delete", {}, { Cookie: visit(back) })).status, 204);
-    assert.equal((await me(Cookie)).status, 401);
+    const asked = await post("/delete", {}, { Cookie: visit(back) });
+    assert.equal(asked.status, 202); assert.deepEqual(await asked.json(), { email: person.email });
+    // The visit is used up, and the account is still there.
+    await refused(post("/delete", {}, { Cookie: visit(back) }), 410, "bad_visit");
+    const c = await openLive(Cookie), token = linkOf(await mailbox.next(person.email, "Delete your"), "delete");
+    for (const path of ["/email/confirm", "/device/open", "/reset/start"]) await refused(post(path, { token }), 410, "bad_link");
+    await refused(post("/delete/confirm", { token: hex(32) }), 410, "bad_link");
+    await refused(post("/delete/confirm", { token }, { Origin: "https://evil.example" }), 403, "bad_origin");
+    // Opened where someone else is logged in, it leaves them alone.
+    const r = await post("/delete/confirm", { token }, { Cookie: ben.cookie });
+    assert.equal(r.status, 200); assert.deepEqual(await r.json(), { username }); assert.deepEqual(r.headers.getSetCookie(), []);
+    await c.closed(4001);
+    assert.equal((await me(Cookie)).status, 401); assert.equal((await me(ben.cookie)).status, 200);
+    await refused(post("/delete/confirm", { token }), 410, "bad_link");
+    await mailbox.next(person.email, "was deleted");
     // Google knows them, and we don't any more.
     assert.equal((await (await through(person)).answer.json()).stage, "new");
   },

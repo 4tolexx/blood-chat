@@ -53,7 +53,7 @@ test "a link that was asked for goes out with a token that works, and only to a 
         assert sent.letters.len() == 2 && sent.trouble is .None
         for l in sent.letters { assert l.to == "ada@x.org" && l.sender == "chat@example.com" }
         assert blood_chat.auth.check_link(blood_chat.store.RESET, token(sent.letters[0], "reset")?)?.username == "ada"
-        assert blood_chat.auth.open_device_link(token(sent.letters[1], "device")?)? == "ada"
+        assert blood_chat.auth.open_device_link(token(sent.letters[1], "device")?)?.username == "ada"
         let text = sent.letters[0].text
         assert text.starts_with("From: Blood chat <chat@example.com>\nTo: <ada@x.org>\nSubject: Set a new password\nDate: ") && text.contains("\n\nSomeone, probably you, asked for a new password for your account \"ada\"")
         for i in 0..text.len() { assert text.byte(i) == '\n' || (text.byte(i) >= ' ' && text.byte(i) <= '~') }
@@ -141,7 +141,7 @@ test "someone else's address gets no link, and its owner is told" {
         let sent = round(mut office, [], [])?.letters
         // Ada has it already, so her own question needs no email.
         assert sent.len() == 1 && sent[0].to == "ada@x.org" && sent[0].text.contains("already in use")
-        assert sent[0].text.contains("for the account \"ben\"") && sent[0].text.contains("your account \"ada\"") && !sent[0].text.contains("#confirm=")
+        assert sent[0].text.contains("for the account \"ben\"") && sent[0].text.contains("your account \"ada\"") && sent[0].text.contains("first give \"ada\" another one") && !sent[0].text.contains("#confirm=")
         assert sql.scalar<i64>("SELECT count(*) FROM mail_tokens", [])? == 0
     }
 }
@@ -154,6 +154,26 @@ test "a link doesn't go out to an address that has changed since, but the news o
         blood_chat.store.queue_mail(blood_chat.store.RESET, 1, "old@x.org", blood_chat.auth.now_ms())?
         let sent = round(mut office, [], [])?.letters
         assert sent.len() == 1 && sent[0].to == "ada@x.org" && sent[0].text.contains("no longer belongs to your account \"ada\"")
+    }
+}
+
+/// Whether a link is refused. Anything but that one refusal fails the test.
+priv fn is_dead(kind: str, token: str) -> bool needs { sql.Db, std.sys.Clock } fails { blood_chat.auth.Refusal, sql.Error } {
+    try { let _ = blood_chat.auth.check_link(kind, token)?; false } catch { blood_chat.auth.Refusal.BadLink => true, _ => ? }
+}
+
+test "the link that deletes an account works for nothing else, and a new password takes it back" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        let office = ada_and_ben()?
+        // Ben has no address, so there is nowhere to send it.
+        let sent = round(mut office, [ask(blood_chat.store.DELETE, "ada"), ask(blood_chat.store.DELETE, "ben")], [])?.letters
+        assert sent.len() == 1 && sent[0].to == "ada@x.org" && sent[0].text.contains("to delete your account \"ada\"")
+        let link = token(sent[0], "delete")?
+        assert is_dead(blood_chat.store.RESET, link)?
+        assert blood_chat.auth.check_link(blood_chat.store.DELETE, link)?.username == "ada"
+        let half = blood_chat.store.Password { salt: [2], memory_kib: 1, passes: 1, secret_hash: [2], sealed_key: [2] }
+        blood_chat.store.change_password(1, blood_chat.store.Passwords { by_name: half, by_email: .None }, [], 0)?
+        assert is_dead(blood_chat.store.DELETE, link)?
     }
 }
 

@@ -1047,7 +1047,7 @@ const emailChecks = [
     await t.ready();
     await phone.close(); await t.close();
   }],
-  ["someone without a password deletes their account by going to Google once more", async () => {
+  ["someone without a password deletes their account by going to Google once more and opening a link", async () => {
     const t = await Tab.open(await profile(), { width: 390, height: 760 }), gus = { sub: "4004", email: "gus@gmail.com" };
     t.person = gus;
     await t.click("#google");
@@ -1066,8 +1066,27 @@ const emailChecks = [
     await t.until("the last question", "document.getElementById('delete-proved').checkVisibility()");
     assert.ok(!(await t.visible("#delete-password")));
     await t.shot("google-delete");
+    assert.equal(await t.text("#delete-now"), "Send me the link");
     await t.click("#delete-now");
+    await t.error("delete-done", "We sent a link to gus@gmail.com");
+    assert.ok(await t.visible("#delete-start") && !(await t.visible("#delete")));
+    await t.shot("google-delete-sent");
+    const token = await link("gus@gmail.com", "Delete your", "delete");
+    await t.click("#settings-close");
+    await t.eval(`location.hash = "delete=${token}"`);
+    await t.until("the question", `${dialog}.open`);
+    assert.equal(await t.eval("location.hash"), "", "the token stayed in the address");
+    await t.shot("google-delete-link");
+    // Closing it changes nothing.
+    await t.click("#link-close");
+    assert.equal(await t.eval("fetch('/me').then((r) => r.status)"), 200);
+    await t.eval(`location.hash = "delete=${token}"`);
+    await t.until("the question", `${dialog}.open`);
+    await t.click("#link-go");
     await t.error("account-done", "Your account is deleted.");
+    assert.ok(!(await t.eval(`${dialog}.open`)));
+    assert.equal(await t.accountKey("gus"), null);
+    assert.equal(await t.eval("fetch('/me').then((r) => r.status)"), 401);
     assert.match((await mailbox.next("gus@gmail.com", "was deleted")).text, /can't be undone/);
     await t.close();
   }],
