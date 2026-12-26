@@ -115,6 +115,16 @@ GOOGLE_PORT=83 GOOGLE_ID=... GOOGLE_SECRET_FILE=google-secret ./blood_chat   # i
 sqlite3 /var/lib/blood-chat/chat.db ".backup 'chat-backup.db'"
 ```
 
+`deploy/` has a timer that does this every night, checks the copy, and keeps two weeks of them in `/var/backups/blood-chat`:
+
+```sh
+sudo apt install sqlite3
+sudo cp deploy/blood-chat-backup.* /etc/systemd/system/
+sudo systemctl enable --now blood-chat-backup.timer
+```
+
+They are on the same machine, so copy them somewhere else as well. To go back to one, stop the server, put the copy in the place of `chat.db`, remove `chat.db-wal` and `chat.db-shm`, and start it again.
+
 **Updates.** Replace the program and `web/`, then restart. The database is brought up to date at startup. There is no way back to an older version except a backup. A database with accounts from before 24 December 2026 can't be brought up to date, because the server never had what the new accounts need. The server refuses to start with one and leaves it as it was.
 
 ## The Android app

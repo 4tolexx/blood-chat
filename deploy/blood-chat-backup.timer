@@ -1,0 +1,10 @@
+[Unit]
+Description=Back up Blood chat every night
+
+[Timer]
+OnCalendar=*-*-* 02:30:00 UTC
+# Makes up for a night when the machine was off.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
