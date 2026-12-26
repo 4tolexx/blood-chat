@@ -14,7 +14,7 @@ A person-to-person chat server and its web page, written in [Blood](https://gith
 
 ## Try it
 
-You need Blood 0.0.19 and Clang 16 or later. Blood's own instructions are in its repository.
+You need Blood 0.0.23 and Clang 16 or later. Blood's own instructions are in its repository.
 
 ```sh
 blood build

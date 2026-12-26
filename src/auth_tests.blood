@@ -140,7 +140,7 @@ test "the database holds neither the secrets nor the token" {
 }
 
 test "a device is known by a mark that only we can make, and for one name" {
-    provide { sql.sqlite.Memory, std.sys.Random.Live } {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
         blood_chat.store.migrate()?
         let mark = new_device("ada")?
         let nonce = known_device("ada", mark)? ?? return assert false

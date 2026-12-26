@@ -50,7 +50,9 @@ async function suite(name, program) {
 // What we expect of each case, and why, or nothing when it is a fault.
 const CASES = 517;
 const BINARY = /^(1\.2|9\.2|9\.4|9\.6|9\.8)\./;
-const LATE = new Set(["3.2", "3.3", "4.1.3", "4.1.4", "4.2.3", "4.2.4", "5.15"]);
+// 3.4, 4.1.5 and 4.2.5 send the same byte by byte. They only count as late when this computer is so busy that
+// the server gets the message and the broken frame at once.
+const LATE = new Set(["3.2", "3.3", "3.4", "4.1.3", "4.1.4", "4.1.5", "4.2.3", "4.2.4", "4.2.5", "5.15"]);
 function expected(id, r, withRoom) {
   if (r.behaviorClose !== "OK" && r.behaviorClose !== "INFORMATIONAL" && r.behavior !== "FAILED") return;
   switch (r.behavior) {

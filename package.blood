@@ -4,7 +4,7 @@ Package {
     src: "src"
     entry: "blood_chat.main"
     ffi: Ffi { symbols: ["umask"] }
-    toolchain: "0.0.19"
+    toolchain: "0.0.23"
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "ratelimit", source: .Blood }
