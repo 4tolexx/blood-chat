@@ -26,7 +26,18 @@ priv const MAX_EMAIL: u64 = 254
 priv const MAX_LOCAL: u64 = 64
 priv const LINK_MS: i64 = 1_800_000 // 30 minutes
 
+/// A session ends when it isn't used for this long.
 pub const SESSION_SECONDS: u64 = 2_592_000 // 30 days
+/// A use is noted at most this often, or every request would write to the database.
+priv const NOTE_EVERY_MS: i64 = 3_600_000 // an hour
+/// An account whose address isn't confirmed for this long is deleted.
+pub const CONFIRM_DAYS: i64 = 7
+priv const DAY_MS: i64 = 86_400_000
+/// Sessions that its owner is shown, and unconfirmed accounts deleted at once.
+priv const MOST_SHOWN: u64 = 100
+priv const MOST_DELETED: i64 = 20
+/// Messages looked through at once for those that nobody can read any more. This holds up everything else.
+priv const MOST_CLEARED: i64 = 500
 pub const DEVICE_SECONDS: u64 = 31_536_000 // a year
 
 /// Why an account request was turned down. Everything else is a server fault.
@@ -155,9 +166,22 @@ pub fn username_of(typed: str) -> str needs { sql.Db } fails { sql.Error } {
 }
 
 /// Fails when `username` can't be registered.
-pub fn check_free(username: str) needs { sql.Db } fails { Refusal, sql.Error } {
+pub fn check_free(username: str) needs { sql.Db, std.sys.Random } fails { Refusal, sql.Error, std.os.Errno } {
     let .Some(name) = clean_username(username) else { fail .BadUsername }
-    if blood_chat.store.has_user(name)? { fail .UsernameTaken }
+    if is_taken(name)? { fail .UsernameTaken }
+}
+
+/// Whether someone has this name, or had it when their account was deleted. Nobody gets such a name again,
+/// or they could pose as whoever had it.
+priv fn is_taken(name: str) -> bool needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    blood_chat.store.has_user(name)? || blood_chat.store.is_gone(gone_mark(name)?)?
+}
+
+/// Stands for the name of a deleted account. The name itself isn't kept, and can't be read from this.
+priv fn gone_mark(name: str) -> Vec<u8> needs { sql.Db, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    let mac = std.crypto.HmacSha256.new(blood_chat.store.server_secret("gone names", std.sys.Random.bytes(HASH_LEN)?)?)
+    mac.update(name)
+    std.slice.to_vec(mac.finish())
 }
 
 /// How to turn a password for `typed`, a username or an address, into its login secret. A name nobody has
@@ -185,6 +209,7 @@ pub fn register(username: str, password: NewPassword, recovery: NewRecovery, ema
 {
     let .Some(name) = clean_username(username) else { fail .BadUsername }
     let address: Option<str> = if email is .Some(e) { .Some(clean_email(e) ?? fail Refusal.BadEmail) } else { .None }
+    if is_taken(name)? { fail .UsernameTaken }
     let id = blood_chat.store.add_account(name, .Some(password.checked()?), recovery.checked()?, address, now_ms()) catch {
         sql.Error.UniqueViolation => fail Refusal.UsernameTaken
         _ => ?
@@ -201,7 +226,7 @@ pub fn register_from(origin: blood_chat.store.Origin, username: str, password: O
     let asked: Option<str> = if email is .Some(e) { .Some(clean_email(e) ?? fail Refusal.BadEmail) } else { .None }
     let kept: Option<blood_chat.store.Passwords> = if password is .Some(p) { .Some(p.checked()?) } else { .None }
     // Looked up first, to say what is taken. This thread is the only one that adds accounts.
-    if blood_chat.store.has_user(name)? { fail .UsernameTaken }
+    if is_taken(name)? { fail .UsernameTaken }
     if origin.address is .Some(a) && blood_chat.store.owner_of(a)?.is_some() { fail .EmailTaken }
     let id = blood_chat.store.add_account(name, kept, recovery.checked()?, asked, now_ms(), .Some(origin.clone()))?
     open_session(blood_chat.store.User { id, username: name })?
@@ -285,7 +310,7 @@ pub fn confirm_email(token: str) -> blood_chat.store.User needs { sql.Db, std.sy
 
 /// Sends one more link to the address that someone has asked for and not confirmed, if there is one.
 pub fn confirm_again(user_id: i64) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
-    if blood_chat.store.asked_address(user_id)? is .Some(a) { blood_chat.store.queue_mail(blood_chat.store.CONFIRM, user_id, a, now_ms())? }
+    blood_chat.store.ask_again(user_id, now_ms())?
 }
 
 /// A new password and recovery key for whoever has a link to reset them. They hold the account key of
@@ -333,6 +358,71 @@ priv fn device_seal(name: str, nonce: str) -> str needs { sql.Db, std.sys.Random
 /// The user behind a session token, or `.None` when it is unknown or expired.
 pub fn who(token: str) -> Option<blood_chat.store.SessionUser> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
     blood_chat.store.session_user(token_hash(token), now_ms())?
+}
+
+/// Notes a use of the session behind `token`, which lets it last another 30 days. `last` is when the last one
+/// was noted. Answers false when that wasn't long enough ago to do it again.
+pub fn note_use(token: str, last: i64, user_agent: str, address: str) -> bool needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms()
+    // A clock that was set back must not keep a session from being noted.
+    if last <= now && now - last < NOTE_EVERY_MS { return false }
+    place_session(token, user_agent, address)?
+    true
+}
+
+/// Notes in which browser, and from which address, a session is used now.
+pub fn place_session(token: str, user_agent: str, address: str) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let now = now_ms()
+    blood_chat.store.use_session(token_hash(token), blood_chat.agent.name(user_agent), address, now, now + SESSION_SECONDS.to_i64() * 1000)?
+}
+
+/// A session in the list its owner sees. Times are in Unix milliseconds, and `last_used` can be an hour old.
+@derive(std.Json, Eq, Show)
+pub struct SessionView {
+    pub id: str
+    pub browser: str
+    pub address: str
+    pub first_used: i64
+    pub last_used: i64
+    /// The one that asks.
+    pub current: bool
+}
+
+pub fn list_sessions(user_id: i64, token: str) -> Vec<SessionView> needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let own = token_hash(token)
+    let out: Vec<SessionView> = []
+    for s in blood_chat.store.seen_sessions(user_id, now_ms(), MOST_SHOWN)? {
+        out.push(SessionView { id: session_id(s.token_hash), browser: s.browser.clone(), address: s.address.clone(), first_used: s.created_at, last_used: s.used_at, current: s.token_hash == own })
+    }
+    out
+}
+
+/// What a session is called towards its owner: the start of its token's hash, which leads to no token.
+priv fn session_id(token_hash: [u8]) -> str { std.enc.hex_str(token_hash[..8]) }
+
+/// The number of the user's session called `id`, to find its connections, if they have one.
+pub fn group_called(user_id: i64, id: str) -> Option<u64> needs { sql.Db } fails { sql.Error } {
+    for s in blood_chat.store.sessions_of(user_id)? { if session_id(s.token_hash) == id { return .Some(group_of(s.token_hash)) } }
+    .None
+}
+
+/// Ends the user's sessions with these numbers.
+pub fn end_sessions(user_id: i64, groups: Vec<u64>) needs { sql.Db } fails { sql.Error } {
+    for s in blood_chat.store.sessions_of(user_id)? { if groups.contains(group_of(s.token_hash)) { blood_chat.store.remove_session(s.token_hash)? } }
+}
+
+/// Deletes an account for good. Close its connections first.
+pub fn delete_account(user: blood_chat.store.SessionUser) needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno } {
+    blood_chat.store.delete_account(user.id, gone_mark(user.username)?, now_ms())?
+}
+
+/// Cleans up behind accounts that ended, and with `email` ends those that never confirmed an address. Answers
+/// the names of these, and whether to call it again soon.
+pub fn tidy(email: bool) -> (Vec<str>, bool) needs { sql.Db, std.sys.Clock } fails { sql.Error } {
+    let gone: Vec<str> = if email { blood_chat.store.delete_unconfirmed(now_ms() - CONFIRM_DAYS * DAY_MS, MOST_DELETED)? } else { [] }
+    let more = blood_chat.store.clear_leftovers(MOST_CLEARED)?
+    let full = gone.len() == MOST_DELETED.to_u64()
+    (gone, more || full)
 }
 
 /// A number for the session behind `token`, to find the connections it opened.
@@ -411,7 +501,7 @@ priv fn open_session(move user: blood_chat.store.User) -> Session
     let token = std.enc.hex_str(std.sys.Random.bytes(TOKEN_LEN)?.view_of())
     let now = now_ms()
     blood_chat.store.remove_expired_sessions(now)?
-    blood_chat.store.add_session(token_hash(token), user.id, now + SESSION_SECONDS.to_i64() * 1000)?
+    blood_chat.store.add_session(token_hash(token), user.id, now, now + SESSION_SECONDS.to_i64() * 1000)?
     Session { user, token }
 }
 

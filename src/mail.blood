@@ -142,6 +142,8 @@ priv fn words(m: blood_chat.store.Mail, site: str, link: str) -> (str, str) {
 
             $link
 
+            An account whose address isn't confirmed within ${blood_chat.auth.CONFIRM_DAYS} days is deleted.
+
             $NOT_YOU
             """)
     }
@@ -167,6 +169,17 @@ priv fn words(m: blood_chat.store.Mail, site: str, link: str) -> (str, str) {
             $link
 
             The link doesn't log you in. You still need your password. $NOT_YOU
+            """)
+    }
+    if kind == blood_chat.store.DELETED {
+        // By now the account has no name any more.
+        return ("Your Blood chat account was deleted", """
+            The Blood chat account that had this email address was deleted.
+
+            When: $when
+            Where: $site
+
+            This can't be undone. If it wasn't you, someone else could get in. Change your password wherever else you use the same one.
             """)
     }
     let what = if kind == blood_chat.store.PASSWORD_CHANGED { "The password of your account \"$name\" was changed. Every other browser was logged out." }

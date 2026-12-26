@@ -223,6 +223,20 @@ class ChatScreensTest : ScreenTest() {
         assertFalse("we asked for it", there("You are logged out. Log in again."))
     }
 
+    @Test fun whoeverDeletedTheirAccountHasNoNameAndGetsNoAnswer() {
+        ben.signUp()
+        runBlocking { app.account.signUp(me, PASSWORD) { true } }
+        ben.connect().writes(me, "Goodbye")
+        ben.until("it is sent") { ben.store.talk(me).any { it.id > 0 } }
+        ben.deletes()
+        runBlocking { app.look() }
+        launch()
+        see("Deleted account"); assertFalse("the name is still there", there(ben.name))
+        press("Goodbye")
+        see("This account was deleted. You can read what was written, but nobody gets an answer any more.")
+        assertFalse("they can be written to", described("Message"))
+    }
+
     @Test fun aMessageToNobodyCanBeTakenAway() {
         begin(); openTalk("nobody_has_this"); say("hello?")
         see("Not sent. Nobody here is called nobody_has_this.")

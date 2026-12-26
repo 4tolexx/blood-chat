@@ -136,10 +136,12 @@ class AccountTest {
 
     @Test fun `what we can check ourselves never reaches the server`() = runBlocking {
         val nowhere = Phone("http://localhost:1".toHttpUrl())
-        refused("short_password") { nowhere.signUp(someName(), "12345678901234") }
-        // Fourteen characters, though 28 for Java.
-        refused("short_password") { nowhere.signUp(someName(), "\uD83E\uDE78".repeat(14)) }
-        refused("short_password") { nowhere.account.recover(someName(), "0123-4567-89AB-CDEF-GHJK-MNPQ-RSTV-WXYZ", "12345678901234") { true } }
+        refused("short_password") { nowhere.signUp(someName(), "seven77") }
+        // Seven characters, though 14 for Java.
+        refused("short_password") { nowhere.signUp(someName(), "\uD83E\uDE78".repeat(7)) }
+        refused("short_password") { nowhere.account.recover(someName(), "0123-4567-89AB-CDEF-GHJK-MNPQ-RSTV-WXYZ", "seven77") { true } }
+        refused("common_password") { nowhere.signUp(someName(), "Password2026!") }
+        refused("common_password") { nowhere.signUp("Longer_name", "longer_name1") }
         refused("bad_recovery_key") { nowhere.account.recover(someName(), "0123", PASSWORD) { true } }
         refused("offline") { nowhere.signUp(someName()) }
         refused("offline") { nowhere.server.me() }

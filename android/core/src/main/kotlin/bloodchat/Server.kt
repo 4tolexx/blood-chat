@@ -32,7 +32,7 @@ internal fun <T> read(what: DeserializationStrategy<T>, text: String): T =
     try { json.decodeFromString(what, text) } catch (_: SerializationException) { throw BadServer("an answer we can't read") }
 
 /** The server said no, or we did before asking it. `code` says why: PROTOCOL.md has the server's, and
-    ours are `offline`, `short_password` and `bad_recovery_key`. Of the server's, `email_required` and
+    ours are `offline`, `short_password`, `common_password` and `bad_recovery_key`. Of the server's, `email_required` and
     `bad_email` can come from us, too. */
 class Refused(val code: String) : Exception(code)
 
@@ -61,8 +61,9 @@ class Server(val base: HttpUrl, private val vault: Vault, client: OkHttpClient) 
         }
     }
 
-    /** For the WebSocket, which needs the same session. Nothing here follows the server to another address. */
-    val client: OkHttpClient = client.newBuilder().cookieJar(cookies).followRedirects(false).followSslRedirects(false).build()
+    /** For the WebSocket, which needs the same session. Nothing here follows the server to another address. It says
+        what it is, for the list of sessions on the page. */
+    val client: OkHttpClient = client.newBuilder().addInterceptor { it.proceed(it.request().newBuilder().header("User-Agent", "BloodChat-Android").build()) }.cookieJar(cookies).followRedirects(false).followSslRedirects(false).build()
 
     /** Sends JSON and answers what came back, which is empty for 204. Throws `NotKept` when the answer brought a
         session and the vault couldn't keep it. */

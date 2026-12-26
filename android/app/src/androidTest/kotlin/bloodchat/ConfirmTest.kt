@@ -36,7 +36,7 @@ class ConfirmTest : ScreenTest() {
     }
     private val shownKey get(): String { press("Show the key"); return keyOnScreen() }
 
-    private fun inbox(email: String) = see("We sent an email to $email. Open the link in it to confirm your address, and you can start. No email? Check the spam folder.")
+    private fun inbox(email: String) = see("We sent an email to $email. Open the link in it to confirm your address, and you can start. No email? Check the spam folder. An account that stays unconfirmed for 7 days is deleted.")
 
     /** Opens the next link to `email` as a browser would, on another device. */
     private fun follow(email: String) = runBlocking {

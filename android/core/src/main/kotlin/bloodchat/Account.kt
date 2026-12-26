@@ -5,9 +5,6 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 
-/** For new passwords, as on the page. */
-const val MIN_PASSWORD = 15
-
 @Serializable private class Name(val username: String)
 @Serializable private class Secret(val secret: String)
 @Serializable private class NamedSecret(val username: String, val secret: String)
@@ -33,7 +30,7 @@ class Account(private val server: Server, private val keys: Keys, private val va
         no email takes none, and any other needs one. */
     suspend fun signUp(name: String, password: String, email: String? = null, showKey: suspend (String) -> Boolean): User? {
         val username = cleanName(name)
-        checkLength(password)
+        checkPassword(password, username)
         // The server knows better, but by then the person would have saved a recovery key for nothing.
         if (email != null) checkEmail(email)
         server.ask("register/start", json.encodeToString(Name(username)))
@@ -65,7 +62,7 @@ class Account(private val server: Server, private val keys: Keys, private val va
     suspend fun recover(name: String, recoveryKey: String, password: String, showKey: suspend (String) -> Boolean): User? {
         val username = cleanName(name)
         if (!keys.isRecoveryKey(recoveryKey)) throw Refused("bad_recovery_key")
-        checkLength(password)
+        checkPassword(password, username)
         val opener = keys.fromRecoveryKey(recoveryKey)
         val sealed = read(SealedKey.serializer(), server.ask("recover/start", json.encodeToString(NamedSecret(username, opener.secret))))
         val key = open(sealed, opener, username)
@@ -77,7 +74,7 @@ class Account(private val server: Server, private val keys: Keys, private val va
     }
 
     suspend fun changePassword(old: String, new: String) {
-        checkLength(new)
+        checkPassword(new, vault.username().orEmpty())
         val (username, secret, kept) = unlock(old)
         val form = slowly { NewPassword(secret, keys.passwordFor(new, kept.key, username, kept.version)) }
         wholly { server.ask("password", json.encodeToString(form)) }
@@ -144,7 +141,7 @@ class Account(private val server: Server, private val keys: Keys, private val va
     }
 
     /** Only this side ever sees the password, so nobody else can check it. */
-    private fun checkLength(password: String) { if (password.codePointCount(0, password.length) < MIN_PASSWORD) throw Refused("short_password") }
+    private fun checkPassword(password: String, username: String) { problemWith(password, username)?.let { throw Refused(it) } }
 
     private fun checkEmail(email: String) { if (!EMAIL.matches(email.trim())) throw Refused(if (email.isBlank()) "email_required" else "bad_email") }
 

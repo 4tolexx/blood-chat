@@ -246,8 +246,8 @@ test "an account is stored whole or not at all" {
 test "changing the password keeps one session, recovering keeps none, and nobody else's are touched" {
     provide { sql.sqlite.Memory, std.sys.Clock.Test } {
         three_users()?
-        for t in [1u8, 2, 3] { add_session([t], 1, 1000)? }
-        add_session([9], 2, 1000)?
+        for t in [1u8, 2, 3] { add_session([t], 1, 0, 1000)? }
+        add_session([9], 2, 0, 1000)?
         change_password(1, password(5), [2], 0)?
         let left = sessions_of(1)?
         assert left.len() == 1 && left[0].token_hash == [2]
@@ -409,12 +409,125 @@ test "connecting and disconnecting is told to the owner, and one of each fits an
         assert known_at("google", "77")? == .Some(User { id: 1, username: "ada" }) && is_connected(1, "google")?
         assert (try connect(2, "google", "77", 0)) is .Err(sql.Error.UniqueViolation)
         assert (try connect(1, "google", "78", 0)) is .Err(sql.Error.UniqueViolation)
-        add_session([1], 1, 1000)?
-        add_session([2], 1, 1000)?
-        add_session([3], 2, 1000)?
+        add_session([1], 1, 0, 1000)?
+        add_session([2], 1, 0, 1000)?
+        add_session([3], 2, 0, 1000)?
         assert disconnect(1, "google", [1], 0)? && !disconnect(1, "google", [2], 0)?
         assert session_user([1], 0)?.is_some() && session_user([2], 0)? is .None && session_user([3], 0)?.is_some()
         assert known_at("google", "77")? is .None && !is_connected(1, "google")?
         assert waiting()? == ["connected ada@x.org", "disconnected ada@x.org"]
+    }
+}
+
+test "a session from before knows when it began, and an address that was asked for isn't given up at once" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        from_before(4, [])?
+        up_to(9)?
+        let _ = sql"INSERT INTO users(username, created_at) VALUES('ada', 0)".exec()?
+        let _ = sql"INSERT INTO sessions(token_hash, user_id, expires_at) VALUES(x'01', 1, 2592000500)".exec()?
+        let _ = sql"INSERT INTO asked_emails(user_id, address) VALUES(1, 'ada@x.org')".exec()?
+        std.sys.Clock.TestControl.advance(std.time.seconds(5000))
+        migrate()?
+        assert seen_sessions(1, 0, 9)? == [SeenSession { token_hash: [1], browser: "", address: "", created_at: 500, used_at: 500 }]
+        // By SQLite's own clock, which is the test's here.
+        assert sql.scalar<i64>("SELECT asked_at FROM asked_emails", [])? == 5_000_000
+        assert delete_unconfirmed(4_999_999, 9)? == [] && has_user("ada")?
+    }
+}
+
+test "the owner sees their live sessions, the last used first" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_users()?
+        add_session([1], 1, 10, 1000)?
+        add_session([2], 1, 20, 1000)?
+        add_session([3], 1, 30, 40)?
+        add_session([9], 2, 50, 1000)?
+        use_session([1], "Firefox on Linux", "192.0.2.7", 60, 2000)?
+        use_session([8], "Nobody", "", 60, 2000)?
+        assert seen_sessions(1, 40, 9)? == [
+            SeenSession { token_hash: [1], browser: "Firefox on Linux", address: "192.0.2.7", created_at: 10, used_at: 60 },
+            SeenSession { token_hash: [2], browser: "", address: "", created_at: 20, used_at: 20 },
+        ]
+        assert seen_sessions(1, 40, 1)?.len() == 1
+        assert (session_user([1], 1500)? ?? return assert false).used_at == 60 && session_user([2], 1500)? is .None
+    }
+}
+
+/// How many rows mention the user, in every table that can, but `users` itself.
+priv fn traces(user_id: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for table in ["passwords", "email_passwords", "recovery_keys", "old_recovery_keys", "emails", "asked_emails", "mail_queue", "mail_tokens", "identities", "sessions", "space", "talks", "leftovers"] {
+        if sql.scalar<i64>("SELECT count(*) FROM $table WHERE user_id = $user_id", [])? > 0 { out.push(table.clone()) }
+    }
+    out
+}
+
+test "a deleted account leaves its messages to others, and nothing else but a last email" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_users()?
+        let _ = set_address(1, "ada@x.org", 0)?
+        ask_to_confirm(1, "new@x.org", .Some(half(9)), 0)?
+        connect(1, "google", "77", 0)?
+        recover(1, password(6), recovery(7), 1, WAS_RESET, 0)?
+        add_session([1], 1, 0, 1000)?
+        add_session([2], 2, 0, 1000)?
+        let _ = save([draft(1, "a", "ben", "hi"), draft(1, "b", "ada", "a note"), draft(2, "a", "ada", "yo"), draft(2, "b", "cy", "hey")], [], 10, LOTS)?
+        delete_account(1, [42], 20)?
+        assert traces(1)? == ["mail_queue", "leftovers"]
+        assert waiting()? == ["deleted ada@x.org"]
+        assert !has_user("ada")? && has_user("deleted-1")? && is_gone([42])? && !is_gone([43])?
+        assert session_user([1], 0)? is .None && session_user([2], 0)?.is_some()
+        // What was on its way comes too late, and nobody can write to them.
+        assert save([draft(1, "c", "ben", "wait")], [], 21, LOTS)?.sent[0] == .NoSuchUser
+        assert save([draft(2, "c", "ada", "hello?")], [], 21, LOTS)?.sent[0] == .NoSuchUser
+        assert clear_leftovers(100)? && !clear_leftovers(100)?
+        assert ids(messages_after(2, 0, 9)?) == [1, 3, 4]
+        assert messages_after(2, 0, 9)?[0].sender == "deleted-1"
+        assert sql.scalar<i64>("SELECT count(*) FROM messages", [])? == 3
+        // Their name counts as nobody's status any more.
+        for p in page_after(2, 0, 9, 9, true)?.peers { assert !p.mutual }
+    }
+}
+
+test "messages go once both of their people have left, however few are looked at in one turn" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_users()?
+        let many: Vec<Draft> = []
+        for i in 0..7u64 {
+            many.push(draft(1, "x$i", "ben", "hi"))
+            many.push(draft(2, "x$i", "ada", "yo"))
+            many.push(draft(2, "y$i", "cy", "hey"))
+        }
+        let stored = sql.scalar<i64>("SELECT 0", [])?
+        for s in save(many, [], 10, LOTS)?.sent { if s is .Stored { .. } { stored += 1 } }
+        delete_account(1, [1], 20)?
+        for _ in 0..20u64 { let _ = clear_leftovers(2)? }
+        assert sql.scalar<i64>("SELECT count(*) FROM messages", [])? == stored
+        delete_account(2, [2], 30)?
+        for _ in 0..20u64 { let _ = clear_leftovers(2)? }
+        assert sql.scalar<i64>("SELECT count(*) FROM messages WHERE recipient_id = 3", [])? == sql.scalar<i64>("SELECT count(*) FROM messages", [])?
+        assert sql.scalar<i64>("SELECT count(*) FROM leftovers", [])? == 0
+        assert messages_after(3, 0, 99)?.len() > 0
+    }
+}
+
+test "an account goes when its address stays unconfirmed, unless it has another or has chatted" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        migrate()?
+        // Four who never confirmed: one new, one who confirmed before, one who has chatted, one who asked later.
+        for name in ["new", "moved", "chatty", "later", "ben"] { let _ = add_account(name, .Some(password(1)), recovery(2), .None, 0)? }
+        let _ = set_address(2, "moved@x.org", 0)?
+        for (id, at) in [(1i64, 10i64), (2, 11), (3, 12), (4, 30)] { ask_to_confirm(id, "u$id@x.org", .None, at)? }
+        let _ = save([draft(3, "a", "ben", "hi")], [], 13, LOTS)?
+        assert delete_unconfirmed(9, 9)? == []
+        assert delete_unconfirmed(20, 1)? == ["new"]
+        assert delete_unconfirmed(20, 9)? == []
+        assert !has_user("new")? && has_user("moved")? && has_user("chatty")? && has_user("later")?
+        // Nobody gets their number, which other parts of the server may still hold.
+        assert traces(1)? == [] && username(1)? == "deleted-1"
+        // Their name is free again, and one more link gives the one who asked later more time.
+        let _ = add_account("new", .Some(password(1)), recovery(2), .None, 0)?
+        ask_again(4, 40)?
+        assert delete_unconfirmed(39, 9)? == [] && delete_unconfirmed(40, 9)? == ["later"]
     }
 }

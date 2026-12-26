@@ -50,6 +50,7 @@ fun DoorScreen(model: DoorModel, notice: String? = null) {
 
                 Field(stringResource(if (model.doing == Doing.LogIn && model.mails == true) R.string.username_or_email else R.string.username), model.name, enabled = !model.busy, options = plain,
                     holds = if (model.doing == Doing.Register) ContentType.NewUsername else ContentType.Username)
+                if (model.doing == Doing.Register) Text(stringResource(R.string.hint_name), Modifier.padding(top = 10.dp), color = p.quiet, style = type.small)
                 if (model.doing == Doing.Register && model.mails == true) {
                     Spacer(Modifier.height(18.dp))
                     Field(stringResource(R.string.email), model.email, enabled = !model.busy, options = plain.copy(keyboardType = KeyboardType.Email), holds = ContentType.EmailAddress)
@@ -66,9 +67,7 @@ fun DoorScreen(model: DoorModel, notice: String? = null) {
                     model.password, hidden = true, enabled = !model.busy, options = plain.copy(imeAction = ImeAction.Go), done = model::enter,
                     holds = if (model.doing == Doing.LogIn) ContentType.Password else ContentType.NewPassword,
                 )
-                if (model.doing != Doing.LogIn) {
-                    Text(stringResource(if (model.doing == Doing.Register) R.string.hint_register else R.string.hint_recover), Modifier.padding(top = 10.dp), color = p.quiet, style = type.small)
-                }
+                if (model.doing != Doing.LogIn) PasswordHint(model.password.written, model.name.written)
                 Problem(model.error?.let { stringResource(it) } ?: notice?.takeIf { model.doing == Doing.LogIn }, Modifier.padding(top = 14.dp))
                 Spacer(Modifier.height(22.dp))
                 Solid(

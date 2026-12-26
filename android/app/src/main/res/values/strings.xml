@@ -21,13 +21,20 @@
     <string name="remembered">Remembered it?</string>
     <string name="create_an_account">Create an account</string>
     <string name="forgot">Forgot your password?</string>
-    <string name="hint_register">Use 3 to 32 letters, digits or underscores for the name, and at least 15 characters for the password. A few unrelated words are easy to remember.</string>
-    <string name="hint_recover">Use at least 15 characters for the new password. A few unrelated words are easy to remember.</string>
+    <string name="hint_name">3 to 32 letters, digits or underscores. It is the name others see.</string>
+    <string name="hint_password">At least 8 characters, and any will do. A few unrelated words are easy to remember.</string>
+    <plurals name="hint_short">
+        <item quantity="one">%1$d more character.</item>
+        <item quantity="other">%1$d more characters.</item>
+    </plurals>
+    <string name="hint_common">Too easy to guess. Choose another.</string>
+    <string name="hint_good">✓ Long enough.</string>
 
     <string name="wrong_login">That username and password don’t match.</string>
     <string name="username_taken">That username is taken. Choose another.</string>
     <string name="bad_username">Use 3 to 32 letters, digits or underscores for the username.</string>
-    <string name="short_password">Use at least 15 characters for the password. A few unrelated words are easy to remember.</string>
+    <string name="short_password">Use at least 8 characters for the password. A few unrelated words are easy to remember.</string>
+    <string name="common_password">That password is one of the first that others would try. Choose another. A few unrelated words are easy to remember.</string>
     <string name="bad_recovery_key">A recovery key has 8 groups of 4 letters and digits. Check that you have all of it.</string>
     <string name="wrong_recovery">That username and recovery key don’t match.</string>
     <string name="too_many_attempts">Too many attempts. Wait a minute, then try again.</string>
@@ -42,7 +49,7 @@
     <string name="app_error">Something went wrong in this app. Try again.</string>
 
     <string name="check_inbox">Check your inbox</string>
-    <string name="check_inbox_text">We sent an email to %1$s. Open the link in it to confirm your address, and you can start. No email? Check the spam folder.</string>
+    <string name="check_inbox_text">We sent an email to %1$s. Open the link in it to confirm your address, and you can start. No email? Check the spam folder. An account that stays unconfirmed for 7 days is deleted.</string>
     <string name="add_email">Add your email address</string>
     <string name="add_email_text">Every account needs one now, so that you can get back in if you forget your password. We send a link there to confirm it. Nobody else sees your address.</string>
     <string name="send_again">Send another link</string>
@@ -116,6 +123,8 @@
     <string name="empty_talk">Nothing here yet. Write the first message to %1$s.</string>
     <string name="too_long">This is too long to send as one message. Split it up.</string>
     <string name="not_stored">Couldn’t keep this message on the phone. Free some space, then send it again.</string>
+    <string name="deleted_account">Deleted account</string>
+    <string name="gone">This account was deleted. You can read what was written, but nobody gets an answer any more.</string>
     <string name="today">Today</string>
     <string name="yesterday">Yesterday</string>
     <string name="sending">Sending…</string>

@@ -1,6 +1,7 @@
 // Getting into an account and changing its keys: PROTOCOL.md, "Accounts". Knows nothing about the page.
 // The password and the keys never go to the server, only what keys.js makes of them.
-import { BadServer, MIN_PASSWORD, fromPassword, fromRecoveryKey, half, isRecoveryKey, keep, kept, newAccountKey, newRecoveryKey, passwordFor, recoveryFor, unseal } from "/keys.js";
+import { BadServer, fromPassword, fromRecoveryKey, half, isRecoveryKey, keep, kept, newAccountKey, newRecoveryKey, passwordFor, recoveryFor, unseal } from "/keys.js";
+import { prepareList, problemWith } from "/passwords.js";
 
 /** The server said no, or we did before asking it. `code` says why. */
 export class Refused extends Error {
@@ -24,7 +25,12 @@ export const offers = () => fetch("/ways").then((r) => r.json()).then(({ email, 
 const clean = (name) => name.trim().toLowerCase();
 
 /** Only this side ever sees the password, so nobody else can check it. */
-function checkLength(password) { if ([...password].length < MIN_PASSWORD) throw new Refused("short_password"); }
+async function checkPassword(password, username) {
+  // Without the list we would let through what it is there to stop.
+  await prepareList().catch(() => { throw new Refused("offline"); });
+  const why = problemWith(password, username);
+  if (why) throw new Refused(why);
+}
 
 /** The server knows better, but by then the person would have saved a recovery key for nothing. */
 function checkAddress(email) { if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) throw new Refused("bad_email"); }
@@ -40,15 +46,15 @@ async function open(answer, opener, username) {
 /** Without a place to keep the key, as in some private windows, the account still works. */
 const remember = (username, key, version) => keep(username, key, version).catch((e) => console.warn("The account key isn't kept in this browser.", e));
 
-/** `showKey` gets the new recovery key and answers whether the person has saved it. If not, nothing happens.
+/** `showKey` gets the new recovery key and whose it is, and answers whether the person has saved it. If not, nothing happens.
     `email` is sent a link, and counts once that is opened. A server that sends no email takes none. */
 export async function signUp(name, password, email, showKey) {
   const username = clean(name);
-  checkLength(password);
+  await checkPassword(password, username);
   checkAddress(email);
   await ask("/register/start", { username });
   const recoveryKey = newRecoveryKey();
-  if (!(await showKey(recoveryKey))) return null;
+  if (!(await showKey(recoveryKey, username))) return null;
   const key = newAccountKey();
   const user = await ask("/register", { username, password: await passwordFor(password, key, username, 1), recovery: await recoveryFor(recoveryKey, key, username, 1), email: email || null });
   await remember(username, key, 1);
@@ -76,12 +82,12 @@ export async function logIn(name, password) {
 export async function recover(name, recoveryKey, password, showKey) {
   const username = clean(name);
   if (!isRecoveryKey(recoveryKey)) throw new Refused("bad_recovery_key");
-  checkLength(password);
+  await checkPassword(password, username);
   const opener = await fromRecoveryKey(recoveryKey);
   const answer = await ask("/recover/start", { username, secret: opener.secret });
   const key = await open(answer, opener, username), version = answer.key_version;
   const fresh = newRecoveryKey();
-  if (!(await showKey(fresh))) return null;
+  if (!(await showKey(fresh, username))) return null;
   const user = await ask("/recover", { username, secret: opener.secret, password: await passwordFor(password, key, username, version), recovery: await recoveryFor(fresh, key, username, version) });
   await remember(username, key, version);
   return user;
@@ -95,7 +101,7 @@ async function unlock(username, password) {
 }
 
 export async function changePassword(username, old, password) {
-  checkLength(password);
+  await checkPassword(password, username);
   const { secret, key, version } = await unlock(username, old);
   await ask("/password", { secret, password: await passwordFor(password, key, username, version) });
 }
@@ -104,7 +110,7 @@ export async function changePassword(username, old, password) {
 export async function changeRecovery(username, password, showKey) {
   const { secret, key, version } = await unlock(username, password);
   const fresh = newRecoveryKey();
-  if (!(await showKey(fresh))) return false;
+  if (!(await showKey(fresh, username))) return false;
   await ask("/recovery", { secret, recovery: await recoveryFor(fresh, key, username, version) });
   return true;
 }
@@ -141,14 +147,14 @@ export const checkReset = (token) => ask("/reset/start", { token });
 /** A new password and recovery key by email. The account key stays the same if this browser still has it.
     Otherwise there is a new one, because the server can't open the old one either. */
 export async function reset(token, password, showKey) {
-  checkLength(password);
   const { username, key_version } = await checkReset(token);
+  await checkPassword(password, username);
   if (!Number.isSafeInteger(key_version) || key_version < 1) throw new BadServer("no version");
   const known = await kept(username).catch(() => null);
   if (known && known.version > key_version) throw new BadServer("an older key");
   const [key, version] = known?.version === key_version ? [known.key, key_version] : [newAccountKey(), key_version + 1];
   const recoveryKey = newRecoveryKey();
-  if (!(await showKey(recoveryKey))) return null;
+  if (!(await showKey(recoveryKey, username))) return null;
   const user = await ask("/reset", { token, key_version: version, password: await passwordFor(password, key, username, version), recovery: await recoveryFor(recoveryKey, key, username, version) });
   await remember(username, key, version);
   return user;
@@ -163,7 +169,7 @@ export async function wayTo(service, username, password) {
 }
 
 const LOOK_MS = 300, LOOKS = 60;
-/** What came of it, for someone who is back: `stage` is "connected" or "new", or there is a user who is logged in now. */
+/** What came of it, for someone who is back: `stage` is "connected", "new" or "proved", or there is a user who is logged in now. */
 export async function arrive() {
   for (let i = 0; i < LOOKS; i++) {
     const answer = await ask("/visit", {});
@@ -180,7 +186,7 @@ export async function signUpFrom(name, email, showKey) {
   checkAddress(email);
   await ask("/register/start", { username });
   const recoveryKey = newRecoveryKey();
-  if (!(await showKey(recoveryKey))) return null;
+  if (!(await showKey(recoveryKey, username))) return null;
   const key = newAccountKey();
   const user = await ask("/visit/register", { username, recovery: await recoveryFor(recoveryKey, key, username, 1), email: email || null });
   await remember(username, key, 1);
@@ -189,4 +195,20 @@ export async function signUpFrom(name, email, showKey) {
 
 export async function disconnect(username, password, service) {
   await ask("/disconnect", { provider: service, secret: (await unlock(username, password)).secret });
+}
+
+// Sessions, and the end of an account.
+
+/** Where the account is logged in, the last used first, or null when we can't tell. Times are in milliseconds. */
+export const sessions = () => fetch("/sessions").then((r) => (r.ok ? r.json() : null)).then((a) => a?.sessions ?? null, () => null);
+
+export const endSession = (id) => ask("/sessions/end", { id });
+export const endOtherSessions = () => ask("/sessions/end-others", {});
+
+/** The address of a service to log in at once more, for someone who has no password to delete their account with. */
+export const wayToProve = async (service) => (await ask(`/login/${service}`, { delete: true })).url;
+
+/** Deletes the account for good. Without a password, `arrive` has to have answered "proved" just before. */
+export async function deleteAccount(username, password) {
+  await ask("/delete", password === null ? {} : { secret: (await fromPassword(password, await ask("/login/start", { username }))).secret });
 }

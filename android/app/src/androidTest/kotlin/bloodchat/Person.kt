@@ -26,6 +26,13 @@ class Person(val name: String = someName(), val password: String = "correct hors
     fun writes(to: String, body: String) = runBlocking { chat.send(to, body) }
     fun got() = store.all().map { it.body }
     fun leaves() = life.cancel()
+    /** Deletes the account, which the app itself can't do yet. */
+    fun deletes() = runBlocking {
+        val settings = server.ask("login/start", """{"username":"$name"}""")
+        fun part(key: String) = Regex("\"$key\":\"?([0-9a-f]+)").find(settings)!!.groupValues[1]
+        val secret = Keys(NativeArgon2id).fromPassword(password, PasswordSettings(part("salt"), part("memory_kib").toLong(), part("passes").toLong())).secret
+        server.ask("delete", """{"secret":"$secret"}""")
+    }
 
     fun until(what: String, seconds: Int = 15, condition: () -> Boolean) = runBlocking {
         try { withTimeout(seconds * 1_000L) { while (!condition()) delay(20) } } catch (e: Exception) { throw AssertionError("Waited in vain until $what", e) }

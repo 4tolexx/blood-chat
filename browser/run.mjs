@@ -154,6 +154,7 @@ class Tab {
   /** The recovery key on the screen, once it is confirmed the way a person would. */
   async saveKey() {
     await this.until("the recovery key", "document.getElementById('recovery').open");
+    if ((await this.text("#recovery-show")) === "Show the key") await this.click("#recovery-show");
     const key = (await this.texts("#recovery-text span")).join("-");
     recoveryKeys.push(key);
     await this.type("#last-group", key.slice(-4).toLowerCase());
@@ -233,14 +234,23 @@ const chatChecks = [
     await ben.ready();
   }],
   ["no account is made until the person shows that they have the recovery key", async () => {
-    const t = await Tab.open(await profile());
+    const hal = await profile(), t = await Tab.open(hal);
     await t.account("hal", "short", true);
-    await t.error("account-error", "at least 15");
+    await t.error("account-error", "at least 8");
     await t.type("#password", " but longer now");
     await t.click("#enter");
     await t.until("the recovery key", "document.getElementById('recovery').open");
+    assert.deepEqual(new Set(await t.texts("#recovery-text span")), new Set(["••••"]), "the key is seen before anyone asks");
+    await t.shot("recovery-key-covered");
+    await t.click("#recovery-show");
     await t.shot("recovery-key");
-    const first = await t.text("#recovery-text");
+    const first = await t.text("#recovery-text"), key = (await t.texts("#recovery-text span")).join("-");
+    assert.match(key, /^(\w{4}-){7}\w{4}$/);
+    await call("Browser.setDownloadBehavior", { behavior: "allow", browserContextId: hal, downloadPath: join(work, "hal") });
+    await t.click("#save-file");
+    const file = join(work, "hal", "blood-chat-recovery-key-hal.txt");
+    await until("the file", () => existsSync(file));
+    assert.ok(readFileSync(file, "utf8").includes(`Username: hal\nRecovery key: ${key}\n`));
     await t.type("#last-group", "UUUU");
     await t.click("#recovery-done");
     await t.error("recovery-error", "last 4");
@@ -251,6 +261,8 @@ const chatChecks = [
     assert.equal(await t.text("#recovery-text"), "", "the key stayed in the page");
     await t.click("#enter");
     await t.until("another key", "document.getElementById('recovery').open");
+    assert.ok((await t.text("#recovery-text")).includes("••••"), "the next key isn't covered");
+    await t.click("#recovery-show");
     assert.notEqual(await t.text("#recovery-text"), first);
     await t.saveKey();
     await t.ready();
@@ -337,6 +349,82 @@ const chatChecks = [
     await t.account("joy", PASSWORD);
     await t.error("account-error", "match");
     await t.close(); await other.close();
+  }],
+  ["a hint under a new password says what it still lacks, and a common one is refused", async () => {
+    const t = await Tab.open(await profile(), { width: 390, height: 760 });
+    assert.ok(!(await t.visible("#password-hint")), "a hint for a password that exists already");
+    await t.click("#switch");
+    await t.error("password-hint", "At least 8 characters, and any will do.");
+    await t.shot("phone-sign-up");
+    await t.type("#username", "Longname");
+    for (const [more, words] of [["pass", "4 more characters."], ["wor", "1 more character."], ["d", "Too easy to guess."], ["s of a giraffe", "Long enough."]]) {
+      await t.type("#password", more);
+      await t.error("password-hint", words);
+    }
+    for (const bad of ["Password2026!", "longname1"]) {
+      await t.eval("document.getElementById('password').value = ''");
+      await t.type("#password", bad);
+      await t.click("#enter");
+      await t.error("account-error", "one of the first that others would try");
+    }
+    await t.shot("phone-common-password");
+    assert.ok(!(await t.eval("document.getElementById('recovery').open")));
+    await t.close();
+  }],
+  ["the account shows where it is logged in, and any other place can be logged out", async () => {
+    const [here, there, third] = [await Tab.open(await profile(), { width: 390, height: 760 }), await Tab.open(await profile()), await Tab.open(await profile())];
+    await here.signUp("lea");
+    for (const t of [there, third]) { await t.account("lea", PASSWORD); await t.ready(); }
+    await here.click("#settings-open");
+    await here.until("the list", "document.querySelectorAll('#sessions li').length === 3");
+    const rows = await here.texts("#sessions li");
+    assert.equal(rows.filter((r) => r.includes("This browser")).length, 1); assert.equal(await here.count("#sessions button"), 2);
+    assert.ok(rows.every((r) => /^Chrome on Linux\n/.test(r) && r.includes("from 10.0.0.") && r.includes("logged in today")), rows.join("; "));
+    assert.ok(await here.eval("document.documentElement.scrollWidth <= innerWidth && document.getElementById('settings').scrollWidth <= document.getElementById('settings').clientWidth"), "the page scrolls sideways");
+    await here.shot("phone-settings");
+    await here.click("#sessions button");
+    await here.shot("phone-sessions");
+    await here.error("sessions-done", "It is logged out.");
+    const isOut = (t) => t.eval("!document.getElementById('door').hidden");
+    await until("one of them out", async () => (await isOut(there)) !== (await isOut(third)));
+    await here.click("#end-others");
+    await here.error("sessions-done", "logged out everywhere else");
+    for (const t of [there, third]) await t.until("the door", "!document.getElementById('door').hidden");
+    assert.equal(await here.count("#sessions li"), 1); assert.ok(!(await here.visible("#end-others")));
+    for (const t of [here, there, third]) await t.close();
+  }],
+  ["a deleted account is gone, and its messages stay with the others under no name", async () => {
+    const [sue, tom] = [await Tab.open(await profile()), await Tab.open(await profile())];
+    await sue.signUp("sue"); await tom.signUp("tom");
+    await sue.eval("location.hash = 'tom'");
+    await sue.until("the conversation", "document.getElementById('peer').textContent === 'tom'");
+    await sue.say("I will be gone soon");
+    await tom.until("the message", "document.querySelector('#talks .last')?.textContent === 'I will be gone soon'");
+    await sue.click("#settings-open");
+    await sue.click("#delete-start");
+    await sue.type("#delete-password", "not my password");
+    await sue.click("#delete-now");
+    await sue.error("delete-error", "isn’t your current password");
+    await sue.shot("delete");
+    await sue.click("#delete-cancel");
+    assert.ok(!(await sue.visible("#delete")) && await sue.visible("#delete-start"));
+    await sue.click("#delete-start");
+    await sue.type("#delete-password", PASSWORD);
+    await sue.click("#delete-now");
+    await sue.error("account-done", "Your account is deleted.");
+    assert.equal(await sue.accountKey("sue"), null);
+    assert.ok(!(await sue.eval("JSON.stringify({ ...localStorage, ...sessionStorage })")).includes("tom"));
+    await sue.account("sue", PASSWORD);
+    await sue.error("account-error", "match");
+    await tom.eval("location.reload()");
+    await tom.until("the message", "document.querySelector('#talks strong')?.textContent === 'Deleted account'");
+    await tom.click("#talks a");
+    await tom.until("the conversation", "document.getElementById('peer').textContent === 'Deleted account'");
+    assert.deepEqual([await tom.visible("#composer"), await tom.visible("#gone"), await tom.text("#peer-status")], [false, true, ""]);
+    assert.ok((await tom.text("#messages")).includes("I will be gone soon"));
+    await tom.shot("deleted-account");
+    await tom.until("it is read", "!document.querySelector('.count')");
+    await sue.close(); await tom.close();
   }],
   ["a lying server gets no secret, and no key of its choice is taken for ours", async () => {
     const t = await Tab.open(await profile());
@@ -759,9 +847,9 @@ const emailChecks = [
     const other = await Tab.open(await profile(), { width: 390, height: 760, address: `/#reset=${token}` });
     await other.until("whose it is", "document.getElementById('link-name').value === 'ben' && document.getElementById('link-new').checkVisibility()");
     assert.equal(await other.eval("location.hash"), "");
-    await other.type("#link-password", "too short");
+    await other.type("#link-password", "short");
     await other.click("#link-go");
-    await other.error("link-error", "at least 15");
+    await other.error("link-error", "at least 8");
     await other.eval("document.getElementById('link-password').value = ''");
     await other.type("#link-password", NEW_PASSWORD);
     assert.ok(await other.eval(`document.documentElement.scrollWidth <= innerWidth && ${dialog}.scrollWidth <= ${dialog}.clientWidth`), "the page scrolls sideways");
@@ -959,6 +1047,30 @@ const emailChecks = [
     await t.ready();
     await phone.close(); await t.close();
   }],
+  ["someone without a password deletes their account by going to Google once more", async () => {
+    const t = await Tab.open(await profile(), { width: 390, height: 760 }), gus = { sub: "4004", email: "gus@gmail.com" };
+    t.person = gus;
+    await t.click("#google");
+    await t.error("hint", "Google says you are gus@gmail.com");
+    await t.type("#username", "gus");
+    await t.click("#enter");
+    await t.saveKey();
+    await t.ready();
+    const open = async () => { await t.click("#settings-open"); await t.until("the ways in", "document.getElementById('no-password').checkVisibility()"); };
+    await open();
+    t.person = { sub: "4005", email: "other@gmail.com" };
+    await t.click("#delete-start");
+    await t.error("settings-error", "Nothing was deleted");
+    t.person = gus;
+    await t.click("#delete-start");
+    await t.until("the last question", "document.getElementById('delete-proved').checkVisibility()");
+    assert.ok(!(await t.visible("#delete-password")));
+    await t.shot("google-delete");
+    await t.click("#delete-now");
+    await t.error("account-done", "Your account is deleted.");
+    assert.match((await mailbox.next("gus@gmail.com", "was deleted")).text, /can't be undone/);
+    await t.close();
+  }],
   ["someone from Google whose address isn’t Google’s gets our link, and can correct the address without a password", async () => {
     const t = await Tab.open(await profile());
     t.person = { sub: "3003", email: "ivy@example.org" };
@@ -1063,7 +1175,7 @@ try {
       console.log(`FAIL  ${name}\n${e.stack}`);
       let n = 0;
       for (const t of tabs.values()) {
-        const said = await t.eval("['account-error', 'account-done', 'settings-error', 'settings-done', 'recovery-error', 'link-title', 'link-text', 'link-error', 'inbox-title', 'inbox-text', 'inbox-error', 'inbox-done', 'status'].map((id) => document.getElementById(id).textContent).filter(Boolean).join(' / ')").catch(() => null);
+        const said = await t.eval("['account-error', 'account-done', 'settings-error', 'settings-done', 'sessions-error', 'delete-error', 'recovery-error', 'link-title', 'link-text', 'link-error', 'inbox-title', 'inbox-text', 'inbox-error', 'inbox-done', 'status'].map((id) => document.getElementById(id).textContent).filter(Boolean).join(' / ')").catch(() => null);
         if (said === null) continue; // Closed.
         console.log(`      tab ${++n} said: ${said}`);
         await t.shot(`failed-${n}`);

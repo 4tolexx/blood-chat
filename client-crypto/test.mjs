@@ -7,6 +7,7 @@ import { createDecipheriv, createHash, hkdfSync } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as keys from "../web/keys.js";
+import { prepareList, problemWith } from "../web/passwords.js";
 
 const wasm = readFileSync(join(import.meta.dirname, "../web/argon2id.wasm"));
 await keys.prepare(`data:application/wasm;base64,${wasm.toString("base64")}`);
@@ -45,6 +46,14 @@ const tests = {
     const text = readFileSync(join(import.meta.dirname, "../PROTOCOL.md"), "utf8");
     assert.ok(text.includes((await keys.fromPassword("correct horse", SETTINGS)).secret), "password");
     assert.ok(text.includes((await keys.fromRecoveryKey("0123-4567-89AB-CDEF-GHJK-MNPQ-RSTV-WXYZ")).secret), "recovery key");
+  },
+  async "a new password is long enough and not a common one, as in passwords.json, which the app is held to as well"() {
+    const list = readFileSync(join(import.meta.dirname, "../web/common-passwords.txt"), "utf8"), entries = list.trimEnd().split("\n");
+    assert.deepEqual(entries, [...new Set(entries)].sort()); assert.ok(entries.every((e) => e === e.toLowerCase().trim() && e));
+    assert.equal(problemWith("password"), "", "before the list is here only the length counts");
+    await prepareList(`data:text/plain;base64,${Buffer.from(list).toString("base64")}`);
+    for (const [password, name, verdict] of JSON.parse(readFileSync(join(import.meta.dirname, "passwords.json"), "utf8"))) assert.equal(problemWith(password, name), verdict, password);
+    for (const e of entries) if (e.length >= 8) assert.equal(problemWith(e), "common_password", e);
   },
   async "the same password typed on another keyboard is the same"() {
     const [a, b] = await Promise.all(["caf\u00e9 au lait", "cafe\u0301 au lait"].map((p) => keys.fromPassword(p, SETTINGS)));

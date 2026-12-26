@@ -55,7 +55,7 @@ sudo cp deploy/Caddyfile /etc/caddy/Caddyfile && sudo systemctl reload caddy
 
 - **Keep systemd's `Restart=always`, or something like it.** An error in the program stops all of it, by Blood's design. Clients reconnect by themselves and miss nothing.
 - **The proxy has to add the client's address at the end of `X-Forwarded-For`.** Both files do this. The limits on logins and new accounts count by it. Without it, everyone shares one limit.
-- **Logs** go to standard error, one line for each problem: `journalctl -u blood-chat`. Lines that start with `security:` tell of wrong passwords and recovery keys, limits that were reached, requests from other sites, new, changed and recovered accounts, used links, and connected services. They hold usernames and addresses, never a password. More than 60 a minute are left out and counted. An ordinary login isn't logged.
+- **Logs** go to standard error, one line for each problem: `journalctl -u blood-chat`. Lines that start with `security:` tell of wrong passwords and recovery keys, limits that were reached, requests from other sites, new, changed and recovered accounts, used links, connected services, sessions ended from elsewhere, and deleted accounts. They hold usernames and addresses, never a password. More than 60 a minute are left out and counted. An ordinary login isn't logged.
 - **Is it up?** `GET /healthz` answers `ok`.
 
 ### Email
@@ -143,6 +143,9 @@ A build for other people needs a public address: `./gradlew :app:assembleRelease
 | Frames from one connection, pieces of messages included | 500 at once, then 20 a second. More are read later, not lost |
 | Guesses at one name's password or recovery key | 5 a minute from one address. At the password also 30 from all, but a browser that was logged in as that person before has its own 5 |
 | New accounts from one address, or one /48 of IPv6 | 10 at once, then 20 an hour |
+| New passwords | At least 8 characters, and none of the common ones |
+| A session | Ends when it isn't used for 30 days |
+| An account whose address isn't confirmed | Deleted after 7 days |
 | Links by email to one address | 3 an hour of each kind. They work once and for 30 minutes |
 | Addresses one person asks to confirm | 5 an hour, and 2 more links to the last one |
 | Requests about accounts from one address | 40 at once, then 120 a minute. A login takes two |
@@ -172,6 +175,7 @@ Only the hub thread touches live connections, so nothing needs a lock. It collec
 | `src/main.blood` | Settings and startup |
 | `web/chat.js`, `web/app.js` | The connection and its state; what the page shows |
 | `web/keys.js`, `web/account.js` | What the browser makes of a password and a recovery key; signing up, logging in, recovering |
+| `web/passwords.js`, `web/common-passwords.txt` | What a new password has to be. The Android app uses the same list |
 | `client-crypto/` | The source of `web/argon2id.wasm`, in Rust, and the script that builds it. Only needed to change it |
 | `android/core/` | The Android app without its screens: keys, accounts, the connection, what is sent and when. Plain Kotlin, so its tests need no phone |
 | `android/app/` | Its screens, its database and the key store |

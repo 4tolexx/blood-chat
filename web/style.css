@@ -78,8 +78,9 @@ button.google svg { flex: none; width: 20px; height: 20px; }
 :is(#account, #inbox, dialog) .secret input { margin: 0; padding-right: 4.5rem; }
 .secret input::-ms-reveal { display: none; }
 button.show { position: absolute; inset: 0 0 0 auto; padding: 0 .75rem; background: none; color: inherit; }
-#hint, #email-hint, #key-hint, #link-hint { margin-bottom: 1.1rem; color: var(--quiet); }
-#email + #email-hint, #recovery-key + #key-hint { margin-top: -.7rem; }
+#hint, #email-hint, #key-hint, #password-hint, #new-hint, #link-hint { margin: -.7rem 0 1.1rem; color: var(--quiet); }
+/* A tick as well as words, and none of the two colours, which mean something else here. */
+.good::before { content: "✓ "; font-weight: 600; }
 #account .error, #account-done { margin-bottom: 1.1rem; }
 #inbox h2 { margin-bottom: .75rem; }
 #inbox h2:focus { outline: none; }
@@ -109,7 +110,20 @@ dialog button.plain { justify-self: start; }
 dialog button:not(.plain) + .plain { margin-top: 1rem; }
 #settings-error:not(:empty), #settings-done:not(:empty) { margin: 1.1rem 0 0; }
 #settings-done:empty { display: none; }
-#settings-close { margin-top: 1rem; }
+/* Scrolled to, they keep some room to the edge. */
+#settings :is(.error, [role=status], #delete-cancel) { scroll-margin-block: 1.25rem; }
+#settings h3 { margin: 2rem 0 .75rem; padding-top: 1.5rem; border-top: 1px solid var(--line); font-size: 1.1rem; }
+#settings #settings-close { margin-top: 2rem; }
+#sessions { margin-bottom: 1rem; padding: 0; list-style: none; }
+#sessions li { display: grid; grid-template-columns: minmax(0, 1fr) auto; column-gap: 1rem; padding: .6rem 0; }
+#sessions .about { grid-column: 1; color: var(--quiet); overflow-wrap: anywhere; }
+#sessions button { grid-column: 2; grid-row: 1 / span 2; align-self: center; }
+#settings section :is(.error, [role=status]):not(:empty) { margin: 1.1rem 0 0; }
+#settings section [role=status]:empty { display: none; }
+#delete-secret { display: grid; }
+#recovery-ways { display: flex; flex-wrap: wrap; gap: .25rem 1.25rem; margin-bottom: .75rem; }
+#recovery #recovery-ways button { margin: 0; }
+#recovery .quiet { margin-top: 0; }
 #email-part { display: grid; }
 #link-new { display: grid; }
 #link-name { background: var(--ground); }
@@ -125,7 +139,6 @@ dialog button:not(.plain) + .plain { margin-top: 1rem; }
   border-radius: 6px;
   font: 600 1.3rem/1.4 ui-monospace, "Ubuntu Mono", Menlo, Consolas, monospace;
 }
-#copy { margin-bottom: 1.25rem; }
 
 /* The chat */
 #app { height: 100%; display: grid; grid-template: auto minmax(0, 1fr) / 20rem minmax(0, 1fr); }
@@ -160,6 +173,7 @@ dialog button:not(.plain) + .plain { margin-top: 1rem; }
 
 #talk { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--surface); }
 #status { grid-column: 1 / -1; padding: .45rem 1.25rem; background: var(--ink); color: var(--ground); }
+#gone { padding: 1rem 1.5rem; border-top: 1px solid var(--line); color: var(--quiet); }
 #none-open { margin: auto; padding: 2rem; color: var(--quiet); }
 .in-talk #none-open, #app:not(.in-talk) :is(#peer-bar, #scroll, #composer) { display: none; }
 #peer-bar { display: flex; align-items: baseline; gap: 1rem; padding: 1.1rem 1.5rem .9rem; border-bottom: 1px solid var(--line); }
@@ -209,6 +223,8 @@ dialog button:not(.plain) + .plain { margin-top: 1rem; }
   #people, #talk { grid-column: 1; }
   #app.in-talk #people, #app:not(.in-talk) #talk { display: none; }
   #back { display: inline; }
+  /* On a phone a window in a window only wastes room. */
+  #settings { width: 100%; height: 100%; max-width: none; max-height: none; border: 0; border-radius: 0; }
   #scroll, #composer, #peer-bar { padding-inline: 1rem; }
 }
 

@@ -47,6 +47,7 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.pluralStringResource
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -61,7 +62,10 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
+import bloodchat.MIN_PASSWORD
 import bloodchat.R
+import bloodchat.lengthOf
+import bloodchat.problemWith
 
 /** One line to fill in, with its name above it. */
 @Composable
@@ -216,4 +220,18 @@ fun Vessels(modifier: Modifier = Modifier) {
 @Composable
 fun Narrow(modifier: Modifier = Modifier, content: @Composable () -> Unit) {
     Box(modifier.fillMaxWidth(), Alignment.TopCenter) { Box(Modifier.widthIn(max = 480.dp).fillMaxWidth()) { content() } }
+}
+
+/** Says under a field for a new password what is still missing, while it is typed. Any character will do. */
+@Composable
+fun PasswordHint(password: String, username: String) {
+    val left = MIN_PASSWORD - lengthOf(password)
+    val problem = remember(password, username) { problemWith(password, username) }
+    val words = when {
+        password.isEmpty() -> stringResource(R.string.hint_password)
+        left > 0 -> pluralStringResource(R.plurals.hint_short, left, left)
+        problem != null -> stringResource(R.string.hint_common)
+        else -> stringResource(R.string.hint_good)
+    }
+    Text(words, Modifier.padding(top = 10.dp), color = LocalPalette.current.quiet, style = LocalType.current.small)
 }

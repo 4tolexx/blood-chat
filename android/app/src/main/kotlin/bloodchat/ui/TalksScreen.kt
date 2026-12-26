@@ -121,7 +121,7 @@ private fun TalkRow(talk: Talk, typing: Boolean, online: Boolean, times: Times, 
     Column(Modifier.padding(horizontal = Edge - 12.dp).clip(Corner).clickable(onClick = open).fillMaxWidth().padding(horizontal = 12.dp, vertical = 11.dp)) {
         Row {
             Row(Modifier.weight(1f).alignByBaseline(), verticalAlignment = Alignment.CenterVertically) {
-                Text(talk.peer, Modifier.weight(1f, fill = false), style = type.head, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(nameFor(talk.peer), Modifier.weight(1f, fill = false), style = type.head, maxLines = 1, overflow = TextOverflow.Ellipsis)
                 if (online) Box(Modifier.padding(start = 8.dp).size(8.dp).background(p.ink, CircleShape).semantics { contentDescription = isOnline })
             }
             Text(times.brief(talk.lastAt), Modifier.padding(start = 12.dp).alignByBaseline(), color = p.quiet, style = type.small)

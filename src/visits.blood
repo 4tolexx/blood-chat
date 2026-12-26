@@ -14,6 +14,8 @@ pub enum Purpose {
     LogIn
     /// To connect it to the account of this user, who has just given the password.
     Connect(i64)
+    /// To show once more that they are this user, who has no password, before their account is deleted.
+    Delete(i64)
 }
 
 @derive(Eq, Show)

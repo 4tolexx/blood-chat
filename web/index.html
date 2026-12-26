@@ -18,7 +18,8 @@
     <p id="motto">Red goes out. Blue comes back.</p>
     <form id="account" method="post" action="/login">
       <label for="username" id="username-label">Username</label>
-      <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required>
+      <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required aria-describedby="hint">
+      <p id="hint" hidden></p>
       <label for="email" class="joining" hidden>Email address</label>
       <input id="email" class="joining" type="text" inputmode="email" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="254" aria-describedby="email-hint" hidden>
       <p id="email-hint" class="joining" hidden>We send a link there to confirm it. Nobody else sees your address.</p>
@@ -26,8 +27,8 @@
       <input id="recovery-key" class="recovering" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-describedby="key-hint" hidden>
       <p id="key-hint" class="recovering" hidden>The 8 groups of letters and digits you saved when you signed up, or the last time you got a new key.</p>
       <label for="password" id="password-label">Password</label>
-      <input id="password" name="password" type="password" autocomplete="current-password" required aria-describedby="hint">
-      <p id="hint" hidden></p>
+      <input id="password" name="password" type="password" autocomplete="current-password" required aria-describedby="password-hint">
+      <p id="password-hint" hidden></p>
       <p id="account-error" class="error" role="alert"></p>
       <p id="account-done" role="status"></p>
       <button id="enter">Log in</button>
@@ -89,6 +90,7 @@
       <p id="empty" hidden></p>
       <ol id="messages" role="log" aria-label="Messages"></ol>
     </div>
+    <p id="gone" hidden>This account was deleted. You can read what was written, but nobody gets an answer any more.</p>
     <form id="composer">
       <label for="body" class="sr">Message</label>
       <textarea id="body" rows="1" placeholder="Message" enterkeyhint="send"></textarea>
@@ -99,8 +101,8 @@
 </div>
 
 <dialog id="settings" aria-labelledby="settings-title">
+  <h2 id="settings-title">Your account</h2>
   <form id="change">
-    <h2 id="settings-title">Your account</h2>
     <div id="no-password" hidden>
       <p>You log in with Google and have no password. With one you can also log in without Google, change your address and make a new recovery key.</p>
       <button id="ask-password" type="button">Send me a link to set one</button>
@@ -109,7 +111,8 @@
     <label for="old-password">Current password</label>
     <input id="old-password" type="password" autocomplete="current-password" required>
     <label for="new-password">New password</label>
-    <input id="new-password" type="password" autocomplete="new-password">
+    <input id="new-password" type="password" autocomplete="new-password" aria-describedby="new-hint">
+    <p id="new-hint"></p>
     <button id="change-password">Change password</button>
     <p class="quiet">Lost your recovery key? Make a new one with your current password. The old one stops working.</p>
     <button id="change-recovery">Make a new recovery key</button>
@@ -126,8 +129,30 @@
     </div>
     <p id="settings-error" class="error" role="alert"></p>
     <p id="settings-done" role="status"></p>
-    <button id="settings-close" type="button" class="plain">Close</button>
   </form>
+  <section aria-labelledby="sessions-title">
+    <h3 id="sessions-title">Where you are logged in</h3>
+    <ul id="sessions"></ul>
+    <button id="end-others" type="button" hidden>Log out everywhere else</button>
+    <p id="sessions-error" class="error" role="alert"></p>
+    <p id="sessions-done" role="status"></p>
+  </section>
+  <section aria-labelledby="delete-title">
+    <h3 id="delete-title">Delete your account</h3>
+    <p>Your name, email address, keys and logins are deleted for good. Messages you sent stay with the people you wrote to, marked as from a deleted account. Nobody can take your username again, you included.</p>
+    <button id="delete-start" type="button">Delete my account…</button>
+    <form id="delete" hidden>
+      <div id="delete-secret">
+        <label for="delete-password">Your password, to show that it’s you</label>
+        <input id="delete-password" type="password" autocomplete="current-password" required>
+      </div>
+      <p id="delete-proved" hidden>Google confirmed that it’s you. This is the last step, and it can’t be undone.</p>
+      <button id="delete-now">Delete it for good</button>
+      <button id="delete-cancel" type="button" class="plain">Keep my account</button>
+    </form>
+    <p id="delete-error" class="error" role="alert"></p>
+  </section>
+  <button id="settings-close" type="button" class="plain">Close</button>
 </dialog>
 
 <dialog id="recovery" aria-labelledby="recovery-title">
@@ -135,7 +160,12 @@
     <h2 id="recovery-title">Your recovery key</h2>
     <p>If you forget your password, this key brings your account back as it was. Write it down or put it in your password manager. You won’t see it again.</p>
     <p id="recovery-text"></p>
-    <button id="copy" type="button" class="plain">Copy the key</button>
+    <p id="recovery-ways">
+      <button id="recovery-show" type="button" class="plain">Show the key</button>
+      <button id="copy" type="button" class="plain">Copy the key</button>
+      <button id="save-file" type="button" class="plain">Save as a file</button>
+    </p>
+    <p class="quiet">Other programs on this device can read what you copy, until you copy something else.</p>
     <label for="last-group">Type its last 4 characters, to show that you have it</label>
     <input id="last-group" autocomplete="off" autocapitalize="characters" spellcheck="false" required>
     <p id="recovery-error" class="error" role="alert"></p>
@@ -154,6 +184,7 @@
       <label for="link-password">New password</label>
       <input id="link-password" type="password" autocomplete="new-password" aria-describedby="link-hint">
       <p id="link-hint"></p>
+      <p id="link-more">You also get a new recovery key, and are logged out everywhere else.</p>
     </div>
     <p id="link-error" class="error" role="alert"></p>
     <button id="link-go"></button>

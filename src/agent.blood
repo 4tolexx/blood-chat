@@ -1,0 +1,24 @@
+/// Says in a few words which browser a session is in, so that its owner recognises it in a list.
+/// Browsers claim to be each other, so the ones that others imitate come last. It does no input or output.
+namespace blood_chat.agent
+
+/// Something like "Firefox on Linux" for a `User-Agent`, or "" when it says nothing we know. Only our own
+/// words come out of this, whatever the client sends.
+pub fn name(user_agent: str) -> str {
+    if user_agent.starts_with("BloodChat-Android") { return "Blood chat for Android" }
+    let browser = first(user_agent, [
+        ("Edg/", "Edge"), ("EdgA/", "Edge"), ("EdgiOS/", "Edge"), ("OPR/", "Opera"), ("SamsungBrowser/", "Samsung Internet"),
+        ("Firefox/", "Firefox"), ("FxiOS/", "Firefox"), ("CriOS/", "Chrome"), ("Chrome/", "Chrome"), ("Safari/", "Safari"),
+    ])
+    let system = first(user_agent, [
+        ("iPhone", "iPhone"), ("iPad", "iPad"), ("Android", "Android"), ("Windows", "Windows"), ("CrOS", "ChromeOS"),
+        ("Mac OS X", "macOS"), ("Linux", "Linux"),
+    ])
+    if browser != "" && system != "" { "$browser on $system" } else if browser != "" { browser } else { system }
+}
+
+/// What goes with the first of these marks that is in `text`.
+priv fn first(text: str, marks: [(str, str)]) -> str {
+    for m in marks { if text.contains(m.0) { return m.1.clone() } }
+    ""
+}

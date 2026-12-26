@@ -20,6 +20,9 @@ Bodies are JSON and need `Content-Type: application/json`. Bytes are written as 
 | `POST /logout` | none | 204, clears the cookie |
 | `GET /me` | none | 200, `{"id","username","must_confirm"}` |
 | `GET /email` | none, but a session | 200, `{"email","asked","password","logins"}`: the confirmed address, and one that waits to be confirmed. Each can be `""`. Then whether the account has a password, and the services it is connected to |
+| `GET /sessions` | none, but a session | 200, `{"sessions":[{"id","browser","address","first_used","last_used","current"}]}`: see "Sessions" |
+| `POST /sessions/end` | `{"id"}`, and a session | 204. That session of the same person ends. An unknown `id` changes nothing |
+| `POST /sessions/end-others` | `{}`, and a session | 204. Every other session of the same person ends |
 | `POST /email/again` | `{}`, and a session | 204. One more link to the address that waits, if there is one |
 
 These also need a session, and the secret of the current password, because a session alone could be someone at an unlocked screen:
@@ -31,6 +34,7 @@ These also need a session, and the secret of the current password, because a ses
 | `POST /recovery` | `{"secret","recovery":RECOVERY}` | 204. The old recovery key stops working |
 | `POST /email` | `{"secret","email","by_email":BY_EMAIL?}` | 204. The address is sent a link to confirm it, and replaces the one there is once that is opened. An account with neither a password nor a confirmed address leaves `secret` out |
 | `POST /disconnect` | `{"provider","secret"}` | 204. That service no longer logs in to this account. Every other session ends |
+| `POST /delete` | `{"secret"}` | 204, clears the cookies. The account is gone: see "Deleting an account". Without a password, `{}` after a new login at a service: see "Other services" |
 
 These need the token of a link from an email. "Email" says more:
 
@@ -43,14 +47,27 @@ These need the token of a link from an email. "Email" says more:
 
 `PASSWORD` is `{"salt","memory_kib","passes","secret","sealed_key","by_email":BY_EMAIL?}`, `BY_EMAIL` is `{"salt","secret","sealed_key"}` and `RECOVERY` is `{"secret","sealed_key"}`. "Keys" says how a client makes them. What has a `?` may be left out or `null`.
 
-- The session is a cookie named `session`. It lasts 30 days. A server with an `https` address calls it `__Host-session`, which browsers accept only over HTTPS and from exactly this host.
+- The session is a cookie named `session`. It ends when it isn't used for 30 days. Asking `GET /me` and opening `/ws` are uses, noted at most once an hour, and `/me` then sets the cookie again, so that it lasts as long. A server with an `https` address calls it `__Host-session`, which browsers accept only over HTTPS and from exactly this host.
 - Registering, logging in and recovering also set a cookie `device`, or `__Host-device`, for a year. It opens nothing. A client that sends it back keeps five guesses of its own at this name's password, so other people's wrong guesses can't lock it out. A client may ignore it.
 - Logging in, registering or recovering with the cookie of a running session ends that session, as `POST /logout` does. So a browser holds one session at a time.
 - A client that reconnects with a stored cookie should ask `GET /me` first whether it is still the same person: another tab may have changed the cookie.
 - A username is 3 to 32 letters, digits or underscores. Case is ignored, and the server always answers in lowercase.
 - `/login/start` answers for a name or an address nobody has too, with a salt that stays the same. `/register` does say whether a name is taken.
-- Failures are `{"code","message"}`: 400 `bad_request`, 401 `wrong_login`, `wrong_recovery` or `not_logged_in`, 403 `bad_origin` or `email_unconfirmed`, 404 `no_email`, 409 `username_taken`, `email_taken`, `address_in_use` or `connected_already`, 410 `bad_link`, `bad_visit` or `visit_failed`, 415 `not_json`, 422 `bad_username`, `email_required`, `bad_email` or `bad_keys`, 429 `too_many_attempts` or `too_many_emails` with `Retry-After` in seconds, 500 `server_error`, 503 `busy`.
+- Failures are `{"code","message"}`: 400 `bad_request`, 401 `wrong_login`, `wrong_recovery` or `not_logged_in`, 403 `bad_origin` or `email_unconfirmed`, 404 `no_email`, 409 `username_taken`, `email_taken`, `address_in_use`, `connected_already` or `other_login`, 410 `bad_link`, `bad_visit` or `visit_failed`, 415 `not_json`, 422 `bad_username`, `email_required`, `bad_email` or `bad_keys`, 429 `too_many_attempts` or `too_many_emails` with `Retry-After` in seconds, 500 `server_error`, 503 `busy`.
 - Requests are limited for each client address, and new accounts more strictly. Every request with a `secret` counts as a guess, and guesses are limited for each name as well. Those from a running session of that name, or with its `device` cookie, count apart from everyone else's. Guesses at a recovery key count for each address only. A server behind a proxy takes the address from the end of `X-Forwarded-For`, which the proxy adds. For IPv6 the first 64 bits count, and the first 48 for new accounts. Opening chat connections is limited for each person.
+
+### Sessions
+
+`/sessions` lists up to 100 sessions of whoever asks, the last used first. `browser` is a few words made from the `User-Agent`, such as `Chrome on Linux`, or `""`. `address` is where it was last used from, or `""` when the server doesn't know. Times are Unix milliseconds, and `last_used` can be an hour old. `current` marks the session that asks. An `id` is good for `/sessions/end` and nothing else.
+
+### Deleting an account
+
+- The username, address, passwords, keys, sessions, connected services and read positions are deleted at once, and every connection is closed with 4001. A confirmed address gets a last email.
+- Messages stay with the people they went to. From then on their `from` or `to`, and the names in `read`, are `deleted-` and a number. No username has a hyphen. A client shows such a person as a deleted account. Nobody can write to them: `send` gets `no_such_user`. `read` works.
+- Clients that are connected don't hear of it. What they have already stored keeps the name.
+- Notes to oneself, and messages whose other person has left as well, are deleted a little later.
+- Nobody gets the username again. `/register` answers `username_taken`.
+- **On a server that sends email, an account whose address isn't confirmed 7 days after it was last asked for is deleted in the same way,** unless it has a confirmed one or has chatted before. Its username is free again.
 
 ### Email
 
@@ -74,6 +91,7 @@ People can log in with the services that `/ways` lists. Today that is only `goog
 |---|---|---|
 | `POST /login/google` | `{}` | 200, `{"url"}`, and sets the cookie `visit` for 10 minutes. Go to that address |
 | the same | `{"secret"}`, and a session | The same, to connect the service to this account |
+| the same | `{"delete":true}`, and the session of an account without a password | The same, to show once more who they are before `/delete` |
 | `GET /login/google/back` | | 303 to `/#visit=`. The service sends the browser here |
 | `POST /visit` | `{}` | How it went: see below |
 | `POST /visit/register` | `{"username","recovery":RECOVERY,"password":PASSWORD?,"email":...?}` | 201, `{"id","username","must_confirm"}`, sets the cookie. For someone new |
@@ -84,6 +102,7 @@ After `/#visit=`, ask `/visit` until the answer isn't 202 any more:
 - **200 with an `id`**, as from `/me`: logged in, with the cookie set. There is no `sealed_key`, because the service can't open the account key.
 - **200**, `{"stage":"new","email","confirmed"}`: nobody has this login yet. Ask for a username and send `/visit/register`. If `confirmed` is true, the service runs that mailbox, so the address counts at once and `email` has to be left out. Otherwise `email` is needed as in `/register`, and gets a link.
 - **200**, `{"stage":"connected"}`: the service now logs in to the account that asked.
+- **200**, `{"stage":"proved"}`: they are the owner of the account that they want to delete. Ask one last time, then send `/delete` with `{}`, within the 10 minutes of the visit. **409 `other_login`**: that login isn't the one of this account.
 - **410 `visit_failed`**: they said no there, or the service's answer couldn't be believed. **410 `bad_visit`**: it took too long, or this browser never began. Begin again.
 - **409 `address_in_use`**: the address belongs to an account that isn't connected to the service. It is never connected by itself. Its owner logs in and connects it. **409 `connected_already`**: that login has another account, or this account another login there.
 
@@ -93,13 +112,19 @@ An account made this way has no password until its owner sets one with a link fr
 
 The password and the recovery key never leave the client, and the server can't check how the client used them. So every client has to follow this exactly. `web/keys.js` does.
 
-1. **Password.** Normalise it as Unicode NFKC, in UTF-8. A new one needs at least 15 characters, which only the client can check. An older, shorter one keeps working. Argon2id, version 1.3, with a random salt of 16 bytes, 65,536 KiB, 3 passes and 1 lane, gives 32 bytes.
+1. **Password.** Normalise it as Unicode NFKC, in UTF-8. A new one has to pass the check below, which only the client can make. An older one keeps working. Argon2id, version 1.3, with a random salt of 16 bytes, 65,536 KiB, 3 passes and 1 lane, gives 32 bytes.
 2. **Recovery key.** 160 random bits as 32 characters of `0123456789ABCDEFGHJKMNPQRSTVWXYZ`, shown in groups of 4 with hyphens. To read one: uppercase, drop spaces and hyphens, read `O` as `0`, and `I` and `L` as `1`. These 32 characters in ASCII are used below. They are random enough to need no Argon2id.
 3. **Two keys from each.** HKDF-SHA-256 with an empty salt gives 32 bytes for each `info`. KIND is `password` or `recovery`.
    - `blood-chat v1 KIND login` gives the `secret` that goes to the server. The server stores only its SHA-256.
    - `blood-chat v1 KIND unlock` gives the unlock key, which stays in the client.
 4. **Account key.** 32 random bytes, made once when signing up. `sealed_key` is a random nonce of 12 bytes, the account key encrypted with AES-256-GCM under the unlock key, and the tag of 16 bytes: 60 bytes in all. The additional data is `blood-chat v1 account key|KIND|USERNAME|VERSION`, with the username in lowercase and `key_version` in decimal, which is 1 for a new account.
 5. **The password once more, for the email address.** `by_email` is made from the same password and account key as in steps 1, 3 and 4, with a random salt of its own, and the same 65,536 KiB and 3 passes. The additional data has the username, not the address. With one salt for both, `/login/start` would show which username an address belongs to, so the server refuses that. Make it with every new password and whenever an address is added. A new password without it takes away logging in by address until the next one that has it.
+
+**A new password** has at least 8 characters (Unicode code points), and is none of those that everyone tries first. Any characters will do, and there are no rules about capitals, digits or signs. `client-crypto/passwords.json` has examples with their answers. To check one:
+
+1. Normalise it as NFKC, make it lowercase and drop white space. If it then has fewer than 4 different characters, refuse it.
+2. Make three more readings: without everything before its first letter and after its last one; that again with `@` and `4` read as `a`, `3` as `e`, `1` and `!` as `i`, `0` as `o`, `$` and `5` as `s`, and `7` as `t`; and the whole read in that way.
+3. Refuse it if one of the four is in `web/common-passwords.txt`, or is a reading of the username.
 
 A client must not trust the server with any of this. It refuses:
 
@@ -136,7 +161,7 @@ Connect to `GET /ws` with the session cookie. Every message is one JSON text fra
 | | `account{changed}` |
 | | `error{code,client_id?}` |
 
-`id` is a positive integer that grows with each message on the server, so ids seen by one user have gaps. `created_at` is Unix time in milliseconds. `from` and `to` are usernames.
+`id` is a positive integer that grows with each message on the server, so ids seen by one user have gaps. `created_at` is Unix time in milliseconds. `from` and `to` are usernames, or `deleted-` and a number for someone who deleted their account.
 
 ### Receiving
 
@@ -207,12 +232,12 @@ An `error` never closes the connection. `client_id` is present when the error is
 
 | Code | Meaning |
 |---|---|
-| 1001 | The server is stopping. Reconnect and `sync` |
+| 1001 | The server is stopping, or the connection has been open for a day (20 to 28 hours). Ask `/me`, reconnect and `sync` |
 | 1002 | The client broke the WebSocket rules |
 | 1003 | Binary frames are not used |
 | 1007 | The text was not valid UTF-8 |
 | 1009 | A message was over 16 KiB |
 | 1013 | Too many connections, for this person or in all. Wait longer after each try |
-| 4001 | This session was logged out or ran out. Log in before reconnecting |
+| 4001 | This session was logged out, or the account deleted. Log in before reconnecting |
 
 A client that reads too slowly is disconnected without a close code. It loses nothing: reconnect and `sync`.

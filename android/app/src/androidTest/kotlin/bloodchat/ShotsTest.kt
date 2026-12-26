@@ -82,6 +82,7 @@ class ShotsTest {
             "talks" to { TalksContent("ada", talks, live, rememberLazyListState(), {}, {}) },
             "talks-none" to { TalksContent("ada", emptyList(), live, rememberLazyListState(), {}, {}) },
             "chat" to { ChatContent("ben", lines, 8, live, TextFieldState(), false, {}, {}, {}, {}) },
+            "chat-gone" to { ChatContent("deleted-7", lines.take(3), 8, live, TextFieldState(), false, {}, {}, {}, {}) },
             "chat-refused" to { ChatContent("bne", refused, 0, Live(failures = 3), TextFieldState("And another thing, which takes more than one line to say."), false, {}, {}, {}, {}) },
         )
     }

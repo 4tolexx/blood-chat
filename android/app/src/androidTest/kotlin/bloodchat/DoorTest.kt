@@ -162,9 +162,17 @@ class DoorTest : ScreenTest() {
     @Test fun saysWhatIsWrongWithoutAskingTheServer() {
         press("Create an account")
         type("Username", name)
-        type("Password", "12345678901234")
+        see("At least 8 characters, and any will do. A few unrelated words are easy to remember.")
+        type("Password", "passwor")
+        see("1 more character.")
         press("Create account")
-        see("Use at least 15 characters for the password. A few unrelated words are easy to remember.")
+        see("Use at least 8 characters for the password. A few unrelated words are easy to remember.")
+        type("Password", "Password2026!")
+        see("Too easy to guess. Choose another.")
+        press("Create account")
+        see("That password is one of the first that others would try. Choose another. A few unrelated words are easy to remember.")
+        type("Password", PASSWORD)
+        see("✓ Long enough.")
         screen.onNode(hasTestTag("busy")).assertDoesNotExist()
     }
 

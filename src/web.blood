@@ -27,6 +27,10 @@ priv const ROUTE_EMAIL_AGAIN: u32 = 22
 priv const ROUTE_VISIT: u32 = 23
 priv const ROUTE_VISIT_REGISTER: u32 = 24
 priv const ROUTE_DISCONNECT: u32 = 25
+priv const ROUTE_SESSIONS: u32 = 26
+priv const ROUTE_SESSIONS_END: u32 = 27
+priv const ROUTE_SESSIONS_OTHERS: u32 = 28
+priv const ROUTE_DELETE: u32 = 29
 /// Going to another service to log in, and coming back, have the numbers from here on, in the order of `Site.logins`.
 priv const ROUTE_GO: u32 = 40
 priv const ROUTE_BACK: u32 = 70
@@ -39,8 +43,13 @@ priv const DEVICE: str = "device"
 /// The ticket of a login at another service: see `blood_chat.visits`.
 priv const VISIT: str = "visit"
 priv const MAX_BODY: u64 = 4096
-/// WebSocket close code: the session behind this connection was logged out, or ran out.
+/// WebSocket close code: the session behind this connection was logged out, or its account deleted.
 priv const CLOSE_SESSION_OVER: u16 = 4001
+/// A connection lasts this long, and up to `LIFE_SPREAD_S` more, so that not all of them end together after a
+/// restart. Then its client comes back, which counts as a use of the session. Otherwise a page that stays open
+/// would be logged out while someone uses it.
+priv const LIFE_S: u64 = 72_000 // 20 hours
+priv const LIFE_SPREAD_S: u64 = 28_800 // 8 hours
 priv const MAX_TRACKED: u64 = 10_000
 /// Requests for a link that wait for the next round. More than one second can bring.
 priv const MAX_ASKS: u64 = 1000
@@ -119,8 +128,6 @@ pub struct Admission {
     pub user_id: i64
     /// Which session it was, so logging out can find the connection.
     pub group: u64
-    /// When the session ends, in Unix milliseconds.
-    pub expires_at: i64
     priv id: http.ConnId
 }
 
@@ -157,8 +164,8 @@ priv fn counts(mut l: ratelimit.KeyedLimiter<str>, key: str, now_ns: u64) -> boo
 /// The links that were asked for since the last call.
 pub fn Gate.take_asks(mut g: Gate) -> Vec<blood_chat.mail.Ask> { std.mem.replace(mut g.asks, []) }
 
-pub fn Gate.admit(mut g: Gate, id: http.ConnId, user_id: i64, group: u64, expires_at: i64) {
-    g.upgrading.insert(id.slot, Admission { user_id, group, expires_at, id })
+pub fn Gate.admit(mut g: Gate, id: http.ConnId, user_id: i64, group: u64) {
+    g.upgrading.insert(id.slot, Admission { user_id, group, id })
 }
 
 /// The user admitted on exactly this connection. Answers once.
@@ -209,6 +216,10 @@ pub layer Web(
         b.add(.Post, "/visit", ROUTE_VISIT, body)?
         b.add(.Post, "/visit/register", ROUTE_VISIT_REGISTER, body)?
         b.add(.Post, "/disconnect", ROUTE_DISCONNECT, body)?
+        b.add(.Get, "/sessions", ROUTE_SESSIONS)?
+        b.add(.Post, "/sessions/end", ROUTE_SESSIONS_END, body)?
+        b.add(.Post, "/sessions/end-others", ROUTE_SESSIONS_OTHERS, body)?
+        b.add(.Post, "/delete", ROUTE_DELETE, body)?
         for i in 0..site.logins.len() {
             b.add(.Post, "/login/${site.logins[i].name}", ROUTE_GO + i.to_u32(), body)?
             b.add(.Get, "/login/${site.logins[i].name}/back", ROUTE_BACK + i.to_u32())?
@@ -228,13 +239,13 @@ pub layer Web(
                 http.write_response(mut tx, for_us_only(move res), date, close, .Full)
                 .Respond
             }
-            .Upgrade { user_id, group, expires_at } => {
+            .Upgrade { user_id, group } => {
                 let key = req.header("Sec-WebSocket-Key") ?? ""
                 if !http.write_websocket_upgrade(mut tx, key, "", date) {
                     http.write_response(mut tx, for_us_only(refuse(400, "bad_key", "bad Sec-WebSocket-Key")), date, close, .Full)
                     return .Respond
                 }
-                gate.with_mutex { mut g => g.admit(id, user_id, group, expires_at) }
+                gate.with_mutex { mut g => g.admit(id, user_id, group) }
                 .UpgradeDetach
             }
         }
@@ -251,13 +262,14 @@ pub layer Web(
             std.sys.Net.close_quiet(move fd)
             return
         }
-        // Within what a session can last, whatever the database or the clock says.
-        let left_ms = std.num.clamp(who.expires_at - blood_chat.auth.now_ms(), 0, blood_chat.auth.SESSION_SECONDS.to_i64() * 1000)
-        let ends = blood_chat.hub.Ending { after_ns: left_ms.to_u64() * 1_000_000, code: CLOSE_SESSION_OVER }
+        let ends = blood_chat.hub.Ending { after_ns: life_s(who.group) * 1_000_000_000, code: blood_chat.ws.CLOSE_GOING_AWAY }
         let conn = blood_chat.hub.NewConn.new(move fd, move buffered, who.user_id, who.group, ends)
         let _ = post(inbox, bell, blood_chat.hub.Mail.adopt(move conn))
     }
 }
+
+/// How long a connection of this session lasts, in seconds.
+pub fn life_s(group: u64) -> u64 { LIFE_S + group % LIFE_SPREAD_S }
 
 @derive(std.Json)
 priv struct NameForm { username: str }
@@ -337,14 +349,28 @@ priv struct WaysView {
     logins: Vec<str>
 }
 
-/// With a `secret`, it is to connect the service to the account of whoever is logged in.
+/// With a `secret`, it is to connect the service to the account of whoever is logged in. With `delete`, it is
+/// to delete that account, for someone who has no password to show who they are.
 @derive(std.Json)
-priv struct GoForm { secret: Option<str> }
+priv struct GoForm {
+    secret: Option<str>
+    delete: Option<bool>
+}
+
+@derive(std.Json)
+priv struct SessionsView { sessions: Vec<blood_chat.auth.SessionView> }
+
+@derive(std.Json)
+priv struct SessionForm { id: str }
+
+/// Without a `secret`, a visit to another service has to have shown who they are.
+@derive(std.Json)
+priv struct DeleteForm { secret: Option<str> }
 
 @derive(std.Json)
 priv struct GoView { url: str }
 
-/// How a login at another service stands: "waiting", "new" or "connected". Whoever has an account gets a `UserView`.
+/// How a login at another service stands: "waiting", "new", "connected" or "proved". Whoever has an account gets a `UserView`.
 @derive(std.Json)
 priv struct VisitView {
     stage: str
@@ -416,12 +442,14 @@ priv enum Turndown {
     AddressInUse
     /// That login already belongs to another account, or this account has another one there.
     ConnectedAlready
+    /// They logged in there as someone who isn't the owner of the account to delete.
+    OtherLogin
 }
 
 priv enum Answer {
     Reply(http.Response)
     /// Turn the connection into a WebSocket belonging to this user.
-    Upgrade { user_id: i64, group: u64, expires_at: i64 }
+    Upgrade { user_id: i64, group: u64 }
 }
 
 /// Logs what went wrong, and tells the client only that something did.
@@ -473,7 +501,7 @@ priv fn respond(
         if !gate.with_mutex({ mut g => g.allows(.Look, "", address, "", now) }) { return .Reply(too_often()) }
         return .Reply(come_back(site, gate, calls, req, p))
     }
-    let looks = route == ROUTE_ME || route == ROUTE_ADDRESS
+    let looks = route == ROUTE_ME || route == ROUTE_ADDRESS || route == ROUTE_SESSIONS
     if !looks && !site.trusts(req.header("Origin")) {
         note(gate, "a request from another site, $address")
         return .Reply(refuse(403, "bad_origin", "this request came from another site"))
@@ -501,6 +529,7 @@ priv fn respond(
             Turndown.VisitFailed => refuse(410, "visit_failed", "the other service didn't say who you are")
             Turndown.AddressInUse => refuse(409, "address_in_use", "an account has this address; log in to it and connect the service there")
             Turndown.ConnectedAlready => refuse(409, "connected_already", "that login has another account, or this account another login there")
+            Turndown.OtherLogin => refuse(409, "other_login", "that login doesn't belong to this account")
             blood_chat.auth.Refusal.BadUsername => refuse(422, "bad_username", "use 3 to 32 letters, digits or underscores")
             blood_chat.auth.Refusal.BadKeys => refuse(422, "bad_keys", "a salt, secret, sealed key or setting is not allowed")
             blood_chat.auth.Refusal.UsernameTaken => refuse(409, "username_taken", "that name is taken")
@@ -524,11 +553,19 @@ priv fn respond(
             note(gate, "too many connections, ${user.username}, $address")
             return .Reply(too_often())
         }
-        return .Upgrade { user_id: user.id, group: blood_chat.auth.session_group(token), expires_at: user.expires_at }
+        let _ = blood_chat.auth.note_use(token, user.used_at, req.header("User-Agent") ?? "", shown(address))?
+        return .Upgrade { user_id: user.id, group: blood_chat.auth.session_group(token) }
     }
+    if route == ROUTE_SESSIONS { return .Reply(private(http.Response.json(200, SessionsView { sessions: blood_chat.auth.list_sessions(user.id, token)? }))) }
     if route == ROUTE_ADDRESS { return .Reply(private(http.Response.json(200, EmailView { email: blood_chat.store.address_of(user.id)? ?? "", asked: blood_chat.store.asked_address(user.id)? ?? "", password: blood_chat.store.has_password(user.id)?, logins: connected(site, user.id)? }))) }
-    .Reply(private(http.Response.json(200, UserView { id: user.id, username: user.username, must_confirm: must_confirm(site, user.id)? })))
+    let res = http.Response.json(200, UserView { id: user.id, username: user.username, must_confirm: must_confirm(site, user.id)? })
+    // Clients ask this before they connect. The cookie has to last as long as the session does.
+    let noted = blood_chat.auth.note_use(token, user.used_at, req.header("User-Agent") ?? "", shown(address))?
+    .Reply(if noted { set_cookie(move res, site, SESSION, token, blood_chat.auth.SESSION_SECONDS) } else { private(move res) })
 }
+
+/// An address as the owner of a session sees it. Without a proxy there is none.
+priv fn shown(address: str) -> str { if address == "direct" { "" } else { address.clone() } }
 
 priv fn names_of(site: Site) -> Vec<str> {
     let out: Vec<str> = []
@@ -585,6 +622,7 @@ pub fn news(route: u32, status: u16, logged_in: bool) -> Option<str> {
     if route == ROUTE_RECOVER { return .Some("account recovered") }
     // Uses of links are logged where they happen, because the request doesn't say whose they are.
     if route == ROUTE_EMAIL { return .Some("email address asked for") }
+    if route == ROUTE_SESSIONS_END || route == ROUTE_SESSIONS_OTHERS { return .Some("logged out elsewhere") }
     .None
 }
 
@@ -651,6 +689,7 @@ priv fn account_request(
     if !std.text.eq_ignore_ascii_case(kind, "application/json") { fail .NotJson }
     let route = req.route_id()
     let mark = cookie(site, req, DEVICE)
+    let caller = Caller { token: token.clone(), mark: mark.clone(), user_agent: (req.header("User-Agent") ?? "").clone(), address: shown(address) }
 
     if route == ROUTE_REGISTER_START {
         let form = read<NameForm>(text)?
@@ -708,6 +747,12 @@ priv fn account_request(
             admit(gate, .Password, user.username, address, place(user.username, known, token, mark)?)?
             let _ = blood_chat.auth.check_password(user.username, secret)?
             purpose = .Connect(user.id)
+        } else if form.delete == .Some(true) {
+            let .Some(user) = known else { fail .NotLoggedIn }
+            admit(gate, .Look, "", address, "")?
+            // Whoever has a password gives that.
+            if blood_chat.store.has_password(user.id)? || !blood_chat.store.is_connected(user.id, p.name)? { fail .BadRequest }
+            purpose = .Delete(user.id)
         } else {
             admit(gate, .Look, "", address, "")?
         }
@@ -744,10 +789,20 @@ priv fn account_request(
             note(gate, "connected to $provider, ${user.username}, $address")
             return private(http.Response.json(200, VisitView { stage: "connected" }))
         }
+        if purpose is .Delete(user_id) {
+            // The visit goes on: `/delete` asks for it.
+            if known is .Some(user) && user.id == user_id && route == ROUTE_VISIT {
+                if belongs_to(provider, person.subject, user_id)? { return private(http.Response.json(200, VisitView { stage: "proved" })) }
+                gate.with_mutex { mut g => g.visits.end(ticket) }
+                fail Turndown.OtherLogin
+            }
+            gate.with_mutex { mut g => g.visits.end(ticket) }
+            fail Turndown.BadVisit
+        }
         if route == ROUTE_VISIT {
             if blood_chat.auth.login_from(provider, person.subject)? is .Some(opened) {
                 gate.with_mutex { mut g => g.visits.end(ticket) }
-                return welcome(site, gate, inbox, bell, 200, opened, .None, known, token, mark)?
+                return welcome(site, gate, inbox, bell, 200, opened, .None, known, caller)?
             }
             if person.owns_email && blood_chat.store.owner_of(person.email)?.is_some() {
                 gate.with_mutex { mut g => g.visits.end(ticket) }
@@ -766,7 +821,7 @@ priv fn account_request(
         }
         gate.with_mutex { mut g => g.visits.end(ticket) }
         note(gate, "account created through ${origin.provider}, ${opened.user.username}, $address")
-        return welcome(site, gate, inbox, bell, 201, opened, .None, known, token, mark)?
+        return welcome(site, gate, inbox, bell, 201, opened, .None, known, caller)?
     }
 
     if route == ROUTE_REGISTER || route == ROUTE_LOGIN || route == ROUTE_RECOVER || route == ROUTE_RESET {
@@ -802,12 +857,42 @@ priv fn account_request(
             hang_up(gate, inbox, bell, blood_chat.auth.session_groups(user.id, "")?)?
             (200u16, blood_chat.auth.recover(move user, old.key_version, form.password, form.recovery)?, Option<blood_chat.auth.SealedKey>.None)
         }
-        return welcome(site, gate, inbox, bell, status, opened, key, known, token, mark)?
+        return welcome(site, gate, inbox, bell, status, opened, key, known, caller)?
     }
 
     let .Some(user) = known else { fail .NotLoggedIn }
     let here = place(user.username, known, token, mark)?
+    if route == ROUTE_SESSIONS_END || route == ROUTE_SESSIONS_OTHERS {
+        // Without the password: it takes nothing away that logging in again doesn't bring back.
+        admit(gate, .Look, "", address, "")?
+        let groups: Vec<u64> = if route == ROUTE_SESSIONS_OTHERS { blood_chat.auth.session_groups(user.id, token)? }
+            else if blood_chat.auth.group_called(user.id, read<SessionForm>(text)?.id)? is .Some(group) { [group] }
+            else { [] }
+        hang_up(gate, inbox, bell, groups)?
+        blood_chat.auth.end_sessions(user.id, groups)?
+        return private(http.Response.no_content())
+    }
     // A session alone is not enough for these, or a minute at an unlocked screen would be.
+    if route == ROUTE_DELETE {
+        let form = read<DeleteForm>(text)?
+        let ticket = cookie(site, req, VISIT)
+        if form.secret is .Some(secret) {
+            admit(gate, .Password, user.username, address, here)?
+            let _ = blood_chat.auth.check_password(user.username, secret)?
+        } else {
+            admit(gate, .Look, "", address, "")?
+            let now = blood_chat.auth.now_ms()
+            let .Some((provider, purpose, stage)) = gate.with_mutex({ mut g => g.visits.look(ticket, now) }) else { fail Turndown.BadVisit }
+            let .Known(person) = stage else { fail Turndown.BadVisit }
+            // Asked again, because they may have set a password or disconnected the service meanwhile.
+            if purpose != .Delete(user.id) || blood_chat.store.has_password(user.id)? || !belongs_to(provider, person.subject, user.id)? { fail Turndown.BadVisit }
+        }
+        hang_up(gate, inbox, bell, blood_chat.auth.session_groups(user.id, "")?)?
+        blood_chat.auth.delete_account(user)?
+        gate.with_mutex { mut g => g.visits.end(ticket) }
+        note(gate, "account deleted, ${user.username}, $address")
+        return set_cookie(set_cookie(http.Response.no_content(), site, SESSION, "", 0), site, DEVICE, "", 0)
+    }
     if route == ROUTE_UNLOCK {
         let form = read<UnlockForm>(text)?
         admit(gate, .Password, user.username, address, here)?
@@ -865,6 +950,20 @@ priv fn account_request(
     private(http.Response.no_content())
 }
 
+/// What a request says about the browser it is from: the session and the mark in its cookies, the name it
+/// gives itself, and its address as the owner of a session sees it.
+priv struct Caller {
+    token: str
+    mark: str
+    user_agent: str
+    address: str
+}
+
+/// Whether logging in at `provider` as `subject` leads to this user's account.
+priv fn belongs_to(provider: str, subject: str, user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    if blood_chat.store.known_at(provider, subject)? is .Some(user) { user.id == user_id } else { false }
+}
+
 /// The answer to someone who has just got in, with their cookies. `known` is who was logged in here before.
 priv fn welcome(
     site: Site,
@@ -875,12 +974,12 @@ priv fn welcome(
     opened: blood_chat.auth.Session,
     key: Option<blood_chat.auth.SealedKey>,
     known: Option<blood_chat.store.SessionUser>,
-    token: str,
-    mark: str,
-) -> http.Response needs { sql.Db, std.sys.Net, std.sys.Random } fails { sql.Error, std.os.Errno } {
+    caller: Caller,
+) -> http.Response needs { sql.Db, std.sys.Net, std.sys.Clock, std.sys.Random } fails { sql.Error, std.os.Errno } {
     // The new cookie replaces the old one, so nobody could log that session out any more. Its tabs
     // have to go too, or they would come back as the person who has just logged in.
-    if known is .Some(_) { let _ = end_session(gate, inbox, bell, token)? }
+    if known is .Some(_) { let _ = end_session(gate, inbox, bell, caller.token)? }
+    blood_chat.auth.place_session(opened.token, caller.user_agent, caller.address)?
     let id = opened.user.id
     let username = opened.user.username.clone()
     let must_confirm = must_confirm(site, id)?
@@ -889,7 +988,7 @@ priv fn welcome(
     } else {
         http.Response.json(status, UserView { id, username: username.clone(), must_confirm })
     }
-    let device = if blood_chat.auth.known_device(username, mark)?.is_some() { mark.clone() } else { blood_chat.auth.new_device(username)? }
+    let device = if blood_chat.auth.known_device(username, caller.mark)?.is_some() { caller.mark.clone() } else { blood_chat.auth.new_device(username)? }
     // The session goes first, for simple clients that take the first cookie there is.
     set_cookie(set_cookie(move res, site, SESSION, opened.token, blood_chat.auth.SESSION_SECONDS), site, DEVICE, device, blood_chat.auth.DEVICE_SECONDS)
 }

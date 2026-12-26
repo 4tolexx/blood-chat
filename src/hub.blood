@@ -120,7 +120,8 @@ priv fn Hub.request(h: Hub, mut work: Work, conn: blood_chat.hub.ConnId, user_id
         .Ok(.Typing { to }) => h.typing(user_id, blood_chat.auth.clean_username(to) ?? "", mut work.out)
         .Ok(.Read { sender, up_to }) => {
             work.readers.push(conn)
-            work.readings.push(blood_chat.store.Reading { user_id, sender: blood_chat.auth.clean_username(sender) ?? "", up_to })
+            // The name of a deleted account isn't a username, and is only compared with the one that is stored.
+            work.readings.push(blood_chat.store.Reading { user_id, sender: blood_chat.auth.clean_username(sender) ?? sender.clone(), up_to })
         }
     }
 }

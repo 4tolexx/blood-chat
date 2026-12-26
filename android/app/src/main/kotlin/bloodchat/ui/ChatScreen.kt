@@ -77,6 +77,7 @@ import bloodchat.Line
 import bloodchat.Live
 import bloodchat.Note
 import bloodchat.R
+import bloodchat.isGone
 import bloodchat.Session
 import bloodchat.Shown
 import bloodchat.arrange
@@ -117,12 +118,12 @@ fun ChatContent(
             when {
                 lines == null -> Unit
                 lines.isEmpty() -> if (live.live) Text(stringResource(R.string.empty_talk, peer), Modifier.padding(horizontal = Edge, vertical = 20.dp), color = p.quiet)
-                else -> Lines(peer, lines, readByPeer, earlier, remove)
+                else -> Lines(nameFor(peer), lines, readByPeer, earlier, remove)
             }
-            if (lines != null) News(peer, lines, live.live)
+            if (lines != null) News(nameFor(peer), lines, live.live)
         }
         HorizontalDivider(color = p.line)
-        Composer(draft, failed, send)
+        if (isGone(peer)) Text(stringResource(R.string.gone), Modifier.padding(horizontal = Edge, vertical = 16.dp), color = p.quiet) else Composer(draft, failed, send)
     }
 }
 
@@ -131,7 +132,7 @@ private fun Bar(peer: String, live: Live, back: () -> Unit) {
     val p = LocalPalette.current
     Row(Modifier.fillMaxWidth().heightIn(min = 60.dp).padding(start = 6.dp, end = Edge), verticalAlignment = Alignment.CenterVertically) {
         Back(back)
-        Text(peer, Modifier.weight(1f).padding(start = 2.dp).semantics { heading() }, style = LocalType.current.title.copy(fontSize = LocalType.current.motto.fontSize), maxLines = 1, overflow = TextOverflow.Ellipsis)
+        Text(nameFor(peer), Modifier.weight(1f).padding(start = 2.dp).semantics { heading() }, style = LocalType.current.title.copy(fontSize = LocalType.current.motto.fontSize), maxLines = 1, overflow = TextOverflow.Ellipsis)
         val status = when { peer in live.typing -> R.string.writing; live.online[peer] == true -> R.string.online; peer in live.online -> R.string.offline_now; else -> null }
         if (status != null) Text(stringResource(status), Modifier.padding(start = 12.dp), color = p.quiet, maxLines = 1)
     }

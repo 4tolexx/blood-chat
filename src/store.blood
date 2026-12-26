@@ -157,6 +157,32 @@ priv const IDENTITIES: str = """
     );
     """
 
+/// What a session is to its owner: where it is from, and when it was first and last used. Sessions from
+/// before lasted 30 days from their start, which tells when that was.
+priv const SEEN: str = """
+    ALTER TABLE sessions ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE sessions ADD COLUMN used_at INTEGER NOT NULL DEFAULT 0;
+    ALTER TABLE sessions ADD COLUMN browser TEXT NOT NULL DEFAULT '';
+    ALTER TABLE sessions ADD COLUMN address TEXT NOT NULL DEFAULT '';
+    UPDATE sessions SET created_at = expires_at - 2592000000, used_at = expires_at - 2592000000;
+    """
+
+/// Accounts that end. What remains of one is a row of `users` with a name that nobody can choose, because
+/// messages belong to it. `gone_names` keeps a mark of the name, so that nobody gets it again.
+/// `leftovers` lists whose messages are still to be looked through, for those that nobody can read any more.
+/// An address that was asked for before this counts as asked for now, or its account would end at once.
+priv const LEAVING: str = """
+    CREATE TABLE gone_names (mark BLOB PRIMARY KEY);
+    CREATE TABLE leftovers (
+        user_id INTEGER PRIMARY KEY REFERENCES users(id),
+        after_id INTEGER NOT NULL
+    );
+    ALTER TABLE asked_emails ADD COLUMN asked_at INTEGER NOT NULL DEFAULT 0;
+    UPDATE asked_emails SET asked_at = CAST(strftime('%s', 'now') AS INTEGER) * 1000;
+    CREATE INDEX asked_emails_by_time ON asked_emails(asked_at);
+    CREATE INDEX old_recovery_keys_by_user ON old_recovery_keys(user_id);
+    """
+
 /// Emails with a link that does something. The rest only tell about a change that was made.
 pub const CONFIRM: str = "confirm"
 pub const RESET: str = "reset"
@@ -168,6 +194,10 @@ pub const WAS_RESET: str = "was reset"
 pub const ADDRESS_GONE: str = "address gone"
 pub const CONNECTED: str = "connected"
 pub const DISCONNECTED: str = "disconnected"
+pub const DELETED: str = "deleted"
+
+/// The names of deleted accounts are this and a number. No username can have a hyphen.
+priv const GONE: str = "deleted-"
 
 /// What someone may write to a person who has never written to them.
 priv const MAX_UNANSWERED: i64 = 5
@@ -236,6 +266,8 @@ priv fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 7, name: "email", up: EMAIL },
         sql.Migration { version: 8, name: "asked emails", up: ASKED },
         sql.Migration { version: 9, name: "identities", up: IDENTITIES },
+        sql.Migration { version: 10, name: "seen", up: SEEN },
+        sql.Migration { version: 11, name: "leaving", up: LEAVING },
     ]
 }
 
@@ -271,7 +303,7 @@ pub fn add_account(username: str, password: Option<Passwords>, recovery: Recover
             let id = sql"INSERT INTO users(username, created_at) VALUES($username, $now_ms) RETURNING id".scalar<i64>()?
             if password is .Some(p) { put_password(id, p)? }
             put_recovery(id, recovery)?
-            if address is .Some(a) { put_asked(id, a)?; queue_mail(CONFIRM, id, a, now_ms)? }
+            if address is .Some(a) { put_asked(id, a, now_ms)?; queue_mail(CONFIRM, id, a, now_ms)? }
             if origin is .Some(o) {
                 put_identity(id, o.provider, o.subject)?
                 if o.address is .Some(a) { let _ = sql"INSERT INTO emails(user_id, address) VALUES($id, $a)".exec()? }
@@ -442,8 +474,19 @@ pub fn asked_address(user_id: i64) -> Option<str> needs { sql.Db } fails { sql.E
     sql"SELECT address FROM asked_emails WHERE user_id = $user_id".scalar_opt<str>()?
 }
 
-priv fn put_asked(user_id: i64, address: str) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"INSERT INTO asked_emails(user_id, address) VALUES($user_id, $address) ON CONFLICT(user_id) DO UPDATE SET address = excluded.address".exec()?
+priv fn put_asked(user_id: i64, address: str, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO asked_emails(user_id, address, asked_at) VALUES($user_id, $address, $now_ms) ON CONFLICT(user_id) DO UPDATE SET address = excluded.address, asked_at = excluded.asked_at".exec()?
+}
+
+/// Sends one more link to the address the user has asked for, if there is one.
+pub fn ask_again(user_id: i64, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    let .Some(address) = asked_address(user_id)? else { return }
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } {
+            put_asked(user_id, address, now_ms)?
+            queue_mail(CONFIRM, user_id, address, now_ms)?
+        }
+    })?
 }
 
 /// Sends `address` a link that will make it the user's. Links to any other address no longer count. Earlier
@@ -453,7 +496,7 @@ pub fn ask_to_confirm(user_id: i64, address: str, password: Option<Password>, no
         provide { sql.InTx(t.id()) } {
             if password is .Some(p) { put_email_password(user_id, p)? }
             cancel(user_id, .Some(address.clone()))?
-            put_asked(user_id, address)?
+            put_asked(user_id, address, now_ms)?
             queue_mail(CONFIRM, user_id, address, now_ms)?
         }
     })?
@@ -584,20 +627,45 @@ pub fn sessions_of(user_id: i64) -> Vec<OwnSession> needs { sql.Db } fails { sql
     sql"SELECT rowid AS id, token_hash FROM sessions INDEXED BY sessions_by_user WHERE user_id = $user_id".query_as<OwnSession>()?
 }
 
-pub fn add_session(token_hash: Vec<u8>, user_id: i64, expires_at: i64) needs { sql.Db } fails { sql.Error } {
-    let _ = sql"INSERT INTO sessions(token_hash, user_id, expires_at) VALUES($token_hash, $user_id, $expires_at)".exec()?
+pub fn add_session(token_hash: Vec<u8>, user_id: i64, now_ms: i64, expires_at: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO sessions(token_hash, user_id, expires_at, created_at, used_at) VALUES($token_hash, $user_id, $expires_at, $now_ms, $now_ms)".exec()?
+}
+
+/// Notes that a session is used, in which browser and from which address, and lets it last until `expires_at`.
+pub fn use_session(token_hash: Vec<u8>, browser: str, address: str, now_ms: i64, expires_at: i64) needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = sql"SELECT rowid FROM sessions WHERE token_hash = $token_hash".scalar_opt<i64>()? else { return }
+    let _ = sql"UPDATE sessions SET browser = $browser, address = $address, used_at = $now_ms, expires_at = $expires_at WHERE rowid = $row".exec()?
+}
+
+/// A session as its owner sees it.
+@derive(sql.Row, Eq, Show)
+pub struct SeenSession {
+    pub token_hash: Vec<u8>
+    pub browser: str
+    pub address: str
+    pub created_at: i64
+    pub used_at: i64
+}
+
+/// The live sessions of a user, the last used first, up to `limit`.
+pub fn seen_sessions(user_id: i64, now_ms: i64, limit: u64) -> Vec<SeenSession> needs { sql.Db } fails { sql.Error } {
+    let all = sql"SELECT token_hash, browser, address, created_at, used_at FROM sessions INDEXED BY sessions_by_user WHERE user_id = $user_id AND expires_at > $now_ms".query_as<SeenSession>()?
+    all.sort_by { a, b => b.used_at.cmp(a.used_at) }
+    all.truncate(limit)
+    all
 }
 
 @derive(sql.Row, Eq, Show)
 pub struct SessionUser {
     pub id: i64
     pub username: str
-    pub expires_at: i64
+    /// When a use of the session was last noted.
+    pub used_at: i64
 }
 
 /// The user a live session belongs to.
 pub fn session_user(token_hash: Vec<u8>, now_ms: i64) -> Option<SessionUser> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT u.id, u.username, s.expires_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $token_hash AND s.expires_at > $now_ms".query_opt<SessionUser>()?
+    sql"SELECT u.id, u.username, s.used_at FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token_hash = $token_hash AND s.expires_at > $now_ms".query_opt<SessionUser>()?
 }
 
 pub fn remove_session(token_hash: Vec<u8>) needs { sql.Db } fails { sql.Error } {
@@ -609,6 +677,144 @@ pub fn remove_session(token_hash: Vec<u8>) needs { sql.Db } fails { sql.Error } 
 pub fn remove_expired_sessions(now_ms: i64) needs { sql.Db } fails { sql.Error } {
     let rows = sql"SELECT rowid AS id FROM sessions INDEXED BY sessions_by_expiry WHERE expires_at <= $now_ms ORDER BY expires_at LIMIT 100".query_as<RowId>()?
     for r in rows { remove_session_row(r.id)? }
+}
+
+// Accounts that end.
+
+/// Whether an account that was deleted had the name behind `mark`.
+pub fn is_gone(mark: Vec<u8>) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT 1 FROM gone_names WHERE mark = $mark".scalar_opt<i64>()? is .Some(_)
+}
+
+/// Deletes an account: its name, address, keys, sessions and what it read. `mark` stands for its name, which
+/// nobody gets again. Its messages stay with the people they went to, and `clear_leftovers` removes those
+/// that nobody has any more. The owner is told.
+pub fn delete_account(user_id: i64, mark: Vec<u8>, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } {
+            let address = address_of(user_id)?
+            wipe(user_id)?
+            let _ = sql"INSERT INTO gone_names(mark) VALUES($mark) ON CONFLICT(mark) DO NOTHING".exec()?
+            take_name(user_id)?
+            clear_later(user_id)?
+            if address is .Some(a) { queue_mail(DELETED, user_id, a, now_ms)? }
+        }
+    })?
+}
+
+/// Deletes accounts whose address was asked for before `asked_before` and never confirmed, up to `limit` at a
+/// time, and answers their names, which are free again. Someone who has chatted keeps their account, and is
+/// asked for an address again: they are from before one was needed.
+pub fn delete_unconfirmed(asked_before: i64, limit: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let old = sql"SELECT user_id AS id FROM asked_emails INDEXED BY asked_emails_by_time WHERE asked_at <= $asked_before ORDER BY asked_at LIMIT $limit".query_as<RowId>()?
+    let out: Vec<str> = []
+    for r in old {
+        let id = r.id
+        let name = username(id)?
+        let gone = sql.tx_write({ mut t =>
+            provide { sql.InTx(t.id()) } {
+                // The link in that email has long run out, whoever they are.
+                let _ = sql"DELETE FROM asked_emails WHERE user_id = $id".exec()?
+                if address_of(id)?.is_some() || has_chatted(id)? { return false }
+                wipe(id)?
+                take_name(id)?
+                if has_messages(id)? { clear_later(id)? }
+                true
+            }
+        })?
+        if gone { out.push(name) }
+    }
+    out
+}
+
+/// Whether the user has ever written to someone or read something.
+priv fn has_chatted(user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id FROM talks INDEXED BY talks_by_pair WHERE user_id = $user_id LIMIT 1".scalar_opt<i64>()? is .Some(_)
+        || sql"SELECT user_id FROM space WHERE user_id = $user_id".scalar_opt<i64>()? is .Some(_)
+}
+
+/// Whether any message belongs to the user.
+priv fn has_messages(user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id FROM messages INDEXED BY messages_by_recipient WHERE recipient_id = $user_id LIMIT 1".scalar_opt<i64>()? is .Some(_)
+        || sql"SELECT id FROM messages INDEXED BY messages_by_sender WHERE sender_id = $user_id LIMIT 1".scalar_opt<i64>()? is .Some(_)
+}
+
+/// Removes everything about a user but their messages and their name.
+priv fn wipe(user_id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"DELETE FROM passwords WHERE user_id = $user_id".exec()?
+    let _ = sql"DELETE FROM email_passwords WHERE user_id = $user_id".exec()?
+    let _ = sql"DELETE FROM recovery_keys WHERE user_id = $user_id".exec()?
+    let _ = sql"DELETE FROM emails WHERE user_id = $user_id".exec()?
+    let _ = sql"DELETE FROM asked_emails WHERE user_id = $user_id".exec()?
+    let _ = sql"DELETE FROM space WHERE user_id = $user_id".exec()?
+    for s in sessions_of(user_id)? { remove_session_row(s.id)? }
+    cancel_links(user_id)?
+    // What still waits would call them by a name they no longer have. The last email says enough.
+    for r in sql"SELECT id FROM mail_queue INDEXED BY mail_queue_by_user WHERE user_id = $user_id".query_as<RowId>()? { remove_mail(r.id)? }
+    // By their ids, as everywhere: anything else would read the whole table.
+    for r in sql"SELECT id FROM old_recovery_keys INDEXED BY old_recovery_keys_by_user WHERE user_id = $user_id".query_as<RowId>()? {
+        let id = r.id
+        let _ = sql"DELETE FROM old_recovery_keys WHERE id = $id".exec()?
+    }
+    for r in sql"SELECT id FROM identities WHERE user_id = $user_id".query_as<RowId>()? {
+        let id = r.id
+        let _ = sql"DELETE FROM identities WHERE id = $id".exec()?
+    }
+    for r in sql"SELECT id FROM talks INDEXED BY talks_by_pair WHERE user_id = $user_id".query_as<RowId>()? {
+        let id = r.id
+        let _ = sql"DELETE FROM talks WHERE id = $id".exec()?
+    }
+}
+
+/// Takes the name off a wiped account. The row stays, even with no messages: its number must never be given to
+/// someone else, and deleting it takes Blood's SQLite 0.6 s with a million accounts. See NOTES.md.
+priv fn take_name(user_id: i64) needs { sql.Db } fails { sql.Error } {
+    let name = "$GONE$user_id"
+    let _ = sql"UPDATE users SET username = $name WHERE id = $user_id".exec()?
+}
+
+/// Has the messages of someone who has left looked through.
+priv fn clear_later(user_id: i64) needs { sql.Db } fails { sql.Error } {
+    let _ = sql"INSERT INTO leftovers(user_id, after_id) VALUES($user_id, 0)".exec()?
+}
+
+@derive(sql.Row, Copy)
+priv struct Leftover {
+    user_id: i64
+    after_id: i64
+}
+
+/// Looks through up to `limit` messages sent and as many received by someone who has left, and deletes those
+/// that nobody can read any more: notes to themselves, and what they wrote with others who have left, too.
+/// Answers whether there is more to do.
+pub fn clear_leftovers(limit: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(l) = sql"SELECT user_id, after_id FROM leftovers ORDER BY user_id LIMIT 1".query_opt<Leftover>()? else { return false }
+    let user_id = l.user_id
+    let after_id = l.after_id
+    let received = sql"SELECT id, sender_id AS peer_id FROM messages INDEXED BY messages_by_recipient WHERE recipient_id = $user_id AND id > $after_id ORDER BY id LIMIT $limit".query_as<Party>()?
+    let sent = sql"SELECT id, recipient_id AS peer_id FROM messages INDEXED BY messages_by_sender WHERE sender_id = $user_id AND id > $after_id ORDER BY id LIMIT $limit".query_as<Party>()?
+    // A full list may go on, so this turn ends where the shorter of them does.
+    let upto = std.i64.MAX
+    if received.len() == limit.to_u64() { upto = std.num.min(upto, received[received.len() - 1].id) }
+    if sent.len() == limit.to_u64() { upto = std.num.min(upto, sent[sent.len() - 1].id) }
+    let gone: Map<i64, bool> = Map.new()
+    gone.insert(user_id, true)
+    let dead: Vec<i64> = []
+    for list in [received, sent] {
+        for m in list {
+            if m.id > upto { break }
+            if !gone.contains(m.peer_id) { gone.insert(m.peer_id, username(m.peer_id)?.starts_with(GONE)) }
+            if gone.lookup(m.peer_id) == .Some(true) { dead.push(m.id) }
+        }
+    }
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } {
+            for id in dead { let _ = sql"DELETE FROM messages WHERE id = $id".exec()? }
+            if upto == std.i64.MAX { let _ = sql"DELETE FROM leftovers WHERE user_id = $user_id".exec()? }
+            else { let _ = sql"UPDATE leftovers SET after_id = $upto WHERE user_id = $user_id".exec()? }
+        }
+    })?
+    true
 }
 
 @derive(sql.Row, Copy)
@@ -726,6 +932,8 @@ priv fn save_message(d: Draft, now_ms: i64, most: i64, full: bool) -> Saved need
     let to = d.to
     let route = sql"SELECT s.username AS sender, r.id AS recipient_id FROM users s JOIN users r ON r.username = $to WHERE s.id = $sender_id".query_opt<Route>()?
     let .Some(r) = route else { return .NoSuchUser }
+    // It was on its way when they deleted their account.
+    if r.sender.starts_with(GONE) { return .NoSuchUser }
     let recipient_id = r.recipient_id
     let client_id = d.client_id
     let body = d.body

@@ -9,6 +9,8 @@ priv const DRAIN_MS: u64 = 2000
 /// How long one HTTP request may take to arrive, and an idle connection is kept.
 priv const REQUEST_MS: u64 = 20_000
 priv const HUB_CHECK_MS: u64 = 1000
+/// How often we look for accounts that have ended and what they left.
+priv const TIDY_MS: u64 = 60_000
 /// Each one needs a file descriptor. See the README before raising it.
 priv const DEFAULT_CONNECTIONS: u64 = 10_000
 /// 100 people who have written as much as they may.
@@ -242,6 +244,7 @@ priv fn serve_http(
     let (cycle, reactor, transport) = http.SignalCycle.open(listener, signals, options)?
     defer { cycle.close(mut reactor); reactor.close_sockets(transport) }
     std.sys.Stdio.write_out("listening on http://127.0.0.1:${std.sys.Net.local_port(listener)?}\n")?
+    let tidy_at: u64 = 0
     while !reactor.is_drained() {
         let now = cycle.begin(mut reactor, mut transport, signals)?
         // Whoever waits for one of these asks again and again, and so wakes this thread.
@@ -249,6 +252,7 @@ priv fn serve_http(
         reactor.dispatch_stream_service_sockets(transport, router, now)?
         if cycle.due(reactor, now.ms) is .Some(_) {
             if office.is_open() { send_mail(mut office, gate, letters, receipts) }
+            if now.ms >= tidy_at { tidy_at = now.ms + (if tidy(office.is_open()) { 0 } else { TIDY_MS }) }
             let action: http.TickAction = if inbox.is_closed() { .Stop } else { .Continue }
             cycle.end(mut reactor, mut transport, now, action)
         }
@@ -282,6 +286,21 @@ priv fn hear(gate: Shared<Mutex<blood_chat.web.Gate>>, site: blood_chat.web.Site
     }
     if trouble != "" { std.sys.Stdio.eprintln("error: $trouble") }
     gate.with_mutex { mut g => g.visits.hear(id, person) }
+}
+
+/// Cleans up behind accounts that have ended. Answers whether there is more to do. Its trouble is logged, and
+/// never stops the server.
+priv fn tidy(email: bool) -> bool needs { sql.Db, std.sys.Clock, std.sys.Stdio } {
+    match move (try blood_chat.auth.tidy(email)) {
+        .Ok((names, more)) => {
+            for name in names { std.sys.Stdio.eprintln("security: account deleted, its address was never confirmed, $name") }
+            more
+        }
+        .Err(e) => {
+            std.sys.Stdio.eprintln("error: cleaning up: ${std.text.show(e)}")
+            false
+        }
+    }
 }
 
 /// The round of the emails, once a second. Its trouble is logged, and never stops the server.

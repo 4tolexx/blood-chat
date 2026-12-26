@@ -287,3 +287,66 @@ test "another service opens its own account, and never one that only has the sam
         assert recovers("ben", hex(2, 32))?
     }
 }
+
+test "a session lasts for as long as it is used, and its use is noted once an hour" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        blood_chat.store.migrate()?
+        let s = register("ada", new_password(1), new_recovery(2), .None)?
+        for _ in 0..3u64 {
+            std.sys.Clock.TestControl.advance(std.time.seconds(20 * 86_400))
+            let user = who(s.token)? ?? return assert false
+            assert note_use(s.token, user.used_at, "BloodChat-Android/1.0", "192.0.2.7")?
+            assert !note_use(s.token, (who(s.token)? ?? return assert false).used_at, "Firefox/1", "")?
+        }
+        let seen = list_sessions(s.user.id, s.token)?
+        assert seen.len() == 1 && seen[0].current && seen[0].browser == "Blood chat for Android" && seen[0].address == "192.0.2.7"
+        assert seen[0].last_used - seen[0].first_used == 60 * DAY_MS
+        std.sys.Clock.TestControl.advance(std.time.seconds(SESSION_SECONDS.to_i64()))
+        assert who(s.token)? is .None && list_sessions(s.user.id, s.token)? == []
+    }
+}
+
+test "someone can end one of their sessions, and nobody else's" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        blood_chat.store.migrate()?
+        let ada = register("ada", new_password(1), new_recovery(2), .None)?
+        let (other, _) = login("ada", hex(1, 32))?
+        let ben = register("ben", new_password(3), new_recovery(4), .None)?
+        let id = ""
+        for s in list_sessions(ada.user.id, ada.token)? { if !s.current { id = s.id.clone() } }
+        assert group_called(ada.user.id, id)? == .Some(session_group(other.token))
+        assert group_called(ben.user.id, id)? is .None && group_called(ada.user.id, "")? is .None
+        end_sessions(ben.user.id, [session_group(other.token)])?
+        assert who(other.token)?.is_some()
+        end_sessions(ada.user.id, [session_group(other.token)])?
+        assert who(other.token)? is .None && who(ada.token)?.is_some() && who(ben.token)?.is_some()
+    }
+}
+
+test "nobody gets the name of a deleted account, and the database doesn't hold it" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        blood_chat.store.migrate()?
+        let s = register("ada", new_password(1), new_recovery(2), .None)?
+        delete_account(who(s.token)? ?? return assert false)?
+        assert who(s.token)? is .None && !logs_in("ada", hex(1, 32))? && !recovers("ada", hex(2, 32))?
+        assert try_register("Ada", new_password(3), new_recovery(4))? == .Some(.UsernameTaken)
+        assert joins("77", "ada", .None, .None)? == .Some(.UsernameTaken)
+        // It can't be chosen, and doesn't log in.
+        assert try_register("deleted-1", new_password(3), new_recovery(4))? == .Some(.BadUsername)
+        assert sql.scalar<i64>("SELECT count(*) FROM users WHERE username = 'ada'", [])? == 0
+        assert sql.scalar<i64>("SELECT count(*) FROM gone_names WHERE length(mark) = 32", [])? == 1
+    }
+}
+
+test "an account whose address isn't confirmed for a week goes, on a server with email" {
+    provide { sql.sqlite.Memory, std.sys.Random.Live, std.sys.Clock.Test } {
+        blood_chat.store.migrate()?
+        let _ = register("ada", new_password(1), new_recovery(2), .Some("ada@x.org"))?
+        std.sys.Clock.TestControl.advance(std.time.seconds(CONFIRM_DAYS * 86_400 - 1))
+        assert tidy(true)? == ([], false)
+        std.sys.Clock.TestControl.advance(std.time.seconds(1))
+        assert tidy(false)? == ([], false)
+        assert tidy(true)? == (["ada"], false)
+        let _ = register("ada", new_password(3), new_recovery(4), .Some("ada@x.org"))?
+    }
+}

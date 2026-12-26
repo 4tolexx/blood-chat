@@ -17,6 +17,9 @@ dependencies {
     testImplementation(libs.okhttp.mockwebserver)
 }
 
+// The list of common passwords is the page's own, so that both refuse the same ones.
+tasks.processResources { from(rootDir.resolve("../web/common-passwords.txt")) }
+
 // The same Rust code as on the phone, built for this computer.
 val rust = rootDir.resolve("../client-crypto")
 val hostLibrary = layout.buildDirectory.dir("rust")
@@ -28,6 +31,7 @@ val buildRust = tasks.register<Exec>("buildRust") {
 
 tasks.test {
     dependsOn(buildRust)
+    inputs.file(rootDir.resolve("../client-crypto/passwords.json"))
     systemProperty("java.library.path", hostLibrary.get().asFile.path)
     jvmArgs("--enable-native-access=ALL-UNNAMED")
 }

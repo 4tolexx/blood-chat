@@ -680,6 +680,58 @@ const tests = {
     await kept.deliver(username, "still here");
     kept.sock.destroy();
   },
+  async "the list of sessions says where each one is, and any of them can be ended"() {
+    const ada = await signUp(), ben = await signUp(), chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
+    const list = async (cookie) => { const r = await fetch(`${base}/sessions`, { headers: { Cookie: cookie } }); assert.equal(r.status, 200); assert.equal(r.headers.get("cache-control"), "no-store"); return (await r.json()).sessions; };
+    const other = cookieOf(await logIn(ada.username, PASSWORD, { "User-Agent": chrome, "X-Forwarded-For": "192.0.2.7" })), third = cookieOf(await logIn(ada.username));
+    const all = await list(ada.cookie), chromes = all.find((s) => s.browser);
+    assert.equal(all.length, 3); assert.deepEqual(all.map((s) => s.current).sort(), [false, false, true]);
+    assert.deepEqual([chromes.browser, chromes.address, chromes.current], ["Chrome on Linux", "192.0.2.7", false]);
+    assert.ok(Math.abs(Date.now() - chromes.last_used) < 60_000 && chromes.first_used <= chromes.last_used);
+    assert.ok(all.every((s) => /^[0-9a-f]{16}$/.test(s.id)));
+    await refused(fetch(`${base}/sessions`), 401, "not_logged_in");
+    await refused(post("/sessions/end", {}, { Cookie: ada.cookie }), 400, "bad_request");
+    for (const path of ["/sessions/end", "/sessions/end-others", "/delete"]) { await refused(post(path, {}), 401, "not_logged_in"); await refused(post(path, {}, { Origin: "https://evil.example", Cookie: ada.cookie }), 403, "bad_origin"); }
+    const c = await openLive(other), kept = await openLive(third);
+    // Someone else's list of sessions is not theirs to end.
+    assert.equal((await post("/sessions/end", { id: chromes.id }, { Cookie: ben.cookie })).status, 204);
+    assert.equal((await me(other)).status, 200);
+    assert.equal((await post("/sessions/end", { id: chromes.id }, { Cookie: ada.cookie })).status, 204);
+    await c.closed(4001);
+    assert.equal((await me(other)).status, 401); assert.equal((await me(third)).status, 200);
+    assert.equal((await post("/sessions/end-others", {}, { Cookie: ada.cookie })).status, 204);
+    await kept.closed(4001);
+    assert.deepEqual((await list(ada.cookie)).map((s) => s.current), [true]);
+    assert.equal((await me(ben.cookie)).status, 200);
+  },
+  async "a deleted account is gone, and what it wrote stays with the others, without its name"() {
+    const { ada, ben, first } = await friends(), a = await openLive(ada.cookie), b = await openLive(ben.cookie);
+    // Ben is now online for Ada, and the other way round.
+    assert.deepEqual(await a.json(), presence(ben, true));
+    await refused(post("/delete", { secret: secretOf("wrong horse") }, { Cookie: ada.cookie }), 401, "wrong_login");
+    await refused(post("/delete", {}, { Cookie: ada.cookie }), 410, "bad_visit");
+    const r = await post("/delete", { secret: secretOf(PASSWORD) }, { Cookie: ada.cookie });
+    assert.equal(r.status, 204);
+    assert.equal(r.headers.getSetCookie().filter((c) => /^(session|device)=;/.test(c) && c.includes("Max-Age=0")).length, 2);
+    await a.closed(4001);
+    assert.deepEqual(await b.json(), presence(ada, false));
+    assert.equal((await me(ada.cookie)).status, 401);
+    await refused(logIn(ada.username), 401, "wrong_login");
+    await refused(register(ada.username), 409, "username_taken");
+    await refused(post("/register/start", { username: ada.username }), 409, "username_taken");
+    b.say({ type: "send", client_id: newId(), to: ada.username, body: "still there?" });
+    assert.equal((await b.json()).code, "no_such_user");
+    await leave(b);
+    const again = await open("", ben.cookie), page = await again.sync(0), gone = page.messages.find((m) => m.id === first).from;
+    assert.match(gone, /^deleted-[0-9]+$/); assert.equal(page.messages.length, 2);
+    assert.ok(!JSON.stringify(page).includes(ada.username));
+    again.say({ type: "send", client_id: newId(), to: gone, body: "still there?" });
+    assert.equal((await again.json()).code, "no_such_user");
+    // What they wrote can still be marked as read.
+    again.say({ type: "read", from: gone, up_to: first });
+    assert.deepEqual(await again.json(), { type: "read", by: ben.username, from: gone, up_to: first });
+    await leave(again);
+  },
   async "protocol errors get the right close code"() {
     const cases = {
       "unmasked": [[frame(TEXT, "x", { mask: false })], 1002],
@@ -972,6 +1024,15 @@ const emailTests = {
     assert.match((await mailbox.next(email, "was changed")).text, /recovery key of your account .* was used/);
     other.sock.destroy();
   },
+  async "deleting an account frees its address, which gets one last email, and takes back the links"() {
+    const user = await signUp(), token = await resetLink(user.username, user.email);
+    assert.equal((await post("/delete", { secret: secretOf(PASSWORD) }, { Cookie: user.cookie })).status, 204);
+    const last = await mailbox.next(user.email, "was deleted");
+    assert.match(last.text, /can't be undone/); assert.ok(!last.text.includes(user.username) && !last.text.includes("deleted-"));
+    await refused(post("/reset/start", { token }), 410, "bad_link");
+    const next = await signUp(undefined, { email: user.email });
+    assert.equal((await emailOf(next.cookie)).email, user.email);
+  },
   async "an owner whom strangers locked out gets in with a link, and the link without the password gives nothing"() {
     const { username, email } = await signUp();
     await lockOut(username);
@@ -1144,6 +1205,26 @@ const googleTests = {
     const now = cookieOf(await logIn(username));
     assert.deepEqual(await waysOf(now), { email: person.email, asked: "", password: true, logins: ["google"] });
     assert.equal((await post("/disconnect", { provider: "google", secret: secretOf(PASSWORD) }, { Cookie: now })).status, 204);
+  },
+  async "someone without a password deletes their account by logging in with Google once more"() {
+    const person = newPerson(), { cookie } = await through(person), username = newName(), Cookie = cookieOf(await join(cookie, { username }));
+    const visit = (at) => at.cookie;
+    await refused(post("/delete", {}, { Cookie }), 410, "bad_visit");
+    await refused(post("/delete", { secret: "" }, { Cookie }), 401, "wrong_login");
+    await refused((await through(newPerson(), {}, Cookie, { delete: true })).answer, 409, "other_login");
+    // Coming back proves who they are, and deletes nothing yet.
+    const back = await through(person, {}, Cookie, { delete: true });
+    assert.equal((await back.answer.json()).stage, "proved");
+    assert.equal((await me(Cookie)).status, 200);
+    // It counts for their own account only.
+    const ben = await signUp();
+    await refused(post("/delete", {}, { Cookie: `${ben.cookie}; ${visit(back).split("; ").at(-1)}` }), 410, "bad_visit");
+    await refused(post("/login/google", { delete: true }, { Cookie: ben.cookie }), 400, "bad_request");
+    await refused(post("/login/google", { delete: true }), 401, "not_logged_in");
+    assert.equal((await post("/delete", {}, { Cookie: visit(back) })).status, 204);
+    assert.equal((await me(Cookie)).status, 401);
+    // Google knows them, and we don't any more.
+    assert.equal((await (await through(person)).answer.json()).stage, "new");
   },
   async "only the browser that began gets in, once, with the right state"() {
     const person = newPerson(), a = await go(), b = await go(), back = google.agree(a.url, person);

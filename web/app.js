@@ -1,8 +1,9 @@
 // The page: draws what `Chat` knows and passes on what the person does.
 // Text from people only ever goes in through `textContent`.
 import { Chat } from "/chat.js";
-import { BadServer, MIN_PASSWORD, forget, prepare, tidy } from "/keys.js";
-import { Refused, addresses, arrive, askForLink, changeEmail, changePassword, changeRecovery, checkReset, confirmAgain, confirmEmail, disconnect, logIn, offers, openDevice, recover, reset, signUp, signUpFrom, wayTo } from "/account.js";
+import { BadServer, forget, prepare, tidy } from "/keys.js";
+import { MIN_PASSWORD, lengthOf, prepareList, problemWith } from "/passwords.js";
+import { Refused, addresses, arrive, askForLink, changeEmail, changePassword, changeRecovery, checkReset, confirmAgain, confirmEmail, deleteAccount, disconnect, endOtherSessions, endSession, logIn, offers, openDevice, recover, reset, sessions, signUp, signUpFrom, wayTo, wayToProve } from "/account.js";
 
 const $ = (id) => document.getElementById(id);
 const MAX_BODY = 4096;
@@ -34,6 +35,8 @@ const PROBLEMS = {
   username_taken: "That username is taken. Choose another.",
   bad_username: "Use 3 to 32 letters, digits or underscores for the username.",
   short_password: `Use at least ${MIN_PASSWORD} characters for the password. ${WORDS}`,
+  common_password: `That password is one of the first that others would try. Choose another. ${WORDS}`,
+  other_login: "That Google account isn’t the one that logs in here. Nothing was deleted.",
   bad_recovery_key: "A recovery key has 8 groups of 4 letters and digits. Check that you have all of it.",
   wrong_recovery: "That username and recovery key don’t match.",
   too_many_attempts: "Too many attempts. Wait a minute, then try again.",
@@ -75,6 +78,7 @@ function showDoor(unsent = 0) {
   $("body").value = $("email-now").textContent = "";
   $("settings").close();
   $("recovery").close();
+  $("sessions").replaceChildren();
   $("app").hidden = true;
   $("door").hidden = false;
   $("door").classList.remove("confirming");
@@ -87,6 +91,7 @@ function showDoor(unsent = 0) {
   }
   // So that nobody waits for it after typing a password. If it fails now, it is tried again then.
   prepare().catch(() => {});
+  prepareList().catch(() => {});
   $("account-error").textContent = unsent ? `You were logged out before ${unsent === 1 ? "a message was" : `${unsent} messages were`} sent. Log in as ${name} in this tab to send ${unsent === 1 ? "it" : "them"}.` : "";
   if (!$("link").open) $("username").focus();
 }
@@ -127,7 +132,7 @@ async function showAsked() {
   const none = asked === "";
   $("inbox-title").textContent = none ? "Add your email address" : "Check your inbox";
   $("inbox-text").textContent = none ? "Every account needs one now, so that you can get back in if you forget your password. We send a link there to confirm it. Nobody else sees your address."
-    : `We sent an email to ${asked ?? "you"}. Open the link in it to confirm your address, and you can start. No email? Check the spam folder.`;
+    : `We sent an email to ${asked ?? "you"}. Open the link in it to confirm your address, and you can start. No email? Check the spam folder. An account that stays unconfirmed for 7 days is deleted.`;
   $("inbox-again").hidden = $("inbox-other").hidden = none;
   $("inbox-new").hidden = !none;
 }
@@ -172,6 +177,24 @@ $("inbox-logout").onclick = () => atInbox(async () => {
   showDoor();
 });
 
+/** Says under a field for a new password what is still missing, while it is typed. Any character will do. */
+const hints = [["password", "password-hint", () => $("username").value], ["new-password", "new-hint", () => chat?.me], ["link-password", "link-hint", () => $("link-name").value]].map(([id, hint, whose]) => {
+  const draw = () => {
+    const password = $(id).value, n = lengthOf(password), why = problemWith(password, whose()), left = MIN_PASSWORD - n;
+    $(hint).textContent = !n ? `At least ${MIN_PASSWORD} characters, and any will do. ${WORDS}`
+      : why === "short_password" ? `${left} more ${left === 1 ? "character" : "characters"}.`
+      : why ? "Too easy to guess. Choose another."
+      : "Long enough.";
+    $(hint).classList.toggle("good", n > 0 && !why);
+  };
+  $(id).addEventListener("input", draw);
+  // The fields are empty only after this event.
+  $(id).form.addEventListener("reset", () => setTimeout(draw));
+  return draw;
+});
+const drawHints = () => { for (const draw of hints) draw(); };
+$("username").addEventListener("input", drawHints);
+
 const asksAddress = () => mails && (doing === "register" || (doing === "join" && !comer.confirmed));
 
 /** Lets people see the password they type. It is covered again when the form is sent or cleared. */
@@ -207,11 +230,12 @@ function setDoing(what) {
   $("password").autocomplete = login ? "current-password" : "new-password";
   $("password-label").hidden = $("password").parentElement.hidden = mail || join;
   $("password").required = !mail && !join;
-  $("hint").textContent = recovering ? `Use at least ${MIN_PASSWORD} characters for the new password. ${WORDS}`
-    : mail ? "If this account has a confirmed email address, we send a link there. It works once and for 30 minutes."
+  $("hint").textContent = mail ? "If this account has a confirmed email address, we send a link there. It works once and for 30 minutes."
     : join ? `${comer.confirmed ? `Google says you are ${comer.email}. ` : ""}Choose a username of 3 to 32 letters, digits or underscores. It is the name others see. You log in with Google, and can add a password later.`
-    : `Use 3 to 32 letters, digits or underscores for the name, and at least ${MIN_PASSWORD} characters for the password. ${WORDS}`;
-  $("hint").hidden = login;
+    : "3 to 32 letters, digits or underscores. It is the name others see.";
+  $("hint").hidden = login || recovering;
+  $("password-hint").hidden = login || mail || join;
+  drawHints();
   for (const e of document.querySelectorAll(".recovering")) e.hidden = !recovering;
   for (const e of document.querySelectorAll(".joining")) e.hidden = !asksAddress();
   $("recovery-key").required = recovering;
@@ -274,6 +298,7 @@ async function comeBack() {
   try {
     const answer = await arrive();
     if (answer.username) { $("settings").close(); return enter(answer); }
+    if (answer.stage === "proved") { await showWays(); return askToDelete(true); }
     if (answer.stage === "connected") { await showWays(); return say("settings-done", "Google is connected. You can log in with it from now on."); }
     comer = answer;
     setDoing("join");
@@ -349,7 +374,6 @@ async function follow({ what, token }) {
     };
   } else {
     show("Set a new password", "Checking the link…");
-    $("link-hint").textContent = `Use at least ${MIN_PASSWORD} characters. ${WORDS} You also get a new recovery key, and are logged out everywhere else.`;
     act = async () => {
       const user = await reset(token, $("link-password").value, showRecoveryKey);
       if (!user) return;
@@ -379,9 +403,24 @@ async function follow({ what, token }) {
 $("link-close").onclick = () => $("link").close();
 $("link").onclose = () => $("follow").reset();
 
-/** Shows a new recovery key. Answers true once the person has shown that they have it, false if they give up. */
-function showRecoveryKey(key) {
-  $("recovery-text").replaceChildren(...key.split("-").map((group) => el("span", {}, group)));
+/** Hands a new recovery key to the person. Answers true once they have shown that they have it, false if they
+    give up. It is covered at first, for whoever is looked at while they sign up. */
+function showRecoveryKey(key, username) {
+  let seen = false;
+  const draw = () => {
+    $("recovery-text").replaceChildren(...key.split("-").map((group) => el("span", {}, seen ? group : "••••")));
+    $("recovery-text").ariaHidden = String(!seen);
+    $("recovery-show").textContent = seen ? "Hide the key" : "Show the key";
+  };
+  draw();
+  $("recovery-show").onclick = () => { seen = !seen; draw(); };
+  $("save-file").onclick = () => {
+    const words = `Blood chat, ${location.origin}\nUsername: ${username}\nRecovery key: ${key}\n\nWhoever has this key can get into the account. Keep it where nobody else looks.\n`;
+    const url = URL.createObjectURL(new Blob([words], { type: "text/plain" }));
+    el("a", { href: url, download: `blood-chat-recovery-key-${username}.txt` }).click();
+    // The browser has taken it by then.
+    setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  };
   $("recovery-error").textContent = "";
   $("copy").textContent = "Copy the key";
   $("copy").onclick = () => navigator.clipboard.writeText(key).then(() => { $("copy").textContent = "Copied"; }, () => { $("copy").textContent = "Couldn’t copy. Write it down instead."; });
@@ -396,6 +435,7 @@ function showRecoveryKey(key) {
     $("recovery").onclose = () => {
       $("saved").reset();
       $("recovery-text").replaceChildren();
+      $("copy").onclick = $("save-file").onclick = $("recovery-show").onclick = null;
       answer(has);
     };
     $("recovery").showModal();
@@ -405,9 +445,13 @@ $("recovery-cancel").onclick = () => $("recovery").close();
 
 // Your account.
 
-$("settings-open").onclick = () => { $("settings").showModal(); showWays(); };
+$("settings-open").onclick = () => { $("settings").showModal(); $("settings").scrollTop = 0; showWays(); showSessions(); };
 $("settings-close").onclick = () => $("settings").close();
-$("settings").onclose = () => { $("change").reset(); $("settings-error").textContent = $("settings-done").textContent = ""; };
+$("settings").onclose = () => {
+  $("change").reset();
+  keepAccount();
+  for (const id of ["settings-error", "settings-done", "sessions-error", "sessions-done"]) $(id).textContent = "";
+};
 
 $("change").onsubmit = async (e) => {
   e.preventDefault();
@@ -466,6 +510,79 @@ async function showWays() {
   $("email-now").textContent = `Your email address is ${email}. You can log in with it, and set a new password if you forget yours.`;
 }
 
+/** When a session was used. The server notes that once an hour, so the time of day would promise too much. */
+const dayWords = (at) => (dayOf(at) === dayOf(Date.now()) ? "today" : dayOf(at) === dayOf(Date.now() - 86_400_000) ? "yesterday" : longDate.format(at));
+
+/** Lists where the account is logged in. */
+async function showSessions() {
+  const here = chat, all = await sessions();
+  if (here !== chat) return;
+  if (!all) { $("sessions-error").textContent = PROBLEMS.offline; return; }
+  $("sessions").replaceChildren(...all.map((s) => {
+    const name = s.browser || "A browser we don’t know";
+    const about = [s.current ? "This browser" : `Last used ${dayWords(s.last_used)}`, s.address && `from ${s.address}`, `logged in ${dayWords(s.first_used)}`].filter(Boolean).join(", ");
+    const row = el("li", {}, el("strong", {}, name), el("span", { className: "about" }, about));
+    if (!s.current) row.append(el("button", { type: "button", className: "plain", ariaLabel: `Log out ${name}, last used ${dayWords(s.last_used)}`, onclick: () => atSessions(() => endSession(s.id), "It is logged out.") }, "Log out"));
+    return row;
+  }));
+  $("end-others").hidden = all.length < 2;
+}
+
+/** Ends sessions, and shows what is left. */
+async function atSessions(work, words) {
+  const buttons = $("sessions").parentElement.querySelectorAll("button");
+  $("sessions-error").textContent = $("sessions-done").textContent = "";
+  for (const b of buttons) b.disabled = true;
+  try { await work(); await showSessions(); $("sessions-done").textContent = words; }
+  catch (e) { $("sessions-error").textContent = problem(e); }
+  finally { for (const b of buttons) b.disabled = false; }
+}
+$("end-others").onclick = () => atSessions(endOtherSessions, "You are logged out everywhere else.");
+
+/** Asks one last time. `proved` is for someone without a password, who has just come back from Google. */
+function askToDelete(proved) {
+  $("delete-start").hidden = true;
+  $("delete").hidden = false;
+  $("delete-error").textContent = "";
+  $("delete-secret").hidden = $("delete-password").disabled = proved;
+  $("delete-proved").hidden = !proved;
+  $("delete-cancel").scrollIntoView({ block: "nearest" });
+  (proved ? $("delete-cancel") : $("delete-password")).focus();
+}
+function keepAccount() {
+  $("delete").reset();
+  $("delete").hidden = true;
+  $("delete-start").hidden = false;
+  $("delete-error").textContent = "";
+}
+$("delete-cancel").onclick = () => { keepAccount(); $("delete-start").focus(); };
+$("delete-start").onclick = async () => {
+  if (!$("with-password").hidden) return askToDelete(false);
+  $("delete-start").disabled = true;
+  $("delete-error").textContent = "";
+  try { location.assign(await wayToProve("google")); } catch (e) { $("delete-error").textContent = problem(e); } finally { $("delete-start").disabled = false; }
+};
+$("delete").onsubmit = async (e) => {
+  e.preventDefault();
+  const leaving = chat, proved = $("delete-password").disabled;
+  $("delete-now").disabled = true;
+  $("delete-error").textContent = "";
+  try {
+    await deleteAccount(leaving.me, proved ? null : $("delete-password").value);
+    leaving.forget();
+    await forget().catch(() => {});
+    // The server also closes our connection, which may have brought us to the door already.
+    if (chat === leaving) showDoor();
+    $("account-error").textContent = "";
+    $("account").reset();
+    $("account-done").textContent = "Your account is deleted.";
+  } catch (e) {
+    $("delete-error").textContent = e.code === "wrong_login" ? "That isn’t your current password." : e.code === "bad_visit" ? "That took too long. Begin again." : problem(e);
+    if (e.code === "bad_visit") { $("delete").hidden = true; $("delete-start").hidden = false; }
+    $("delete-error").scrollIntoView({ block: "nearest" });
+  } finally { $("delete-now").disabled = false; }
+};
+
 /** Another device, or a link in an email, changed a way into the account. */
 function changedElsewhere(what) {
   if (what === "email" || what === "login") showWays();
@@ -498,20 +615,26 @@ function notify(text, ms = 6000) {
 
 // Choosing a conversation. The address holds the name, so Back and Reload work.
 
+/** What the server calls whoever deleted their account. No username has a hyphen. */
+const isGone = (name) => /^deleted-[0-9]+$/.test(name);
+const nameFor = (name) => (isGone(name) ? "Deleted account" : name);
+
 function openFromAddress() {
   if (!chat) return;
   if (open) drafts.set(open, $("body").value);
   const name = location.hash.slice(1);
-  open = /^[a-z0-9_]{3,32}$/.test(name) ? name : null;
+  open = /^[a-z0-9_]{3,32}$/.test(name) || isGone(name) ? name : null;
   shown = SHOWN;
   $("app").classList.toggle("in-talk", open !== null);
-  $("peer").textContent = open ?? "";
+  $("peer").textContent = nameFor(open ?? "");
+  $("composer").hidden = !open || isGone(open);
+  $("gone").hidden = !open || !isGone(open);
   $("messages").replaceChildren();
   $("body").value = drafts.get(open) ?? "";
   fitComposer();
   draw();
   $("scroll").scrollTop = $("scroll").scrollHeight;
-  if (open && matchMedia("(pointer: fine)").matches) $("body").focus();
+  if (open && !isGone(open) && matchMedia("(pointer: fine)").matches) $("body").focus();
 }
 
 addEventListener("hashchange", () => {
@@ -590,7 +713,7 @@ function drawTalks() {
     const last = chat.talks.get(peer).at(-1);
     const n = chat.unread(peer);
     unread += n;
-    const name = el("strong", {}, peer);
+    const name = el("strong", {}, nameFor(peer));
     if (chat.online.get(peer)) name.append(el("span", { className: "online" }, el("span", { className: "sr" }, " (online)")));
     const link = el("a", { href: `#${peer}` },
       name,
@@ -614,7 +737,7 @@ function drawMessages() {
   const atEnd = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 60;
   $("earlier").hidden = all.length <= shown;
   $("empty").hidden = all.length > 0 || !chat.live;
-  $("empty").textContent = `Nothing here yet. Write the first message to ${open}.`;
+  $("empty").textContent = isGone(open) ? "Nothing here." : `Nothing here yet. Write the first message to ${open}.`;
 
   // Elements stay with their message, so an outline can fill in and a screen reader hears only news.
   const read = all.findLast((m) => m.mine && m.id <= (chat.readByPeer.get(open) ?? 0));
@@ -626,7 +749,7 @@ function drawMessages() {
     const newDay = !before || dayOf(before.at) !== dayOf(m.at);
     m.el.className = [m.mine ? "out" : "in", !m.id && !m.failed && "waiting", m.failed && "failed", starts && "starts", ends && "ends"].filter(Boolean).join(" ");
     m.el.querySelector(".day").textContent = newDay ? longDay(m.at) : "";
-    m.el.querySelector(".sr").textContent = starts ? (m.mine ? "You: " : `${open}: `) : "";
+    m.el.querySelector(".sr").textContent = starts ? (m.mine ? "You: " : `${nameFor(open)}: `) : "";
     m.el.querySelector(".note").textContent = note(m, ends, m === read);
     if ($("messages").children[i] !== m.el) $("messages").insertBefore(m.el, $("messages").children[i] ?? null);
   });
@@ -665,6 +788,7 @@ $("earlier").onclick = () => {
 
 const clock = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
 const day = new Intl.DateTimeFormat(undefined, { weekday: "long", day: "numeric", month: "long" });
+const longDate = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "long", year: "numeric" });
 const shortDay = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short" });
 
 function dayOf(at) { return new Date(at).toDateString(); }

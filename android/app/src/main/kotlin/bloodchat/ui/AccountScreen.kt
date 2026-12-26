@@ -55,6 +55,7 @@ fun AccountScreen(name: String, model: AccountModel, back: () -> Unit) {
                         Spacer(Modifier.height(18.dp))
                         Field(stringResource(R.string.new_password), model.new, hidden = true, enabled = !model.busy,
                             options = KeyboardOptions(imeAction = ImeAction.Go), done = model::changePassword, holds = ContentType.NewPassword)
+                        PasswordHint(model.new.written, name)
                         Problem(model.error?.let { stringResource(it) }, Modifier.padding(top = 14.dp))
                         Solid(stringResource(R.string.save_new_password), model::changePassword, Modifier.padding(top = 20.dp, bottom = 24.dp), busy = model.busy)
                     }
