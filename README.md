@@ -43,7 +43,13 @@ They are environment variables.
 
 ## Putting it online
 
-The server speaks plain HTTP to its own machine. A proxy in front of it does the TLS. `deploy/` has files for systemd and for two proxies, Caddy and nginx. Put your own address in the ones you use. This is the way with Caddy:
+The server speaks plain HTTP to its own machine. A proxy in front of it does the TLS. `deploy/` has files for systemd and for two proxies, Caddy and nginx. The ones for systemd and Caddy have the address of our own server, `bloodchat.app`: put yours there instead. Try the machine first. This says whether its processor and system can run the program, and whether port 465 is open for email:
+
+```sh
+ssh root@ADDRESS sh -s < deploy/check-server.sh
+```
+
+This is the way with Caddy:
 
 ```sh
 sudo install -D blood_chat /opt/blood-chat/blood_chat
@@ -57,6 +63,7 @@ sudo cp deploy/Caddyfile /etc/caddy/Caddyfile && sudo systemctl reload caddy
 - **The proxy has to add the client's address at the end of `X-Forwarded-For`.** Both files do this. The limits on logins and new accounts count by it. Without it, everyone shares one limit.
 - **Logs** go to standard error, one line for each problem: `journalctl -u blood-chat`. Lines that start with `security:` tell of wrong passwords and recovery keys, limits that were reached, requests from other sites, new, changed and recovered accounts, used links, connected services, sessions ended from elsewhere, and deleted accounts. They hold usernames and addresses, never a password. More than 60 a minute are left out and counted. An ordinary login isn't logged.
 - **Is it up?** `GET /healthz` answers `ok`.
+- **To take no new accounts,** take the `#` away from `respond @signup` in the `Caddyfile` and reload Caddy. Everyone who has an account goes on as before. The page still offers to sign up, and then says that something went wrong.
 
 ### Email
 
