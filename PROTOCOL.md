@@ -20,6 +20,7 @@ Bodies are JSON and need `Content-Type: application/json`. Bytes are written as 
 | `POST /logout` | none | 204, clears the cookie |
 | `GET /me` | none | 200, `{"id","username","must_confirm"}` |
 | `GET /email` | none, but a session | 200, `{"email","asked","password","logins"}`: the confirmed address, and one that waits to be confirmed. Each can be `""`. Then whether the account has a password, and the services it is connected to |
+| `POST /person` | `{"username"}`, and a session | 200, `{"username"}`: someone has this name. Otherwise a 404 `no_such_user`. Ask before opening a conversation with someone new |
 | `GET /sessions` | none, but a session | 200, `{"sessions":[{"id","browser","address","first_used","last_used","current"}]}`: see "Sessions" |
 | `POST /sessions/end` | `{"id"}`, and a session | 204. That session of the same person ends. An unknown `id` changes nothing |
 | `POST /sessions/end-others` | `{}`, and a session | 204. Every other session of the same person ends |
@@ -54,7 +55,7 @@ These need the token of a link from an email. "Email" says more:
 - A client that reconnects with a stored cookie should ask `GET /me` first whether it is still the same person: another tab may have changed the cookie.
 - A username is 3 to 32 letters, digits or underscores. Case is ignored, and the server always answers in lowercase.
 - `/login/start` answers for a name or an address nobody has too, with a salt that stays the same. `/register` does say whether a name is taken.
-- Failures are `{"code","message"}`: 400 `bad_request`, 401 `wrong_login`, `wrong_recovery` or `not_logged_in`, 403 `bad_origin` or `email_unconfirmed`, 404 `no_email`, 409 `username_taken`, `email_taken`, `address_in_use`, `connected_already` or `other_login`, 410 `bad_link`, `bad_visit` or `visit_failed`, 415 `not_json`, 422 `bad_username`, `email_required`, `bad_email` or `bad_keys`, 429 `too_many_attempts` or `too_many_emails` with `Retry-After` in seconds, 500 `server_error`, 503 `busy`.
+- Failures are `{"code","message"}`: 400 `bad_request`, 401 `wrong_login`, `wrong_recovery` or `not_logged_in`, 403 `bad_origin` or `email_unconfirmed`, 404 `no_email` or `no_such_user`, 409 `username_taken`, `email_taken`, `address_in_use`, `connected_already` or `other_login`, 410 `bad_link`, `bad_visit` or `visit_failed`, 415 `not_json`, 422 `bad_username`, `email_required`, `bad_email` or `bad_keys`, 429 `too_many_attempts` or `too_many_emails` with `Retry-After` in seconds, 500 `server_error`, 503 `busy`.
 - Requests are limited for each client address, and new accounts more strictly. Every request with a `secret` counts as a guess, and guesses are limited for each name as well. Those from a running session of that name, or with its `device` cookie, count apart from everyone else's. Guesses at a recovery key count for each address only. A server behind a proxy takes the address from the end of `X-Forwarded-For`, which the proxy adds. For IPv6 the first 64 bits count, and the first 48 for new accounts. Opening chat connections is limited for each person.
 
 ### Sessions

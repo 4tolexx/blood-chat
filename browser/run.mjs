@@ -505,19 +505,33 @@ const chatChecks = [
     assert.equal(await ada.eval("document.getElementById('body').value.length"), 1400);
     await ada.eval("document.getElementById('body').value = ''; document.getElementById('body').oninput()");
   }],
-  ["writing to someone who doesn't exist says so", async () => {
+  ["no conversation opens with someone who doesn't exist", async () => {
     await ada.type("#find-name", "nobody_here");
     await ada.enter();
-    await ada.until("the conversation", "document.getElementById('peer').textContent === 'nobody_here'");
-    await ada.say("Hello?");
-    await ada.until("the reason", "document.querySelector('.failed .note')?.textContent === 'Not sent. Nobody here is called nobody_here.'");
-    await ada.eval("history.back()");
+    await ada.error("find-error", "Nobody here is called nobody_here.");
+    assert.deepEqual([await ada.text("#peer"), await ada.eval("location.hash")], ["ben", "#ben"], "the conversation that was open is gone");
+    assert.equal(await ada.eval("document.getElementById('find-name').value"), "nobody_here", "a typing mistake can't be corrected");
+    await ada.shot("nobody");
+    await ada.type("#find-name", "2");
+    assert.equal(await ada.text("#find-error"), "", "the answer about another name stayed");
+    await ada.eval("document.getElementById('find-name').value = ''");
+    // The same for a name in the address.
+    await ada.eval("location.hash = 'nobody_here'");
+    await ada.error("find-error", "Nobody here is called nobody_here.");
+    assert.deepEqual([await ada.text("#peer"), await ada.eval("location.hash"), await ada.visible("#composer")], ["", "", false]);
+    await ada.eval("location.hash = 'ben'");
     await ada.until("the way back", "document.getElementById('peer').textContent === 'ben'");
+    assert.equal(await ada.text("#find-error"), "");
   }],
   ["a message written while the server is down arrives once, after it returns", async () => {
     await stopServer("SIGKILL");
     await ada.until("the notice", "document.getElementById('status').textContent.startsWith('Not connected')");
     assert.equal(await ada.text("#peer-status"), "", "still claims to know who is online");
+    await ada.type("#find-name", "cara");
+    await ada.enter();
+    await ada.error("find-error", "Can’t reach the server");
+    assert.equal(await ada.text("#peer"), "ben");
+    await ada.eval("document.getElementById('find-name').value = ''; document.getElementById('body').focus()");
     await ada.say("I can bring cheese too.");
     await ada.until("an outline", "document.querySelectorAll('#messages .waiting').length === 1");
     await sleep(shots ? 500 : 0);

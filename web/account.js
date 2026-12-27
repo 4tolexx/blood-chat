@@ -206,6 +206,9 @@ export const sessions = () => fetch("/sessions").then((r) => (r.ok ? r.json() : 
 export const endSession = (id) => ask("/sessions/end", { id });
 export const endOtherSessions = () => ask("/sessions/end-others", {});
 
+/** Whether anyone here has this name. */
+export const isPerson = (name) => ask("/person", { username: clean(name) }).then(() => true, (e) => { if (e.code === "no_such_user") return false; throw e; });
+
 /** The address of a service to log in at once more, for someone who has no password to delete their account with. */
 export const wayToProve = async (service) => (await ask(`/login/${service}`, { delete: true })).url;
 

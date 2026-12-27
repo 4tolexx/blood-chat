@@ -681,6 +681,24 @@ const tests = {
     await kept.deliver(username, "still here");
     kept.sock.destroy();
   },
+  async "whoever is logged in can ask whether someone has a name"() {
+    const { username, cookie } = await signUp(), other = await signUp();
+    const about = (name, headers = { Cookie: cookie }) => post("/person", { username: name }, headers);
+    for (const name of [other.username, other.username.toUpperCase(), username]) {
+      const r = await about(name);
+      assert.equal(r.status, 200); assert.equal(r.headers.get("cache-control"), "no-store");
+      assert.deepEqual(await r.json(), { username: name.toLowerCase() });
+    }
+    for (const name of [newName(), "not a name", "", "deleted-1"]) await refused(about(name), 404, "no_such_user");
+    await refused(about(other.username, {}), 401, "not_logged_in");
+    await refused(about(other.username, { Cookie: cookie, Origin: "https://evil.example" }), 403, "bad_origin");
+    await refused(post("/person", {}, { Cookie: cookie }), 400, "bad_request");
+    // An address of its own, so that the other tests keep theirs.
+    const from = { Cookie: cookie, "X-Forwarded-For": "2001:db8:77::1" };
+    const codes = [];
+    for (let i = 0; i < 60; i++) codes.push((await about(other.username, from)).status);
+    assert.ok(codes.includes(429), "names can be tried without a limit");
+  },
   async "the list of sessions says where each one is, and any of them can be ended"() {
     const ada = await signUp(), ben = await signUp(), chrome = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36";
     const list = async (cookie) => { const r = await fetch(`${base}/sessions`, { headers: { Cookie: cookie } }); assert.equal(r.status, 200); assert.equal(r.headers.get("cache-control"), "no-store"); return (await r.json()).sessions; };

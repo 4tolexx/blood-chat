@@ -3,7 +3,7 @@
 import { Chat } from "/chat.js";
 import { BadServer, forget, prepare, tidy } from "/keys.js";
 import { MIN_PASSWORD, lengthOf, prepareList, problemWith } from "/passwords.js";
-import { Refused, addresses, arrive, askForLink, changeEmail, changePassword, changeRecovery, checkReset, confirmAgain, confirmEmail, deleteAccount, deleteByLink, disconnect, endOtherSessions, endSession, logIn, offers, openDevice, recover, reset, sessions, signUp, signUpFrom, wayTo, wayToProve } from "/account.js";
+import { Refused, addresses, arrive, askForLink, changeEmail, changePassword, changeRecovery, checkReset, confirmAgain, confirmEmail, deleteAccount, deleteByLink, disconnect, endOtherSessions, endSession, isPerson, logIn, offers, openDevice, recover, reset, sessions, signUp, signUpFrom, wayTo, wayToProve } from "/account.js";
 
 const $ = (id) => document.getElementById(id);
 const MAX_BODY = 4096;
@@ -28,6 +28,8 @@ let confirming = null;
 /** Something to tell the person for a few seconds. */
 let notice = "";
 const drafts = new Map();
+/** Names that the server says someone has. */
+const found = new Set();
 
 const WORDS = "A few unrelated words are easy to remember.";
 const PROBLEMS = {
@@ -71,6 +73,9 @@ function showDoor(unsent = 0) {
   confirming = null;
   notice = "";
   drafts.clear();
+  found.clear();
+  $("find").reset();
+  $("find-error").textContent = "";
   history.replaceState(null, "", location.pathname);
   document.title = "Blood chat";
   $("messages").replaceChildren();
@@ -638,8 +643,19 @@ function notify(text, ms = 6000) {
 const isGone = (name) => /^deleted-[0-9]+$/.test(name);
 const nameFor = (name) => (isGone(name) ? "Deleted account" : name);
 
+const nobody = (name) => `Nobody here is called ${name}.`;
+
+/** Whether someone has this name. The server is asked only about people we have no conversation with. */
+async function exists(name) {
+  if (found.has(name) || chat.talks.get(name)?.length) return true;
+  const there = await isPerson(name);
+  if (there) found.add(name);
+  return there;
+}
+
 function openFromAddress() {
   if (!chat) return;
+  $("find-error").textContent = "";
   if (open) drafts.set(open, $("body").value);
   const name = location.hash.slice(1);
   open = /^[a-z0-9_]{3,32}$/.test(name) || isGone(name) ? name : null;
@@ -654,6 +670,21 @@ function openFromAddress() {
   draw();
   $("scroll").scrollTop = $("scroll").scrollHeight;
   if (open && !isGone(open) && matchMedia("(pointer: fine)").matches) $("body").focus();
+  if (open && !isGone(open)) leaveIfNobody(open);
+}
+
+/** The address can hold any name. The conversation opens at once, because it nearly always is a real one, as
+    after a reload, and closes again if nobody has the name. */
+async function leaveIfNobody(name) {
+  const here = chat;
+  // Without an answer it stays open: the server still refuses a message to nobody.
+  const there = await exists(name).catch(() => true);
+  if (there || chat !== here || open !== name) return;
+  drafts.delete(name);
+  $("body").value = "";
+  history.replaceState(null, "", location.pathname);
+  openFromAddress();
+  $("find-error").textContent = nobody(name);
 }
 
 addEventListener("hashchange", () => {
@@ -662,15 +693,25 @@ addEventListener("hashchange", () => {
   else openFromAddress();
 });
 
-$("find").onsubmit = (e) => {
+let finding = false;
+$("find").onsubmit = async (e) => {
   e.preventDefault();
+  if (finding) return;
+  const here = chat;
   const name = $("find-name").value.trim().toLowerCase();
   const good = /^[a-z0-9_]{3,32}$/.test(name);
   $("find-error").textContent = good ? "" : "A username is 3 to 32 letters, digits or underscores.";
   if (!good) return;
+  finding = true;
+  let wrong = "";
+  try { if (!(await exists(name))) wrong = nobody(name); } catch (err) { wrong = problem(err); } finally { finding = false; }
+  if (chat !== here) return;
+  $("find-error").textContent = wrong;
+  if (wrong) return;
   $("find-name").value = "";
   location.hash = name;
 };
+$("find-name").oninput = () => { $("find-error").textContent = ""; };
 
 // Writing.
 

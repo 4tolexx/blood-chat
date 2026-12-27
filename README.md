@@ -85,7 +85,7 @@ Emails wait in the database until they are sent, and are given up after a day. *
 
 ### Logging in with Google
 
-1. At [console.cloud.google.com](https://console.cloud.google.com), make a project and set up its consent screen for "External" users. While it is in testing, only the test users you list there can log in.
+1. At [console.cloud.google.com](https://console.cloud.google.com), make a project and set up its consent screen for "External" users. It can stay in testing: Google asks for no list of test users when a program only wants to know who someone is, as this one does.
 2. Make an OAuth client of the type "Web application". Its redirect URI is your address with `/login/google/back` behind it, exactly: `https://chat.example.com/login/google/back`.
 3. Save the client secret, and let Caddy lead to Google. For nginx, `deploy/nginx.conf` has that part at its end.
 

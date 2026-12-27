@@ -32,6 +32,7 @@ priv const ROUTE_SESSIONS_END: u32 = 27
 priv const ROUTE_SESSIONS_OTHERS: u32 = 28
 priv const ROUTE_DELETE: u32 = 29
 priv const ROUTE_DELETE_CONFIRM: u32 = 30
+priv const ROUTE_PERSON: u32 = 31
 /// Going to another service to log in, and coming back, have the numbers from here on, in the order of `Site.logins`.
 priv const ROUTE_GO: u32 = 40
 priv const ROUTE_BACK: u32 = 70
@@ -227,6 +228,7 @@ pub layer Web(
         b.add(.Post, "/sessions/end-others", ROUTE_SESSIONS_OTHERS, body)?
         b.add(.Post, "/delete", ROUTE_DELETE, body)?
         b.add(.Post, "/delete/confirm", ROUTE_DELETE_CONFIRM, body)?
+        b.add(.Post, "/person", ROUTE_PERSON, body)?
         for i in 0..site.logins.len() {
             b.add(.Post, "/login/${site.logins[i].name}", ROUTE_GO + i.to_u32(), body)?
             b.add(.Get, "/login/${site.logins[i].name}/back", ROUTE_BACK + i.to_u32())?
@@ -455,6 +457,8 @@ priv enum Turndown {
     ConnectedAlready
     /// They logged in there as someone who isn't the owner of the account to delete.
     OtherLogin
+    /// Nobody has the name that was asked about.
+    NoSuchUser
 }
 
 priv enum Answer {
@@ -541,6 +545,7 @@ priv fn respond(
             Turndown.AddressInUse => refuse(409, "address_in_use", "an account has this address; log in to it and connect the service there")
             Turndown.ConnectedAlready => refuse(409, "connected_already", "that login has another account, or this account another login there")
             Turndown.OtherLogin => refuse(409, "other_login", "that login doesn't belong to this account")
+            Turndown.NoSuchUser => refuse(404, blood_chat.protocol.NO_SUCH_USER, "nobody has that name")
             blood_chat.auth.Refusal.BadUsername => refuse(422, "bad_username", "use 3 to 32 letters, digits or underscores")
             blood_chat.auth.Refusal.BadKeys => refuse(422, "bad_keys", "a salt, secret, sealed key or setting is not allowed")
             blood_chat.auth.Refusal.UsernameTaken => refuse(409, "username_taken", "that name is taken")
@@ -889,6 +894,14 @@ priv fn account_request(
     }
 
     let .Some(user) = known else { fail .NotLoggedIn }
+    if route == ROUTE_PERSON {
+        let form = read<NameForm>(text)?
+        admit(gate, .Look, "", address, "")?
+        // The same answer that a message to this name would get.
+        let .Some(name) = blood_chat.auth.clean_username(form.username) else { fail .NoSuchUser }
+        if !blood_chat.store.has_user(name)? { fail .NoSuchUser }
+        return private(http.Response.json(200, NameView { username: name }))
+    }
     let here = place(user.username, known, token, mark)?
     if route == ROUTE_SESSIONS_END || route == ROUTE_SESSIONS_OTHERS {
         // Without the password: it takes nothing away that logging in again doesn't bring back.
