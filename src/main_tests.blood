@@ -8,3 +8,12 @@ test "the port defaults to 3000 and must be a real port" {
         assert (try parse_port(.Some(bad.clone()))) is .Err(_)
     }
 }
+
+test "a switch is on unless it says off" {
+    assert switched_on("SIGNUPS", .None)?
+    assert switched_on("SIGNUPS", .Some("on"))?
+    assert !switched_on("SIGNUPS", .Some("off"))?
+    for bad in ["", "no", "0", "OFF "] {
+        assert (try switched_on("SIGNUPS", .Some(bad.clone()))) is .Err(_)
+    }
+}

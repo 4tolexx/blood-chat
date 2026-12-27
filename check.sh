@@ -21,13 +21,15 @@ blood build
 (client-crypto/build.sh --check && node client-crypto/test.mjs) >"$work/keys" 2>&1 & keys=$!
 node browser/run.mjs chat >"$work/browser" 2>&1 & browser=$!
 node browser/run.mjs email >"$work/browser-email" 2>&1 & browser_email=$!
-# The protocol in three parts, each against a server of its own: chat, a server with email, and one without.
+# The protocol in four parts, each against a server of its own: chat, a server with email, one without, and
+# one that takes no new accounts.
 conformance() {
-  if [ "$1" = email ]; then
+  if [ "$1" = email ] || [ "$1" = closed ]; then
     SMTP_PORT=$(node -e 'const s = require("net").createServer().listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); })')
     GOOGLE_PORT=$(node -e 'const s = require("net").createServer().listen(0, "127.0.0.1", () => { console.log(s.address().port); s.close(); })')
-    node -e 'import("./conformance/google.mjs").then((g) => process.stdout.write(g.SECRET))' >"$work/google-secret"
-    export SMTP_PORT MAIL_FROM=chat@example.com GOOGLE_PORT GOOGLE_ID=us.apps.example GOOGLE_SECRET_FILE="$work/google-secret"
+    node -e 'import("./conformance/google.mjs").then((g) => process.stdout.write(g.SECRET))' >"$work/google-secret-$1"
+    export SMTP_PORT MAIL_FROM=chat@example.com GOOGLE_PORT GOOGLE_ID=us.apps.example GOOGLE_SECRET_FILE="$work/google-secret-$1"
+    if [ "$1" = closed ]; then export SIGNUPS=off; fi
   fi
   PORT=0 DATABASE="$work/$1.db" ./blood_chat >"$work/server-$1" 2>&1 & server=$!
   trap 'kill "$server" 2>/dev/null || :' EXIT
@@ -37,6 +39,7 @@ conformance() {
 (conformance chat chat) >"$work/conformance" 2>&1 & conformance=$!
 (conformance email email) >"$work/conformance-email" 2>&1 & conformance_email=$!
 (conformance none email) >"$work/conformance-none" 2>&1 & conformance_none=$!
+(conformance closed closed) >"$work/conformance-closed" 2>&1 & conformance_closed=$!
 
 failed=0
 wait "$unit" || failed=1
@@ -46,5 +49,6 @@ wait "$browser_email" || failed=1
 wait "$conformance" || failed=1
 wait "$conformance_email" || failed=1
 wait "$conformance_none" || failed=1
-for part in unit keys browser browser-email conformance conformance-email conformance-none server-chat server-email server-none; do echo "== $part"; cat "$work/$part"; done
+wait "$conformance_closed" || failed=1
+for part in unit keys browser browser-email conformance conformance-email conformance-none conformance-closed server-chat server-email server-none server-closed; do echo "== $part"; cat "$work/$part"; done
 exit "$failed"

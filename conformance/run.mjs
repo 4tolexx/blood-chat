@@ -1,6 +1,7 @@
 // Black-box checks against a running server. Needs Node 22 and no packages.
-//   node conformance/run.mjs ws://127.0.0.1:3000/ws [email|chat]
+//   node conformance/run.mjs ws://127.0.0.1:3000/ws [email|chat|closed]
 // The second word runs only what needs email, or only the rest, so that two servers can be checked at once.
+// "closed" is for a server with SIGNUPS=off, and needs email and Google as below.
 // It creates accounts, so point the server at a throwaway DATABASE.
 // With SMTP_PORT it stands in for the email service on that port, and also checks what needs email. Start the
 // server with the same SMTP_PORT, and MAIL_FROM=chat@example.com. Without it those checks are left out.
@@ -903,7 +904,7 @@ const tests = {
 const emailTests = {
   async "an address counts once it is confirmed, and then logs in without showing whose it is"() {
     const email = newAddress(), { username, cookie, password } = await begin(newName(), { email: email.toUpperCase() });
-    assert.deepEqual(await (await fetch(`${base}/ways`)).json(), { email: true, logins: google ? ["google"] : [] });
+    assert.deepEqual(await (await fetch(`${base}/ways`)).json(), { email: true, logins: google ? ["google"] : [], signups: true });
     const settings = async (name) => (await post("/login/start", { username: name })).json();
     const before = await settings(email);
     assert.notEqual(before.salt, password.salt); assert.notEqual(before.salt, password.by_email.salt);
@@ -1362,7 +1363,7 @@ const stuckGoogle = {
 const withoutEmail = {
   async "a server without email says so"() {
     const { cookie, username } = await signUp();
-    assert.deepEqual(await (await fetch(`${base}/ways`)).json(), { email: false, logins: [] });
+    assert.deepEqual(await (await fetch(`${base}/ways`)).json(), { email: false, logins: [], signups: true });
     await refused(setEmail(cookie, newAddress()), 404, "no_email");
     await refused(register(newName(), {}, { email: newAddress() }), 404, "no_email");
     assert.equal((await (await me(cookie)).json()).must_confirm, false);
@@ -1371,8 +1372,25 @@ const withoutEmail = {
     for (const path of ["/reset/start", "/device/open", "/email/confirm"]) await refused(post(path, { token: hex(32) }), 410, "bad_link");
   },
 };
+/** For a server with SIGNUPS=off, which has no accounts. */
+const closed = {
+  async "a closed server takes no new account, however they come"() {
+    assert.deepEqual(await (await fetch(`${base}/ways`)).json(), { email: true, logins: ["google"], signups: false });
+    await refused(post("/register/start", { username: newName() }), 403, "signups_closed");
+    await refused(register(newName()), 403, "signups_closed");
+    const { cookie, answer } = await through(newPerson());
+    await refused(answer, 403, "signups_closed");
+    // That login is over, and there was no other way on.
+    await refused(post("/visit", {}, { Cookie: cookie }), 410, "bad_visit");
+    await refused(join(cookie), 403, "signups_closed");
+  },
+  async "a closed server still answers whoever has an account"() {
+    assert.equal((await post("/login/start", { username: newName() })).status, 200);
+    await refused(logIn(newName()), 401, "wrong_login");
+  },
+};
 const part = process.argv[3];
-({ cookie: session, username: myself } = await signUp());
+if (part !== "closed") ({ cookie: session, username: myself } = await signUp());
 let count = 0, failed = 0;
 async function check(tests, together = false) {
   const all = Object.entries(tests).map(([name, run]) => async () => {
@@ -1384,8 +1402,9 @@ async function check(tests, together = false) {
   if (together) await Promise.all(all.map((run) => run()));
   else for (const run of all) await run();
 }
-if (part !== "email") await check(tests);
-if (part !== "chat") {
+if (part === "closed") await check(closed);
+else if (part !== "email") await check(tests);
+if (part !== "chat" && part !== "closed") {
   if (mailbox) { await check(google ? { ...emailTests, ...googleTests } : emailTests, true); await check(stuckTest); if (google) await check(stuckGoogle); }
   else { console.log("SMTP_PORT isn't set, so what needs email is not checked"); await check(withoutEmail); }
 }

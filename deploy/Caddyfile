@@ -4,11 +4,6 @@ bloodchat.app {
 	encode
 	header Strict-Transport-Security "max-age=31536000"
 
-	# Every way to a new account, with Google too. Take the # away once yours exist, and nobody can make
-	# another. Logging in, recovering and everything else go on as before.
-	@signup path /register /register/* /visit/register
-	#respond @signup `{"code":"signups_closed","message":"this server takes no new accounts"}` 403
-
 	reverse_proxy 127.0.0.1:3000
 }
 

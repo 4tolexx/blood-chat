@@ -33,7 +33,7 @@ priv const ROUTE_SESSIONS_OTHERS: u32 = 28
 priv const ROUTE_DELETE: u32 = 29
 priv const ROUTE_DELETE_CONFIRM: u32 = 30
 priv const ROUTE_PERSON: u32 = 31
-/// Going to another service to log in, and coming back, have the numbers from here on, in the order of `Site.logins`.
+/// Going to another service to log in, and coming back, have the numbers from here on, in the order of `Offers.logins`.
 priv const ROUTE_GO: u32 = 40
 priv const ROUTE_BACK: u32 = 70
 /// The page's files have the numbers from here on, in the order of `pages`.
@@ -56,22 +56,29 @@ priv const MAX_TRACKED: u64 = 10_000
 /// Requests for a link that wait for the next round. More than one second can bring.
 priv const MAX_ASKS: u64 = 1000
 
+/// What this server has for people, besides usernames and passwords.
+pub struct Offers {
+    /// Whether we can send email. If so, everyone needs a confirmed address before they can chat. Without
+    /// it, nobody can add one.
+    pub email: bool = false
+    /// The other services that people can log in with.
+    pub logins: Vec<blood_chat.openid.Provider> = []
+    /// Whether anyone may make an account.
+    pub signups: bool = true
+}
+
 /// Where the app is served, which decides whose requests are trusted.
 pub struct Site {
     priv origins: Vec<str>
     /// Cookies are bound to exactly this site, and marked `Secure`, so browsers send them over HTTPS only.
     priv secure: bool
-    /// Whether we can send email. If so, everyone needs a confirmed address before they can chat. Without
-    /// it, nobody can add one.
-    priv email: bool
-    /// The other services that people can log in with.
-    priv logins: Vec<blood_chat.openid.Provider>
+    priv offers: Offers
 }
 
-pub fn Site.new(origin: Option<str>, port: u16, email: bool, logins: Vec<blood_chat.openid.Provider> = []) -> Site {
+pub fn Site.new(origin: Option<str>, port: u16, move offers: Offers) -> Site {
     match origin {
-        .Some(o) => Site { origins: [o.clone()], secure: o.starts_with("https://"), email, logins: logins.clone() }
-        .None => Site { origins: ["http://127.0.0.1:$port", "http://localhost:$port"], secure: false, email, logins: logins.clone() }
+        .Some(o) => Site { origins: [o.clone()], secure: o.starts_with("https://"), offers }
+        .None => Site { origins: ["http://127.0.0.1:$port", "http://localhost:$port"], secure: false, offers }
     }
 }
 
@@ -82,7 +89,7 @@ pub fn Site.address(s: Site) -> str { s.origins[0].clone() }
 pub fn Site.back_from(s: Site, p: blood_chat.openid.Provider) -> str { "${s.origins[0]}/login/${p.name}/back" }
 
 pub fn Site.login(s: Site, name: str) -> Option<blood_chat.openid.Provider> {
-    for p in s.logins { if p.name == name { return .Some(p.clone()) } }
+    for p in s.offers.logins { if p.name == name { return .Some(p.clone()) } }
     .None
 }
 
@@ -229,9 +236,9 @@ pub layer Web(
         b.add(.Post, "/delete", ROUTE_DELETE, body)?
         b.add(.Post, "/delete/confirm", ROUTE_DELETE_CONFIRM, body)?
         b.add(.Post, "/person", ROUTE_PERSON, body)?
-        for i in 0..site.logins.len() {
-            b.add(.Post, "/login/${site.logins[i].name}", ROUTE_GO + i.to_u32(), body)?
-            b.add(.Get, "/login/${site.logins[i].name}/back", ROUTE_BACK + i.to_u32())?
+        for i in 0..site.offers.logins.len() {
+            b.add(.Post, "/login/${site.offers.logins[i].name}", ROUTE_GO + i.to_u32(), body)?
+            b.add(.Get, "/login/${site.offers.logins[i].name}/back", ROUTE_BACK + i.to_u32())?
         }
         for i in 0..pages.len() { b.add(.Get, pages[i].path, ROUTE_PAGES + i.to_u32())? }
     }
@@ -356,6 +363,7 @@ priv struct ResetView {
 priv struct WaysView {
     email: bool
     logins: Vec<str>
+    signups: bool
 }
 
 /// With a `secret`, it is to connect the service to the account of whoever is logged in. With `delete`, it is
@@ -459,6 +467,8 @@ priv enum Turndown {
     OtherLogin
     /// Nobody has the name that was asked about.
     NoSuchUser
+    /// This server takes no new accounts.
+    SignupsClosed
 }
 
 priv enum Answer {
@@ -505,13 +515,13 @@ priv fn respond(
     let route = req.route_id()
     if route >= ROUTE_PAGES { return .Reply(pages[(route - ROUTE_PAGES).to_u64()].response(req.header("Accept-Encoding"))) }
     if route == ROUTE_HEALTH { return .Reply(http.Response.ok("ok\n")) }
-    if route == ROUTE_WAYS { return .Reply(http.Response.json(200, WaysView { email: site.email, logins: names_of(site) })) }
+    if route == ROUTE_WAYS { return .Reply(http.Response.json(200, WaysView { email: site.offers.email, logins: names_of(site), signups: site.offers.signups })) }
     if route == ROUTE_WS {
         if move upgrade_refusal(req) is .Some(res) { return .Reply(move res) }
     }
     let address = client_address(req.header("X-Forwarded-For"))
     if route >= ROUTE_BACK {
-        let p = site.logins[(route - ROUTE_BACK).to_u64()].clone()
+        let p = site.offers.logins[(route - ROUTE_BACK).to_u64()].clone()
         let now = std.sys.Clock.now()
         if !gate.with_mutex({ mut g => g.allows(.Look, "", address, "", now) }) { return .Reply(too_often()) }
         return .Reply(come_back(site, gate, calls, req, p))
@@ -546,6 +556,7 @@ priv fn respond(
             Turndown.ConnectedAlready => refuse(409, "connected_already", "that login has another account, or this account another login there")
             Turndown.OtherLogin => refuse(409, "other_login", "that login doesn't belong to this account")
             Turndown.NoSuchUser => refuse(404, blood_chat.protocol.NO_SUCH_USER, "nobody has that name")
+            Turndown.SignupsClosed => refuse(403, "signups_closed", "this server takes no new accounts")
             blood_chat.auth.Refusal.BadUsername => refuse(422, "bad_username", "use 3 to 32 letters, digits or underscores")
             blood_chat.auth.Refusal.BadKeys => refuse(422, "bad_keys", "a salt, secret, sealed key or setting is not allowed")
             blood_chat.auth.Refusal.UsernameTaken => refuse(409, "username_taken", "that name is taken")
@@ -597,14 +608,14 @@ priv fn shown(address: str) -> str { if address == "direct" { "" } else { addres
 
 priv fn names_of(site: Site) -> Vec<str> {
     let out: Vec<str> = []
-    for p in site.logins { out.push(p.name.clone()) }
+    for p in site.offers.logins { out.push(p.name.clone()) }
     out
 }
 
 /// The services that the user can log in with.
 priv fn connected(site: Site, user_id: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
     let out: Vec<str> = []
-    for p in site.logins { if blood_chat.store.is_connected(user_id, p.name)? { out.push(p.name.clone()) } }
+    for p in site.offers.logins { if blood_chat.store.is_connected(user_id, p.name)? { out.push(p.name.clone()) } }
     out
 }
 
@@ -633,7 +644,7 @@ priv fn field(pairs: Vec<(str, str)>, name: str) -> str {
 
 /// Whether someone has to confirm an email address before they can chat.
 priv fn must_confirm(site: Site, user_id: i64) -> bool needs { sql.Db } fails { sql.Error } {
-    site.email && blood_chat.store.address_of(user_id)? is .None
+    site.offers.email && blood_chat.store.address_of(user_id)? is .None
 }
 
 /// What the log says about an answer to an account request, or `.None` when it is nothing out of the ordinary.
@@ -714,6 +725,7 @@ priv fn account_request(
     let kind = (req.header("Content-Type") ?? "").split(";")[0].trim()
     if !std.text.eq_ignore_ascii_case(kind, "application/json") { fail .NotJson }
     let route = req.route_id()
+    if !site.offers.signups && (route == ROUTE_REGISTER_START || route == ROUTE_REGISTER || route == ROUTE_VISIT_REGISTER) { fail Turndown.SignupsClosed }
     let mark = cookie(site, req, DEVICE)
     let caller = Caller { token: token.clone(), mark: mark.clone(), user_agent: (req.header("User-Agent") ?? "").clone(), address: shown(address) }
 
@@ -738,7 +750,7 @@ priv fn account_request(
     if route == ROUTE_FORGOT || route == ROUTE_DEVICE {
         let form = read<NameForm>(text)?
         admit(gate, .Look, "", address, "")?
-        if !site.email { fail .NoEmail }
+        if !site.offers.email { fail .NoEmail }
         let kind = if route == ROUTE_FORGOT { blood_chat.store.RESET } else { blood_chat.store.DEVICE }
         let name = blood_chat.auth.clean_name(form.username)
         // The same answer whether anyone has the name or not. The next round finds out.
@@ -773,7 +785,7 @@ priv fn account_request(
 
     if route >= ROUTE_GO && route < ROUTE_BACK {
         let form = read<GoForm>(text)?
-        let p = site.logins[(route - ROUTE_GO).to_u64()].clone()
+        let p = site.offers.logins[(route - ROUTE_GO).to_u64()].clone()
         let purpose: blood_chat.visits.Purpose = .LogIn
         if form.secret is .Some(secret) {
             let .Some(user) = known else { fail .NotLoggedIn }
@@ -841,11 +853,15 @@ priv fn account_request(
                 gate.with_mutex { mut g => g.visits.end(ticket) }
                 fail Turndown.AddressInUse
             }
+            if !site.offers.signups {
+                gate.with_mutex { mut g => g.visits.end(ticket) }
+                fail Turndown.SignupsClosed
+            }
             return private(http.Response.json(200, VisitView { stage: "new", email: person.email.clone(), confirmed: person.owns_email }))
         }
         let form = read<VisitRegisterForm>(text)?
-        if form.email.is_some() && (!site.email || person.owns_email) { fail Turndown.BadRequest }
-        if (form.email ?? "") == "" && site.email && !person.owns_email { fail Turndown.NeedsEmail }
+        if form.email.is_some() && (!site.offers.email || person.owns_email) { fail Turndown.BadRequest }
+        if (form.email ?? "") == "" && site.offers.email && !person.owns_email { fail Turndown.NeedsEmail }
         let origin = blood_chat.store.Origin { provider, subject: person.subject.clone(), address: if person.owns_email { Option<str>.Some(person.email.clone()) } else { Option<str>.None } }
         let opened = blood_chat.auth.register_from(origin, form.username, form.password, form.recovery, form.email) catch {
             // Another browser of the same person was faster.
@@ -861,8 +877,8 @@ priv fn account_request(
         let (status, opened, key) = if route == ROUTE_REGISTER {
             let form = read<RegisterForm>(text)?
             admit(gate, .Signup, "", address, "")?
-            if form.email.is_some() && !site.email { fail .NoEmail }
-            if (form.email ?? "") == "" && site.email { fail .NeedsEmail }
+            if form.email.is_some() && !site.offers.email { fail .NoEmail }
+            if (form.email ?? "") == "" && site.offers.email { fail .NeedsEmail }
             (201u16, blood_chat.auth.register(form.username, form.password, form.recovery, form.email)?, Option<blood_chat.auth.SealedKey>.None)
         } else if route == ROUTE_LOGIN {
             let form = read<SecretForm>(text)?
@@ -930,7 +946,7 @@ priv fn account_request(
             // Asked again, because they may have set a password or disconnected the service meanwhile.
             if purpose != .Delete(user.id) || blood_chat.store.has_password(user.id)? || !belongs_to(provider, person.subject, user.id)? { fail Turndown.BadVisit }
             // At an unlocked screen, that login can be a single click. So it takes a link as well, where we can send one.
-            if site.email && blood_chat.store.address_of(user.id)? is .Some(email) {
+            if site.offers.email && blood_chat.store.address_of(user.id)? is .Some(email) {
                 if !gate.with_mutex({ mut g => g.ask(blood_chat.store.DELETE, user.username) }) { fail Turndown.Busy }
                 gate.with_mutex { mut g => g.visits.end(ticket) }
                 note(gate, "a link to delete the account asked for, ${user.username}, $address")
@@ -962,7 +978,7 @@ priv fn account_request(
         // can't chat yet, so there is nothing to take from them.
         let nothing_yet = form.secret is .None && !blood_chat.store.has_password(user.id)? && blood_chat.store.address_of(user.id)? is .None
         if !nothing_yet { let _ = blood_chat.auth.check_password(user.username, form.secret ?? "")? }
-        if !site.email { fail .NoEmail }
+        if !site.offers.email { fail .NoEmail }
         if blood_chat.auth.clean_email(form.email) is .None { fail blood_chat.auth.Refusal.BadEmail }
         let now = std.sys.Clock.now()
         if !gate.with_mutex({ mut g => counts(mut g.addings, "${user.id}", now) }) { fail .TooManyEmails }
@@ -971,7 +987,7 @@ priv fn account_request(
         return private(http.Response.no_content())
     }
     if route == ROUTE_EMAIL_AGAIN {
-        if !site.email { fail .NoEmail }
+        if !site.offers.email { fail .NoEmail }
         admit(gate, .Look, "", address, "")?
         let now = std.sys.Clock.now()
         if !gate.with_mutex({ mut g => counts(mut g.agains, "${user.id}", now) }) { fail .TooManyEmails }

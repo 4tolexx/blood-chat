@@ -25,6 +25,9 @@ priv const CHECKPOINT_PAGES: u64 = 4000
 /// The environment variable `name` needs a number up to `most`.
 pub struct BadNumber { name: str, given: str, most: u64 }
 
+/// The environment variable `name` is neither on nor off.
+pub struct BadSwitch { name: str, given: str }
+
 /// The settings for email don't fit together.
 pub struct BadMail { why: str }
 
@@ -53,6 +56,14 @@ priv fn number(name: str, text: Option<str>, default: u64, most: u64) -> u64 fai
     let n = std.num.parse_u64(given) ?? std.u64.MAX
     if n > most { fail BadNumber { name: name.clone(), given: given.clone(), most } }
     n
+}
+
+/// Whether the setting `name` is on, which it is without a `text`. A word we don't know is refused, because
+/// someone who meant to switch it off would never notice.
+pub fn switched_on(name: str, text: Option<str>) -> bool fails { BadSwitch } {
+    let .Some(given) = text else { return true }
+    if given != "on" && given != "off" { fail BadSwitch { name: name.clone(), given: given.clone() } }
+    given == "on"
 }
 
 /// The settings for email, or `.None` when `SMTP_PORT` isn't set. The password is in a file, because
@@ -103,14 +114,16 @@ pub fn main() -> u8 {
             let max_mb = number("MAX_DATABASE_MB", std.sys.Env.var("MAX_DATABASE_MB"), DEFAULT_DATABASE_MB, 1_000_000_000)?
             let post = post_from_settings()?
             let logins = logins_from_settings()?
+            let signups = switched_on("SIGNUPS", std.sys.Env.var("SIGNUPS"))?
             let pages = blood_chat.page.load(std.sys.Env.var("WEB") ?? DEFAULT_WEB)?
             provide { sql.sqlite.Open(database, database_options()), http.LiteralLookup, http.ClientFetch(NEARBY) } {
                 blood_chat.store.migrate()?
-                serve(port, std.sys.Env.var("ORIGIN"), database, max_mb.to_i64() * 1_000_000, pages, post, logins, blood_chat.hub.Limits { connections: most })?
+                serve(port, std.sys.Env.var("ORIGIN"), database, max_mb.to_i64() * 1_000_000, pages, post, logins, signups, blood_chat.hub.Limits { connections: most })?
             }
             0
         } catch {
             BadNumber { name, given, most } => complain("$name must be a number from 0 to $most, not \"$given\"")
+            BadSwitch { name, given } => complain("$name must be on or off, not \"$given\"")
             BadMail { why } => complain(why)
             BadLogin { why } => complain(why)
             std.sys.IoError { kind, path } => complain(std.text.show(std.sys.io(kind, path)))
@@ -132,7 +145,7 @@ priv fn complain(why: str) -> u8 needs { std.sys.Stdio } {
 
 /// `origin` is the address people use, such as `https://chat.example.com`. Without it only
 /// loopback addresses are accepted.
-priv fn serve(port: u16, origin: Option<str>, database: str, max_database: i64, pages: Vec<blood_chat.page.File>, post: Option<Post>, logins: Vec<blood_chat.openid.Provider>, limits: blood_chat.hub.Limits)
+priv fn serve(port: u16, origin: Option<str>, database: str, max_database: i64, pages: Vec<blood_chat.page.File>, post: Option<Post>, logins: Vec<blood_chat.openid.Provider>, signups: bool, limits: blood_chat.hub.Limits)
     needs { http.Client, sql.Db, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Signals, std.sys.Stdio, std.tasks.Tasks }
     fails { std.sys.IoError }
 {
@@ -161,7 +174,7 @@ priv fn serve(port: u16, origin: Option<str>, database: str, max_database: i64, 
     defer std.sync.Channel.release(move calls)
     let answers = std.sync.Channel.unbounded<blood_chat.outside.Answer>()
     defer std.sync.Channel.release(move answers)
-    let site = blood_chat.web.Site.new(origin, std.sys.Net.local_port(listener)?, post.is_some(), logins)
+    let site = blood_chat.web.Site.new(origin, std.sys.Net.local_port(listener)?, blood_chat.web.Offers { email: post.is_some(), logins: logins.clone(), signups })
     let sender = if post is .Some(p) { p.sender.clone() } else { "" }
     let office = blood_chat.mail.Office.new(site.address(), sender) catch { err => fail std.sys.io(.Invalid, "rate limits: ${std.text.show(err)}") }
     let gate = Shared.new_mutex(blood_chat.web.Gate.new() catch {

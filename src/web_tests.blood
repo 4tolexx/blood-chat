@@ -3,19 +3,19 @@ namespace blood_chat.web
 priv const SECOND: u64 = 1_000_000_000
 
 priv fn cookie_from(origin: Option<str>) -> str {
-    let res = set_cookie(http.Response.no_content(), Site.new(origin, 3000, false), SESSION, "abc", 60)
+    let res = set_cookie(http.Response.no_content(), Site.new(origin, 3000, Offers {}), SESSION, "abc", 60)
     (res.header("Set-Cookie") ?? "").clone()
 }
 
 test "only the site's own origin is trusted, and a missing one" {
-    let local = Site.new(.None, 3000, false)
+    let local = Site.new(.None, 3000, Offers {})
     assert local.trusts(.None)
     assert local.trusts(.Some("http://127.0.0.1:3000"))
     assert local.trusts(.Some("http://localhost:3000"))
     for bad in ["http://localhost:3001", "https://localhost:3000", "http://evil.example", "null", ""] {
         assert !local.trusts(.Some(bad.clone()))
     }
-    let public = Site.new(.Some("https://chat.example.com"), 3000, false)
+    let public = Site.new(.Some("https://chat.example.com"), 3000, Offers {})
     assert public.trusts(.Some("https://chat.example.com"))
     for bad in ["http://chat.example.com", "https://chat.example.com.evil.example", "http://localhost:3000"] {
         assert !public.trusts(.Some(bad.clone()))

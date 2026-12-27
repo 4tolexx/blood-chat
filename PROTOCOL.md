@@ -14,7 +14,7 @@ Bodies are JSON and need `Content-Type: application/json`. Bytes are written as 
 | `POST /login` | `{"username","secret"}`, the same one | 200, `{"id","username","key_version","sealed_key"}`, sets the cookie. `username` is always the username |
 | `POST /recover/start` | `{"username","secret"}`, the secret of the recovery key | 200, `{"key_version","sealed_key"}` |
 | `POST /recover` | `{"username","secret","password":PASSWORD,"recovery":RECOVERY}`, the secret of the old recovery key | 200, `{"id","username"}`, sets the cookie. Every older session ends |
-| `GET /ways` | none | 200, `{"email","logins"}`. `logins` lists the other services that people can log in with, such as `["google"]`: see "Other services". `email` says whether this server sends email. If so, every account needs a confirmed address. If not, nobody can have one, and what needs email gets a 404 `no_email` |
+| `GET /ways` | none | 200, `{"email","logins","signups"}`. `signups` says whether the server takes new accounts. If not, whatever would make one gets a 403 `signups_closed`. `logins` lists the other services that people can log in with, such as `["google"]`: see "Other services". `email` says whether this server sends email. If so, every account needs a confirmed address. If not, nobody can have one, and what needs email gets a 404 `no_email` |
 | `POST /forgot` | `{"username"}`, a username or an email address | 204. A link for a new password is on its way, if that account has a confirmed address |
 | `POST /device` | the same | 204. The same for a link that lets a browser try the password again |
 | `POST /logout` | none | 204, clears the cookie |
@@ -106,6 +106,7 @@ After `/#visit=`, ask `/visit` until the answer isn't 202 any more:
 - **200**, `{"stage":"connected"}`: the service now logs in to the account that asked.
 - **200**, `{"stage":"proved"}`: they are the owner of the account that they want to delete. Ask one last time, then send `/delete` with `{}`, within the 10 minutes of the visit. If the answer is 202, a link by email is the last step. **409 `other_login`**: that login isn't the one of this account.
 - **410 `visit_failed`**: they said no there, or the service's answer couldn't be believed. **410 `bad_visit`**: it took too long, or this browser never began. Begin again.
+- **403 `signups_closed`**: nobody has this login yet, and the server takes no new accounts.
 - **409 `address_in_use`**: the address belongs to an account that isn't connected to the service. It is never connected by itself. Its owner logs in and connects it. **409 `connected_already`**: that login has another account, or this account another login there.
 
 An account made this way has no password until its owner sets one with a link from `/forgot`. Until then nothing that needs a `secret` works, so a service can't be disconnected while it is the only way in. A new password doesn't disconnect a service.

@@ -38,6 +38,7 @@ They are environment variables.
 | `GOOGLE_PORT` | | The port on this machine that leads to Google: see "Logging in with Google". Without it, the page doesn't offer that |
 | `GOOGLE_ID` | | The client ID from Google |
 | `GOOGLE_SECRET_FILE` | | A file with the client secret. Keep it readable by its owner only |
+| `SIGNUPS` | `on` | `off` takes no new accounts. Everyone who has one goes on as before, and the page says that it isn't open to new people |
 | `MAX_CONNECTIONS` | `10000` | Chat connections in all. Each needs a file descriptor, so `ulimit -n` has to be higher |
 | `MAX_DATABASE_MB` | `10000` | When the database is this large, new messages are refused and the log says so. Everything else goes on. Keep it well below the space on the disk |
 
@@ -63,7 +64,7 @@ sudo cp deploy/Caddyfile /etc/caddy/Caddyfile && sudo systemctl reload caddy
 - **The proxy has to add the client's address at the end of `X-Forwarded-For`.** Both files do this. The limits on logins and new accounts count by it. Without it, everyone shares one limit.
 - **Logs** go to standard error, one line for each problem: `journalctl -u blood-chat`. Lines that start with `security:` tell of wrong passwords and recovery keys, limits that were reached, requests from other sites, new, changed and recovered accounts, used links, connected services, sessions ended from elsewhere, and deleted accounts. They hold usernames and addresses, never a password. More than 60 a minute are left out and counted. An ordinary login isn't logged.
 - **Is it up?** `GET /healthz` answers `ok`.
-- **To take no new accounts,** take the `#` away from `respond @signup` in the `Caddyfile` and reload Caddy. Everyone who has an account goes on as before. The page still offers to sign up, and then says that something went wrong.
+- **To take no new accounts,** take the `#` away from `SIGNUPS=off` in the service file, then `sudo systemctl daemon-reload && sudo systemctl restart blood-chat`. Everyone who has an account goes on as before.
 
 ### Email
 
