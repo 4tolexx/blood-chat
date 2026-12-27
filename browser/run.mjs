@@ -288,6 +288,10 @@ const frontChecks = [
       assert.deepEqual((await said(t, "in")).slice(2), ["Got it. That went all the way round.", "Good question. Ask me when I’m real.", "Your turn again.", "Red out, blue back. Every time.", "I only know a few sentences, but I’m quick."]);
       assert.equal(await t.count("#talk0 img"), 0);
       assert.ok(await t.eval("[...document.querySelectorAll('#talk0 li')].every((e) => e.scrollWidth <= e.clientWidth)"), "text runs out of its bubble");
+      const inside = (which) => t.eval(`(() => { const list = document.getElementById("talk0").getBoundingClientRect(), li = document.querySelector("#talk0 li:${which}-child").getBoundingClientRect(); return li.top >= list.top && li.bottom <= list.bottom; })()`);
+      assert.ok(await inside("last"), "the newest message isn't seen");
+      await t.eval("document.getElementById('talk0').scrollTop = 0");
+      assert.ok(await inside("first"), "the oldest message is out of reach");
       await t.fits(`ada, ${name}`);
       // What is written without a connection waits for it.
       await t.click("#more");
@@ -336,6 +340,51 @@ const frontChecks = [
     await t.click("#home");
     await t.until("the front page", "document.getElementById('try').checkVisibility()");
     assert.equal(await t.eval("document.querySelector('#talk0 li:last-child').textContent"), "Good question. Ask me when I’m real.");
+    assert.ok(await t.eval("(() => { const list = document.getElementById('talk0'); return list.scrollHeight - list.scrollTop - list.clientHeight < 2; })()"), "the answer is out of sight");
+    await t.close();
+  }],
+  ["a tab that comes back without its login says what waits in it, and a server that doesn't answer gets no front page", async () => {
+    const mine = await profile(), t = await Tab.open(mine), error = "document.getElementById('account-error').textContent";
+    const go = async (address) => { await t.call("Page.navigate", { url: address }); };
+    await t.signUp("mia");
+    await t.eval("location.hash = 'mia'");
+    await t.until("the conversation", "document.getElementById('composer').checkVisibility()");
+    // The phone throws the tab away while a message waits, and the session ends before it is opened again.
+    await stopServer("SIGKILL");
+    await t.until("the notice", "document.getElementById('status').textContent.startsWith('Not connected')");
+    await t.say("Written in the tunnel");
+    await go("about:blank");
+    await call("Storage.clearCookies", { browserContextId: mine });
+    await startServer();
+    await go(`${site}/`);
+    await t.until("the form", "document.getElementById('account').checkVisibility()");
+    assert.equal(await t.eval(error), "You were logged out before a message was sent. Log in as mia in this tab to send it.");
+    assert.equal(await t.eval("location.hash"), "#log-in");
+    await t.account("mia", PASSWORD);
+    await t.ready();
+    await t.until("the message to go", "!sessionStorage['outbox:mia'] || sessionStorage['outbox:mia'] === '[]'");
+    await t.close();
+    for (const answer of ["Promise.reject(new TypeError())", "Promise.resolve(new Response('', { status: 503 }))"]) {
+      const u = await Tab.open(await profile(), { address: "/", before: `{ const honest = window.fetch; window.fetch = (to, how) => to === "/me" ? ${answer} : honest(to, how); }` });
+      assert.ok(await u.visible("#account"), "the front page, as if they had no login");
+      assert.equal(await u.eval(error), "Can’t reach the server. Check your connection and try again.");
+      await u.close();
+    }
+  }],
+  ["a browser without storage shows the front page as well", async () => {
+    const t = await Tab.open(await profile(), { address: "/", before: "Object.defineProperty(window, 'sessionStorage', { get() { throw new DOMException('switched off', 'SecurityError'); } });" });
+    assert.ok(await t.visible("#try"));
+    await t.close();
+  }],
+  ["a login that is answered while the front page is on its way leads to the chat alone", async () => {
+    const t = await Tab.open(await profile());
+    // The browser takes its time to begin, until the chat is there.
+    await t.eval(`{ const honest = document.startViewTransition.bind(document); document.startViewTransition = (change) => honest(async () => { while (document.getElementById("app").hidden) await new Promise((r) => setTimeout(r, 10)); window.late = true; await change(); }); }`);
+    await t.type("#username", "mia");
+    await t.type("#password", PASSWORD);
+    await t.eval("document.getElementById('enter').click(); document.getElementById('home').click()");
+    await t.until("the late change", "window.late && !document.activeViewTransition");
+    assert.deepEqual([await t.visible("#app"), await t.visible("#door")], [true, false]);
     await t.close();
   }],
   ["nothing moves for whoever asked for that", async () => {

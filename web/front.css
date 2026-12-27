@@ -46,7 +46,9 @@
 .lines .writing { display: grid; place-items: center; min-width: 4rem; min-height: 2.75rem; }
 .writing i { width: .75rem; height: .75rem; border-radius: 50%; background: var(--on-vessel); }
 /* Always as high, or the buttons below would move away from under the finger. */
-#door .lines { height: 11.5rem; justify-content: flex-end; overflow: hidden; }
+#door .lines { height: 11.5rem; overflow: hidden auto; scrollbar-width: thin; }
+/* At the bottom, as long as there is room above. Aligned to the end, the oldest couldn't be scrolled to. */
+#door .lines li:first-child { margin-top: auto; }
 #away .lines { height: 16rem; }
 #five .lines { height: 18.5rem; }
 

@@ -1,8 +1,8 @@
 // The page: draws what `Chat` knows and passes on what the person does.
 // Text from people only ever goes in through `textContent`.
-import { Chat } from "/chat.js";
+import { Chat, waitingHere } from "/chat.js";
 import { BadServer, forget, prepare, tidy } from "/keys.js";
-import { leave, show as turnTo } from "/front.js";
+import { hide, show as turnTo } from "/front.js";
 import { MIN_PASSWORD, lengthOf, prepareList, problemWith } from "/passwords.js";
 import { Refused, addresses, arrive, askForLink, changeEmail, changePassword, changeRecovery, checkReset, confirmAgain, confirmEmail, deleteAccount, deleteByLink, disconnect, endOtherSessions, endSession, isPerson, logIn, offers, openDevice, recover, reset, sessions, signUp, signUpFrom, wayTo, wayToProve } from "/account.js";
 
@@ -97,6 +97,8 @@ $("home").onclick = () => {
   followAddress();
 };
 
+const loggedOut = (name, unsent) => `You were logged out before ${unsent === 1 ? "a message was" : `${unsent} messages were`} sent. Log in as ${name} in this tab to send ${unsent === 1 ? "it" : "them"}.`;
+
 /** `unsent` counts the messages that a session ended too early for. */
 function showDoor(unsent = 0) {
   const name = chat?.me ?? confirming;
@@ -126,7 +128,7 @@ function showDoor(unsent = 0) {
     $("account").reset();
     setDoing("login");
   }
-  $("account-error").textContent = unsent ? `You were logged out before ${unsent === 1 ? "a message was" : `${unsent} messages were`} sent. Log in as ${name} in this tab to send ${unsent === 1 ? "it" : "them"}.` : "";
+  $("account-error").textContent = unsent ? loggedOut(name, unsent) : "";
   openForm();
 }
 
@@ -139,8 +141,7 @@ function enter(user) {
   confirming = null;
   $("inbox").reset();
   if (location.hash === FORM) history.replaceState(null, "", location.pathname);
-  $("door").hidden = true;
-  leave();
+  hide();
   $("app").hidden = false;
   $("me").textContent = user.username;
   chat = new Chat(user.username, { changed: drawSoon, ended: showDoor, unconfirmed: () => askToConfirm(user.username), account: changedElsewhere });
@@ -924,5 +925,11 @@ signups = offered.signups;
 $("not-open").hidden = signups;
 setDoing("login");
 if (session?.ok) enter(await session.json());
-else followAddress();
+else {
+  // The front page is for visitors, not for someone who has an account here and only can't get in now.
+  const waiting = waitingHere(), silent = session?.status !== 401;
+  if ((waiting || silent) && !location.hash) history.replaceState(null, "", FORM);
+  followAddress();
+  $("account-error").textContent = waiting ? loggedOut(waiting.name, waiting.count) : silent ? PROBLEMS.offline : "";
+}
 if (link) follow(link);

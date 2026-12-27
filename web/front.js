@@ -113,6 +113,7 @@ function put(list, kind, text, from) {
   list.append(li);
   if (list.children.length > KEPT) list.firstElementChild.remove();
   round(list);
+  list.scrollTop = list.scrollHeight;
   const rise = from && from.getBoundingClientRect().top - li.getBoundingClientRect().top;
   move(li, from ? [{ transform: `translate(-1.5rem, ${rise}px) scale(.94)`, opacity: .3 }, { transform: "none", opacity: 1 }]
     : [{ transform: "translateX(-1.2rem) scale(.9)", opacity: 0 }, { transform: "none", opacity: 1 }], { duration: from ? 380 : 300, easing: "cubic-bezier(.2, .9, .3, 1.1)" });
@@ -204,18 +205,29 @@ for (const button of $("where").querySelectorAll("button")) button.onclick = asy
 
 let state = null;
 /** Ends what goes on at the front page, which can't be seen any more. */
-export function leave() {
+function leave() {
   here.abort();
   for (const part of ["loop", "try", "does"]) for (const a of $(part).getAnimations({ subtree: true })) a.cancel();
+}
+/** Makes room for the chat. */
+export function hide() {
+  state = null;
+  $("door").hidden = true;
+  leave();
 }
 /** Shows the "front" page or the "form", and is done once it can be seen. One grows into the other where the browser can do that. */
 export async function show(wanted) {
   const change = () => {
+    // The browser can begin a moment later, and by then something else may be wanted, such as the chat.
+    if (state !== wanted) return;
     $("door").hidden = false;
     $("door").classList.toggle("form", wanted === "form");
     draw();
-    if (wanted === "front") { here = new AbortController(); openOnce(); }
-    else leave();
+    if (wanted === "form") return leave();
+    here = new AbortController();
+    // What went on without being seen has to be seen now.
+    for (const list of document.querySelectorAll("#door .lines")) list.scrollTop = list.scrollHeight;
+    openOnce();
   };
   const moves = state !== null && state !== wanted && !$("door").hidden && !calm.matches && document.visibilityState === "visible" && document.startViewTransition;
   if (state !== wanted) scrollTo(0, 0);

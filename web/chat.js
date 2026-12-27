@@ -1,6 +1,17 @@
 // The connection and the conversations, as PROTOCOL.md describes them. Knows nothing about the page.
 
 const OUTBOX = "outbox:";
+
+/** Whose messages wait in this tab to be sent, and how many, or null. A tab outlives its login, as when a phone puts it away. */
+export function waitingHere() {
+  try {
+    for (const key of Object.keys(sessionStorage)) {
+      const count = key.startsWith(OUTBOX) ? load(sessionStorage, key)?.length : 0;
+      if (count) return { name: key.slice(OUTBOX.length), count };
+    }
+  } catch { /* Storage can be switched off. */ }
+  return null;
+}
 const REPLY_MS = 10_000;
 const MAX_WAIT_MS = 30_000;
 const RETRY_MS = 1_500;
