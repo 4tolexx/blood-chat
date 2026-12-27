@@ -28,6 +28,7 @@ pub fn load(dir: str, address: str) -> Vec<File> needs { std.sys.Fs } fails { st
         ("/app.js", "app.js", "text/javascript; charset=utf-8"),
         ("/front.js", "front.js", "text/javascript; charset=utf-8"),
         ("/talk.js", "talk.js", "text/javascript; charset=utf-8"),
+        ("/message.js", "message.js", "text/javascript; charset=utf-8"),
         ("/settings.js", "settings.js", "text/javascript; charset=utf-8"),
         ("/recovery-key.js", "recovery-key.js", "text/javascript; charset=utf-8"),
         ("/look.js", "look.js", "text/javascript; charset=utf-8"),

@@ -41,6 +41,8 @@
   <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3A4 4 0 0 0 13 5.3l-1.200 1.200M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1.200-1.200"/></symbol>
   <symbol id="i-bin" viewBox="0 0 24 24"><path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l.8 12.5h9.4L17.5 7"/></symbol>
   <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2.8 12S6 5.8 12 5.8 21.2 12 21.2 12 18 18.2 12 18.2 2.8 12 2.8 12z"/><circle cx="12" cy="12" r="2.9"/></symbol>
+  <symbol id="i-no-eye" viewBox="0 0 24 24"><path d="M2.8 12S6 5.8 12 5.8 21.2 12 21.2 12 18 18.2 12 18.2 2.8 12 2.8 12zM4.5 4.5l15 15"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><path stroke-width="3" d="M6 12h.01M12 12h.01M18 12h.01"/></symbol>
   <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8.5" y="8.5" width="11" height="11" rx="2.5"/><path d="M15.5 5.5a2 2 0 0 0-2-1H7a2.5 2.5 0 0 0-2.5 2.5v6.5a2 2 0 0 0 1 2"/></symbol>
   <symbol id="i-save" viewBox="0 0 24 24"><path d="M12 4.5v10.5M7.5 11l4.5 4.5 4.5-4.5M5 19.5h14"/></symbol>
   <symbol id="i-pen" viewBox="0 0 24 24"><path d="m5 19 .9-3.9L16.3 4.7a1.7 1.7 0 0 1 2.4 0l.6.6a1.7 1.7 0 0 1 0 2.4L8.9 18.1z"/></symbol>
@@ -207,14 +209,32 @@
     <p id="gone" hidden>This account was deleted. You can read what was written, but nobody gets an answer any more.</p>
     <form id="composer">
       <label for="body" class="sr">Message</label>
+      <div id="answering" hidden>
+        <div><b id="answering-who"></b><p id="answering-what" dir="auto"></p></div>
+        <button id="unanswer" type="button" class="round"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+      </div>
       <div class="write">
         <textarea id="body" rows="1" placeholder="Message" enterkeyhint="send"></textarea>
         <button id="send" class="send" disabled><span class="sr">Send</span><svg class="icon" aria-hidden="true"><use href="#i-plane"/></svg></button>
       </div>
       <p id="too-long" class="error" role="alert"></p>
     </form>
+    <div id="actions" role="menu" aria-label="This message" hidden>
+      <button id="act-edit" type="button" role="menuitem"><svg class="icon" aria-hidden="true"><use href="#i-pen"/></svg>Edit</button>
+      <button id="act-delete" type="button" role="menuitem"><svg class="icon" aria-hidden="true"><use href="#i-bin"/></svg>Delete for everyone</button>
+      <button id="act-hide" type="button" role="menuitem"><svg class="icon" aria-hidden="true"><use href="#i-no-eye"/></svg>Delete for me</button>
+    </div>
   </main>
 </div>
+
+<dialog id="remove" aria-labelledby="remove-title">
+  <form method="dialog">
+    <h2 id="remove-title">Delete this message for everyone?</h2>
+    <p>The text is taken from everyone who hasn’t seen it. Whoever has read it may remember or have copied it.</p>
+    <button id="remove-now" value="yes">Delete it</button>
+    <button class="plain" value="" autofocus>Keep it</button>
+  </form>
+</dialog>
 
 <dialog id="settings" aria-labelledby="settings-title">
   <header>

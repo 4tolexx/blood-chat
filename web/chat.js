@@ -21,6 +21,8 @@ const OFFLINE_AFTER_MS = 3_000;
 const QUIET_MS = 60_000;
 /** Messages loaded at a time. */
 const PAGE = 50;
+/** Fewer messages than this don't fill a screen, however many edits and deletions came between them. */
+const FEW = 20;
 /** After more missed events than this, a conversation begins again with its newest. */
 const MOST_MISSED = 100;
 /** The version of PROTOCOL.md that this page speaks. */
@@ -52,8 +54,16 @@ class Talk {
   waiting = [];
   /** Name -> the timer that ends "is writing". */
   typing = new Map();
-  /** The person wants to see what came before. */
+  /** The person wants to see what came before, or all from the number `reach` on. */
   earlier = false;
+  reach = 0;
+  /** Number -> what I have changed about that message, until the server has it. */
+  changes = new Map();
+  /** Messages that others answer and that we don't hold: their numbers while we want them, then what they are. */
+  wanted = new Set();
+  quoted = new Map();
+  /** How many messages I took out of my view, as far as we know. */
+  hides = null;
 
   constructor(key) { this.key = key; }
 
@@ -62,7 +72,14 @@ class Talk {
   /** Whether there is more before what we hold. */
   get hasEarlier() { return this.from > this.first; }
   /** What a person sees of it, oldest first. */
-  get messages() { return [...this.events.filter((e) => e.kind === "message"), ...this.waiting]; }
+  get messages() { return [...this.events.filter((e) => e.kind === "message" && !e.hidden && this.changes.get(e.n)?.type !== "hide"), ...this.waiting]; }
+  /** What we know of the event `n`, if anything. */
+  at(n) { return (this.from && this.events[n - this.from]) || this.waiting.find((m) => m.n === n) || this.quoted.get(n); }
+  /** Lets go of everything we hold, to load it again. */
+  empty() {
+    this.events = [];
+    this.quoted.clear();
+  }
   get latest() { return this.waiting.at(-1) ?? this.newest; }
   /** The number up to which every other person has read. */
   get readByAll() {
@@ -76,13 +93,15 @@ export class Chat {
    * `changed` runs after anything a person could see has changed. `ended` runs when the session is over
    * and gets the number of messages still unsent, which wait in this tab until `me` logs in here again.
    * `unconfirmed` runs when the server wants a confirmed email address first. Unsent messages wait then, too.
+   * `unchanged` runs when the server refused an edit or a deletion, and gets it with the code of the error.
    * `account` runs when a way into the account was changed elsewhere, and gets which: "recovery" or "email".
    */
-  constructor(me, { changed, ended, unconfirmed, account }) {
+  constructor(me, { changed, ended, unconfirmed, unchanged, account }) {
     this.me = me;
     this.changed = changed;
     this.ended = ended;
     this.unconfirmed = unconfirmed;
+    this.unchanged = unchanged;
     this.account = account;
     this.talks = new Map();
     this.byId = new Map();
@@ -94,11 +113,14 @@ export class Chat {
     /** The last conversation of the list that came, and what we asked for and still wait for. */
     this.listed = 0;
     this.asked = null;
+    /** The number of the one message we asked for, because another one answers it. */
+    this.single = 0;
     /** Something is in the list that we don't know, so it is read again, once the reading under way is done. */
     this.stale = this.again = false;
     /** The server speaks a newer protocol than this page. */
     this.outdated = false;
-    /** Sent but not acked, by client_id. Kept in the tab's storage so that a reload loses nothing. */
+    /** Messages, edits, deletions and hidings that aren't acked, by client_id. Kept in the tab's storage so that a
+        reload loses nothing. */
     this.outbox = new Map();
     /** Name -> online or not. Someone missing is someone we aren't told about. */
     this.online = new Map();
@@ -109,7 +131,7 @@ export class Chat {
     this.stopped = false;
     // What an earlier person in this tab left unsent is not for this one to find.
     clear(sessionStorage, (key) => key.startsWith(OUTBOX) && key !== this.outboxKey());
-    for (const { clientId, to, body } of load(sessionStorage, this.outboxKey()) ?? []) this.queue(clientId, to, body);
+    for (const what of load(sessionStorage, this.outboxKey()) ?? []) this.queue(what);
     this.heardAt = 0;
     this.heartbeat = setInterval(() => { if (this.live && Date.now() - this.heardAt > QUIET_MS) this.wake(); }, QUIET_MS / 4);
     this.connect();
@@ -135,7 +157,22 @@ export class Chat {
   /** Whether something of this conversation is still on its way. */
   loading(key) {
     const talk = this.talks.get(key);
-    return this.connected && talk !== undefined && (this.asked?.conversation === talk.id || this.missing(talk) !== null);
+    return this.connected && talk !== undefined && ((this.asked?.conversation === talk.id && !this.single) || this.missing(talk) !== null);
+  }
+
+  /** The message `n` of the open conversation, or null while it is still on its way. `missing` says that we can't have it. */
+  find(key, n) {
+    const talk = this.talks.get(key), found = talk?.at(n);
+    if (found || !talk) return found ?? null;
+    talk.wanted.add(n);
+    this.next();
+    return null;
+  }
+
+  /** Loads everything from the message `n` on. */
+  reach(key, n) {
+    this.talks.get(key).reach = n;
+    this.next();
   }
 
   /** Lets go of all but the newest `n` events, which are loaded again when someone wants them. */
@@ -144,12 +181,25 @@ export class Chat {
     if (talk.events.length > n) talk.events.splice(0, talk.events.length - n);
   }
 
-  send(key, body) {
-    const clientId = crypto.randomUUID();
-    this.queue(clientId, key, body);
-    this.saveOutbox();
-    this.post(this.outbox.get(clientId));
+  /** `quote` is `{ n, from, to }`: the message that this one answers, and which characters of it. Without a part, both are 0. */
+  send(key, body, quote) {
+    this.submit({ type: "send", to: key, body, quote });
     this.lastTyping = {};
+  }
+
+  /** Gives my message `n` another text. */
+  edit(key, n, body) { this.submit({ type: "edit", to: key, n, body }); }
+
+  /** Takes the text of the message `n` from everyone. */
+  remove(key, n) { this.submit({ type: "delete", to: key, n }); }
+
+  /** Takes the message `n` out of my own view. */
+  hide(key, n) { this.submit({ type: "hide", to: key, n }); }
+
+  submit(what) {
+    const m = this.queue({ clientId: crypto.randomUUID(), conversation: this.talks.get(what.to)?.id ?? undefined, ...what });
+    this.saveOutbox();
+    this.post(m);
     this.changed();
   }
 
@@ -233,6 +283,7 @@ export class Chat {
   drop() {
     const socket = this.socket;
     this.socket = this.asked = null;
+    this.single = 0;
     this.connected = this.live = this.stale = this.again = false;
     this.listed = 0;
     this.answered();
@@ -276,12 +327,12 @@ export class Chat {
     this.expectReply();
   }
 
-  /** Asks for the next page of what we need: the list first, then what is missing of the open conversation. The
-      server answers one such request at a time. */
+  /** Asks for the next page of what we need: the list first, then what is missing of the open conversation, then what
+      is answered in it. The server answers one such request at a time. */
   next() {
     if (!this.connected || this.asked) return;
     const talk = this.talks.get(this.opened);
-    this.asked = this.live && !this.stale ? talk && this.missing(talk) : { type: "sync", after: this.listed };
+    this.asked = this.live && !this.stale ? talk && (this.missing(talk) ?? this.answers(talk)) : { type: "sync", after: this.listed };
     if (this.asked) this.transmit(this.asked);
   }
 
@@ -290,7 +341,22 @@ export class Chat {
     if (!talk.id) return null;
     const history = { type: "history", conversation: talk.id };
     if (talk.to < talk.last) return !talk.to || talk.last - talk.to > MOST_MISSED ? { ...history, limit: PAGE } : { ...history, after: talk.to, limit: MOST_MISSED };
-    return talk.hasEarlier && (talk.earlier || talk.events.length < PAGE) ? { ...history, before: talk.from, limit: PAGE } : null;
+    if (!talk.hasEarlier) return null;
+    if (talk.reach && talk.reach < talk.from) return { ...history, before: talk.from, limit: MOST_MISSED };
+    return talk.earlier || talk.events.length < PAGE || talk.messages.length < FEW ? { ...history, before: talk.from, limit: PAGE } : null;
+  }
+
+  /** The request for a message that is answered and that we don't hold, or null. */
+  answers(talk) {
+    if (!talk.id) return null;
+    for (const n of talk.wanted) {
+      if (!talk.at(n)) {
+        this.single = n;
+        return { type: "history", conversation: talk.id, before: n + 1, limit: 1 };
+      }
+      talk.wanted.delete(n);
+    }
+    return null;
   }
 
   /** Tells the server how far we have read, unless it knows. */
@@ -302,8 +368,9 @@ export class Chat {
 
   post(m) {
     if (!this.connected || !this.outbox.has(m.clientId)) return;
-    const id = this.talks.get(m.to)?.id;
-    this.transmit({ type: "send", client_id: m.clientId, ...(id ? { conversation: id } : { to: m.to }), body: m.body });
+    const { type, clientId, to, n, body, quote } = m, conversation = m.conversation ?? this.talks.get(to)?.id;
+    if (type === "hide") return this.transmit({ type, conversation, n });
+    this.transmit({ type, client_id: clientId, ...(conversation ? { conversation } : { to }), ...(type === "send" ? { quote } : { n }), body });
   }
 
   // What the server says.
@@ -318,6 +385,7 @@ export class Chat {
       case "history": this.told(msg); break;
       case "event": this.happened(msg); break;
       case "ack": this.stored(msg); break;
+      case "hidden": this.hid(msg); break;
       case "read": this.moved(msg); break;
       case "presence": this.presence(msg); break;
       case "typing": this.startTyping(msg); break;
@@ -331,7 +399,7 @@ export class Chat {
   }
 
   /** How a conversation stands. It can tell less than we know already, because events come meanwhile. */
-  described({ id, kind, name, role, first, last, read, members, unread, newest }) {
+  described({ id, kind, name, role, first, last, read, hides, members, unread, newest }) {
     if (kind !== "pair") return;
     const key = members.find((m) => m.user !== this.me)?.user ?? this.me;
     let talk = this.byId.get(id);
@@ -339,18 +407,22 @@ export class Chat {
       // Whoever it was has deleted their account, and with it their name, which stands in what we hold.
       this.talks.delete(talk.key);
       talk.key = key;
-      talk.events = [];
+      talk.empty();
       this.talks.set(key, talk);
     }
     talk ??= this.talk(key);
     this.byId.set(id, talk);
     const news = talk.events.filter((e) => e.n > last);
-    Object.assign(talk, { id, kind, name, role, first, reported: read, last: Math.max(talk.last, last) });
+    // I hid something on another device while this one was away. No number tells which.
+    if (talk.hides !== null && talk.hides !== hides) talk.empty();
+    Object.assign(talk, { id, kind, name, role, first, hides, reported: read, last: Math.max(talk.last, last) });
     for (const { user, role, read, online } of members) {
       talk.members.set(user, { role, read: Math.max(talk.members.get(user)?.read ?? 0, read) });
       if (online !== undefined) this.presence({ user, online });
     }
-    if (newest && !(talk.newest?.n > newest.n)) talk.newest = this.mark(newest);
+    const known = talk.newest;
+    // What we have can be newer, or have a newer text.
+    if (newest && (!known || known.hidden || newest.n > known.n || (newest.n === known.n && !known.deleted && !(known.edited > (newest.edited ?? 0))))) talk.newest = this.mark(newest);
     talk.unread = unread + news.filter((e) => this.counts(e)).length;
     talk.read = Math.max(talk.read, read);
     this.recount(talk);
@@ -370,9 +442,15 @@ export class Chat {
 
   /** A stretch of a conversation. It continues what we hold, at one end or the other, or takes its place. */
   told({ conversation, first, last, events }) {
-    const talk = this.byId.get(conversation), { before } = this.asked ?? {};
+    const talk = this.byId.get(conversation), { before } = this.asked ?? {}, { single } = this;
     this.asked = null;
+    this.single = 0;
     if (!talk) return;
+    if (single) {
+      talk.wanted.delete(single);
+      talk.quoted.set(single, events[0]?.n === single ? this.mark(events[0]) : { n: single, missing: true });
+      return this.catchUp(talk);
+    }
     talk.earlier = false;
     if (!first) {
       // There is nothing more, whatever we were told before. Asking again wouldn't change that.
@@ -382,10 +460,21 @@ export class Chat {
     }
     // An element belongs to its message, which may have been here before it had a number.
     const next = events.map((e) => this.claim(talk, e));
-    if (first > talk.to + 1) talk.events = next;
+    if (first > talk.to + 1) {
+      talk.empty();
+      talk.events = next;
+    }
     // Otherwise it is from before we let go of what it continued.
     else if (last >= talk.from - 1) talk.events = [...next.filter((e) => e.n < talk.from), ...talk.events, ...next.filter((e) => e.n > talk.to)];
     talk.last = Math.max(talk.last, last);
+    if (talk.from <= talk.reach) talk.reach = 0;
+    this.catchUp(talk);
+  }
+
+  /** What came at different times fits together again: a message can be older than an edit of it that we hold. */
+  catchUp(talk) {
+    for (const e of talk.events) if (e.target) this.change(talk, e);
+    this.recount(talk);
   }
 
   happened({ conversation, event }) {
@@ -407,6 +496,7 @@ export class Chat {
     this.settle(m);
     const talk = this.byId.get(conversation) ?? this.talk(m.to);
     if (!talk.id) this.begin(talk, conversation);
+    if (m.type !== "send") return this.add(talk, { n, kind: m.type, by: this.me, at: created_at, body: m.body, target: m.n });
     // Already here, when the same message was sent twice and the first ack was lost.
     if (n <= talk.to) talk.waiting.splice(talk.waiting.indexOf(m), 1);
     else this.add(talk, Object.assign(m, { n, kind: "message", by: this.me, at: created_at }));
@@ -426,12 +516,50 @@ export class Chat {
     const follows = event.n === talk.to + 1 || !talk.to;
     // After a hole, one of mine waits with those that aren't stored, so that it doesn't vanish until the rest comes.
     if (follows) talk.events.push(this.claim(talk, event));
-    else if (talk.key !== this.opened) talk.events = [this.claim(talk, event)];
-    if (event.n > talk.last) {
+    else if (talk.key !== this.opened) {
+      talk.empty();
+      talk.events = [this.claim(talk, event)];
+    }
+    const isNew = event.n > talk.last;
+    if (event.target) {
+      const m = talk.at(event.target) ?? (talk.newest?.n === event.target ? talk.newest : null);
+      // One less to read. If we don't know whose message it was, the server does. It stops counting at 100.
+      if (isNew && event.kind === "delete" && event.target > talk.read && talk.unread > 0 && talk.unread < 100) {
+        if (!m) this.relist();
+        else if (this.counts(m)) talk.unread--;
+      }
+      this.change(talk, event);
+    }
+    if (isNew) {
       talk.last = event.n;
       if (this.counts(event) && event.n > talk.read) talk.unread++;
       if (event.kind === "message") talk.newest = event;
     }
+  }
+
+  /** Does to a message what an edit or a deletion says, wherever we hold it. */
+  change(talk, { n, kind, target, by, at, body }) {
+    for (const m of [talk.at(target), talk.quoted.get(target), talk.newest?.n === target ? talk.newest : null]) {
+      if (!m || m.missing || m.deleted) continue;
+      if (kind === "delete") Object.assign(m, { deleted: by === m.by ? "author" : "admin", body: undefined, quote: undefined, edited: undefined, edited_at: undefined });
+      // Without a text a later one took its place, or the message isn't for me to see.
+      else if (kind === "edit" && body !== undefined && n > (m.edited ?? 0)) Object.assign(m, { body, edited: n, edited_at: at });
+    }
+    // The part that an answer on its way names was one of the old text.
+    if (kind === "edit") for (const { type, conversation, quote } of this.outbox.values()) if (type === "send" && conversation === talk.id && quote?.n === target) quote.from = quote.to = 0;
+  }
+
+  /** I took a message out of my view, here or on another device. */
+  hid({ conversation, n }) {
+    for (const m of [...this.outbox.values()]) if (m.type === "hide" && m.conversation === conversation && m.n === n) this.settle(m);
+    const talk = this.byId.get(conversation);
+    if (!talk) return;
+    if (talk.hides !== null && !talk.at(n)?.hidden) talk.hides++;
+    for (const m of [talk.at(n), talk.quoted.get(n), talk.newest?.n === n ? talk.newest : null]) if (m) Object.assign(m, { hidden: true, body: undefined, quote: undefined });
+    if (talk.newest?.n !== n) return;
+    const before = talk.events.findLast((e) => e.kind === "message" && !e.hidden);
+    if (before) talk.newest = before;
+    else this.relist();
   }
 
   /** The event as we show it: my own message keeps the object that it was written as, and stops waiting. */
@@ -446,9 +574,9 @@ export class Chat {
   }
 
   /** Whether an event is one that the person may want to know of. */
-  counts(event) { return event.kind === "message" && event.by !== this.me; }
+  counts(event) { return event.kind === "message" && event.by !== this.me && !event.deleted; }
 
-  /** A conversation that I began on another device. */
+  /** Something changed that only the server can tell, such as a conversation that I began on another device. */
   relist() {
     if (this.asked?.type === "sync") { this.again = true; return; }
     this.stale = true;
@@ -502,30 +630,50 @@ export class Chat {
     const again = code === "try_again" || code === "slow_down";
     const m = this.outbox.get(client_id);
     const { socket, asked } = this;
-    if (m && again) setTimeout(() => socket === this.socket && this.post(m), RETRY_MS);
-    else if (m) {
-      m.failed = code;
+    if (m && again) setTimeout(() => {
+      if (socket !== this.socket) return;
+      // An older edit must not come after a newer one.
+      if (m.type === "send" || this.changesOf(m).get(m.n) === m) this.post(m);
+      else this.settle(m);
+    }, RETRY_MS);
+    else if (m?.quote && code === "no_such_message") {
+      // What it answers was deleted while it was on its way. It can still be said.
+      delete m.quote;
+      this.saveOutbox();
+      this.post(m);
+    } else if (m) {
       this.settle(m);
+      if (m.type === "send") m.failed = code;
+      else this.unchanged(m, code);
     } else if (again) setTimeout(() => {
       if (socket !== this.socket) return;
       // It doesn't say which request failed. Asking twice does no harm.
       if (asked && asked === this.asked) this.transmit(asked);
+      for (const m of this.outbox.values()) if (m.type === "hide") this.post(m);
       this.reportAll();
     }, RETRY_MS);
+    // There is nothing to hide any more.
+    else for (const m of [...this.outbox.values()]) if (m.type === "hide") this.settle(m);
   }
 
   // Bookkeeping.
 
-  queue(clientId, to, body) {
-    const m = { clientId, mine: true, to, body, at: Date.now() };
-    this.outbox.set(clientId, m);
-    this.talk(to).waiting.push(m);
+  /** `what` is `{ type, clientId, to, conversation?, n?, body?, quote? }`, where `to` is the key of the conversation. */
+  queue(what) {
+    const m = { type: "send", mine: true, at: Date.now(), ...what };
+    this.outbox.set(m.clientId, m);
+    if (m.type === "send") this.talk(m.to).waiting.push(m);
+    else this.changesOf(m).set(m.n, m);
+    return m;
   }
 
   settle(m) {
     this.outbox.delete(m.clientId);
+    if (m.type !== "send" && this.changesOf(m).get(m.n) === m) this.changesOf(m).delete(m.n);
     this.saveOutbox();
   }
+
+  changesOf(m) { return (this.byId.get(m.conversation) ?? this.talk(m.to)).changes; }
 
   talk(key) {
     if (!this.talks.has(key)) {
@@ -538,7 +686,7 @@ export class Chat {
 
   outboxKey() { return OUTBOX + this.me; }
   saveOutbox() {
-    save(sessionStorage, this.outboxKey(), [...this.outbox.values()].map(({ clientId, to, body }) => ({ clientId, to, body })));
+    save(sessionStorage, this.outboxKey(), [...this.outbox.values()].map(({ type, clientId, to, conversation, n, body, quote }) => ({ type, clientId, to, conversation, n, body, quote })));
   }
 }
 

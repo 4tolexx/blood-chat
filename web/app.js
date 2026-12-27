@@ -96,7 +96,7 @@ function enter(user) {
   if (location.hash === FORM) history.replaceState(null, "", location.pathname);
   hide();
   $("app").hidden = false;
-  chat = new Chat(user.username, { changed: talk.drawSoon, ended: showDoor, unconfirmed: () => askToConfirm(user.username), account: settings.changedElsewhere });
+  chat = new Chat(user.username, { changed: talk.drawSoon, ended: showDoor, unconfirmed: () => askToConfirm(user.username), unchanged: talk.unchanged, account: settings.changedElsewhere });
   talk.begin(chat);
   settings.begin(chat, { mails, logins }, { loggedOut: showDoor, deleted: leaveForGood });
 }

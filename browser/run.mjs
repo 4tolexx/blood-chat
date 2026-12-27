@@ -63,7 +63,9 @@ async function stopServer(signal) {
 
 // Chrome, over its debugging protocol.
 
-const chrome = spawn(process.env.CHROME ?? "google-chrome", ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${join(work, "chrome")}`, "--no-first-run", "--disable-gpu", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
+// Without a screen Chrome says that there is no mouse, and shows nothing that waits for one.
+const MOUSE = "--blink-settings=primaryHoverType=2,availableHoverTypes=2,primaryPointerType=4,availablePointerTypes=4";
+const chrome = spawn(process.env.CHROME ?? "google-chrome", ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${join(work, "chrome")}`, "--no-first-run", "--disable-gpu", MOUSE, "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
 process.on("exit", () => chrome.kill());
 // Stopped from outside, it would leave Chrome behind.
 for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => process.exit(1));
@@ -152,7 +154,27 @@ class Tab {
         await drawn();
       }
     })()`);
-    for (const type of ["mousePressed", "mouseReleased"]) await this.call("Input.dispatchMouseEvent", { type, ...at, button: "left", clickCount: 1 });
+    for (const type of ["mouseMoved", "mousePressed", "mouseReleased"]) await this.call("Input.dispatchMouseEvent", { type, ...at, button: type === "mouseMoved" ? "none" : "left", clickCount: type === "mouseMoved" ? 0 : 1 });
+  }
+  /** Presses a key that writes nothing. */
+  async key(key, shift = false) {
+    const code = { Tab: 9, Escape: 27, ArrowUp: 38, ArrowDown: 40 }[key];
+    for (const type of ["keyDown", "keyUp"]) await this.call("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode: code, modifiers: shift ? 8 : 0 });
+  }
+  /** Waits for the message with this number to say `text`. */
+  says(n, text) { return this.until(`message ${n} to say "${text}"`, `document.querySelector('#messages li[data-n="${n}"]:not(.waiting) .body')?.textContent === ${JSON.stringify(text)}`); }
+  quotes(n, text) { return this.until(`message ${n} to quote "${text}"`, `document.querySelector('#messages li[data-n="${n}"] .quote span')?.textContent === ${JSON.stringify(text)}`); }
+  /** Chooses "edit", "delete" or "hide" in the menu of a message. */
+  async act(n, what) {
+    await this.click(`#messages li[data-n="${n}"] .more`);
+    await this.until("the menu", "document.getElementById('actions').checkVisibility()");
+    await this.click(`#act-${what}`);
+  }
+  async edit(n, text) { await this.act(n, "edit"); await this.eval("document.getElementById('body').select()"); await this.call("Input.insertText", { text }); await this.enter(); }
+  async cut(offline) {
+    if (offline) await this.eval("new Promise((done) => { const line = sockets.find((s) => s.readyState === 1); line.addEventListener('close', () => done()); line.close(); })");
+    await this.call("Network.emulateNetworkConditions", { offline, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+    if (offline) await this.until("the notice", "document.getElementById('status').textContent.startsWith('Not connected')");
   }
   async type(selector, text) { await this.click(selector); await this.call("Input.insertText", { text }); }
   async enter(shift = false) {
@@ -223,6 +245,20 @@ const profile = async () => (await call("Target.createBrowserContext")).browserC
 
 // The checks. Each builds on the ones before it, as one story, except those that run together.
 const together = (...checks) => [checks];
+
+/** Lets a check close the page's connection, and see what the page sent. */
+const WATCHED = "{ window.sockets = []; window.said = []; const Honest = WebSocket; window.WebSocket = class extends Honest { constructor(...a) { super(...a); sockets.push(this); } send(m) { said.push(JSON.parse(m)); super.send(m); } }; }";
+/** Two people who have both written, with their conversation open. Theirs are the messages 1 and 2. */
+async function couple(one, two, options) {
+  const [a, b] = await Promise.all([one, two].map(async (name) => { const t = await Tab.open(await profile(), { before: WATCHED, ...options }); await t.signUp(name); return t; }));
+  await a.eval(`location.hash = "${two}"`);
+  await a.say("Hello");
+  await b.eval(`location.hash = "${one}"`);
+  await b.says(1, "Hello");
+  await b.say("Hello yourself");
+  await a.says(2, "Hello yourself");
+  return [a, b];
+}
 
 const PASSWORD = "correct horse battery", NEW_PASSWORD = "staple of another kind";
 /** Every recovery key and account key of the run, and every link, to look for in the database at the end. */
@@ -1371,6 +1407,226 @@ const chatChecks = [
     await jay.until("the seventh", "[...document.querySelectorAll('#messages .body')].at(-1)?.textContent === 'Hello 7'");
     for (const t of [ivy, jay]) await t.close();
   }],
+  ["a selected part is answered", async () => {
+    const [nora, omar] = await couple("nora", "omar");
+    await omar.say("🎉 Bring bread and cheese");
+    await nora.says(3, "🎉 Bring bread and cheese");
+    await nora.eval(`(() => { const text = document.querySelector('#messages li[data-n="3"] .body').firstChild, start = text.data.indexOf("bread"); getSelection().setBaseAndExtent(text, start, text, start + 9); })()`);
+    await nora.click('#messages li[data-n="3"] .reply');
+    assert.deepEqual([await nora.text("#answering-who"), await nora.text("#answering-what"), await nora.eval("document.activeElement.id")], ["omar", "bread and", "body"]);
+    await nora.shot("answering");
+    await nora.say("I will");
+    assert.deepEqual(await nora.eval("said.findLast((m) => m.type === 'send').quote"), { n: 3, from: 8, to: 17 });
+    assert.ok(!(await nora.visible("#answering")));
+    for (const t of [nora, omar]) await t.quotes(4, "bread and");
+    assert.deepEqual([await nora.text('#messages li[data-n="4"] .quote b'), await omar.text('#messages li[data-n="4"] .quote b')], ["omar", "You"]);
+    await nora.shot("quote");
+    // Without a selection it is all of it.
+    await omar.click('#messages li[data-n="4"] .reply');
+    await omar.say("Thank you");
+    await nora.quotes(5, "I will");
+    await omar.edit(3, "Bring wine");
+    for (const t of [nora, omar]) await t.quotes(4, "Bring wine");
+    await omar.act(3, "delete");
+    await omar.click("#remove-now");
+    for (const t of [nora, omar]) await t.quotes(4, "This message was deleted");
+    // Escape gives up the answer, and only that.
+    await omar.type("#body", "Half a tho");
+    await omar.click('#messages li[data-n="4"] .reply');
+    await omar.key("Escape");
+    assert.deepEqual([await omar.visible("#answering"), await omar.eval("document.getElementById('body').value")], [false, "Half a tho"]);
+    await nora.close(); await omar.close();
+  }],
+  ["a press on what is answered goes there, however far back", async () => {
+    const pia = await Tab.open(await profile(), { before: WATCHED, width: 390, height: 760 });
+    await pia.signUp("pia");
+    const quin = await noBrowser("quin");
+    await greet(pia, "quin");
+    await quin.send("pia", ["Where it began", ...Array.from({ length: 300 }, (_, i) => `Note ${i + 1}`)]);
+    await quin.answer(2, "Remember this?");
+    await pia.eval("location.hash = 'quin'");
+    await pia.call("Page.reload");
+    await pia.quotes(303, "Where it began");
+    await pia.ready();
+    assert.equal(await pia.count("#messages li"), 50, "loaded everything for one quote");
+    await pia.click("#messages .quote");
+    const seen = (n) => `(() => { const s = document.getElementById("scroll").getBoundingClientRect(), r = document.querySelector('#messages li[data-n="${n}"]')?.getBoundingClientRect(); return r && r.top >= s.top && r.bottom <= s.bottom; })()`;
+    await pia.until("the message", seen(2));
+    await pia.ready();
+    assert.ok(await pia.eval(seen(2)), "it didn't stay in sight");
+    assert.deepEqual((await pia.texts("#messages .body")).slice(0, 4), ["Hello quin", "Where it began", "Note 1", "Note 2"]);
+    quin.leave();
+    await pia.close();
+  }],
+  ["an edit is seen by both, and in the list, and deleting asks first", async () => {
+    const [rita, seth] = await couple("rita", "seth");
+    await rita.say("See you at fife");
+    await seth.says(3, "See you at fife");
+    // What was being written waits until the edit is done.
+    await rita.type("#body", "And bring");
+    await rita.act(3, "edit");
+    assert.deepEqual([await rita.text("#answering-who"), await rita.eval("document.getElementById('body').value")], ["Edit your message", "See you at fife"]);
+    await rita.eval("document.getElementById('body').select()");
+    await rita.call("Input.insertText", { text: "See you at five" });
+    await rita.shot("editing");
+    await rita.enter();
+    assert.equal(await rita.eval("document.getElementById('body').value"), "And bring");
+    for (const t of [rita, seth]) await t.says(3, "See you at five");
+    for (const t of [rita, seth]) assert.match(await t.text('#messages li[data-n="3"] .note'), /edited/);
+    assert.match(await seth.eval(`document.querySelector('#messages li[data-n="3"] .edited').title`), /\d/);
+    assert.deepEqual([await rita.text("#talks .last"), await seth.text("#talks .last")], ["You: See you at five", "See you at five"]);
+    // The menu offers only what one may do.
+    const offered = async (t, n) => { await t.click(`#messages li[data-n="${n}"] .more`); const all = await t.eval("[...document.querySelectorAll('#actions button')].filter((b) => b.checkVisibility()).map((b) => b.id)"); await t.shot("actions"); await t.key("Escape"); return all; };
+    assert.deepEqual([await offered(rita, 3), await offered(rita, 2)], [["act-edit", "act-delete", "act-hide"], ["act-hide"]]);
+    await rita.act(3, "delete");
+    await rita.until("the question", "document.getElementById('remove').open");
+    await rita.shot("remove");
+    await rita.click("#remove .plain");
+    assert.equal(await rita.text('#messages li[data-n="3"] .body'), "See you at five");
+    await rita.act(3, "delete");
+    await rita.click("#remove-now");
+    for (const t of [rita, seth]) await t.says(3, "This message was deleted");
+    for (const t of [rita, seth]) assert.equal(await t.text("#talks .last"), "This message was deleted");
+    assert.deepEqual(await offered(rita, 3), ["act-hide"]);
+    for (const t of [rita, seth]) { await t.call("Page.reload"); await t.ready(); await t.says(3, "This message was deleted"); }
+    await rita.close(); await seth.close();
+  }],
+  ["what is deleted before it was read is no longer counted", async () => {
+    const tess = await Tab.open(await profile());
+    await tess.signUp("tess");
+    const ulf = await noBrowser("ulf");
+    await greet(tess, "ulf");
+    await ulf.send("tess", ["One", "Two", "Three"]);
+    const count = (n) => tess.until(`${n} unread`, `document.querySelector('.count')?.textContent === '${n}'`);
+    await count(3);
+    await ulf.erase(4);
+    await count(2);
+    await ulf.erase(2);
+    await count(1);
+    await tess.call("Page.reload");
+    await count(1);
+    ulf.leave();
+    await tess.close();
+  }],
+  ["what I delete for myself is gone in all my tabs, and the other person still has it", async () => {
+    const [vera, walt] = await couple("vera", "walt");
+    await walt.say("A secret");
+    await walt.say("Another one");
+    await vera.says(4, "Another one");
+    const { browserContextId } = (await call("Target.getTargetInfo", { targetId: vera.targetId })).targetInfo;
+    const [other, away] = await Promise.all([1, 2].map(() => Tab.open(browserContextId, { before: WATCHED, address: "/#walt" })));
+    for (const t of [other, away]) await t.says(4, "Another one");
+    await away.cut(true);
+    await vera.act(4, "hide");
+    await vera.act(3, "hide");
+    const shown = "[...document.querySelectorAll('#messages .body')].map((e) => e.textContent).join()";
+    for (const t of [vera, other]) await t.until("it to go", `${shown} === "Hello,Hello yourself" && document.querySelector("#talks .last").textContent === "Hello yourself"`);
+    assert.equal((await away.texts("#messages li")).length, 4);
+    await away.cut(false);
+    await away.until("it to go there too", `${shown} === "Hello,Hello yourself"`, 40_000);
+    await vera.call("Page.reload");
+    await vera.ready();
+    await vera.until("the same", `${shown} === "Hello,Hello yourself" && document.querySelector("#talks .last").textContent === "Hello yourself"`);
+    assert.deepEqual(await walt.texts("#messages .body"), ["Hello", "Hello yourself", "A secret", "Another one"]);
+    for (const t of [vera, other, away, walt]) await t.close();
+  }],
+  ["the message I am answering or editing is deleted", async () => {
+    const [xena, yuri] = await couple("xena", "yuri");
+    await xena.say("Shall we?");
+    await yuri.says(3, "Shall we?");
+    await yuri.click('#messages li[data-n="3"] .reply');
+    await yuri.type("#body", "Yes, let us");
+    await xena.act(3, "delete");
+    await xena.click("#remove-now");
+    await yuri.until("the bar to say so", "document.getElementById('answering-what').textContent === 'This message was deleted'");
+    assert.equal(await yuri.eval("document.getElementById('body').value"), "Yes, let us");
+    await yuri.enter();
+    await xena.says(5, "Yes, let us");
+    assert.equal(await xena.count('#messages li[data-n="5"] .quote'), 0);
+    // An edit has nowhere to go, so the text stays.
+    const { browserContextId } = (await call("Target.getTargetInfo", { targetId: yuri.targetId })).targetInfo, phone = await Tab.open(browserContextId, { address: "/#xena" });
+    await phone.says(5, "Yes, let us");
+    await yuri.act(5, "edit");
+    await yuri.call("Input.insertText", { text: ", at nine" });
+    await phone.act(5, "delete");
+    await phone.click("#remove-now");
+    await yuri.until("the bar to say so", "document.getElementById('answering-what').textContent === 'This message was deleted'");
+    await yuri.enter();
+    await yuri.error("too-long", "Not changed. The message was deleted.");
+    await yuri.shot("edit-refused");
+    await yuri.key("Escape");
+    assert.deepEqual([await yuri.eval("document.getElementById('body').value"), await yuri.visible("#answering")], ["Yes, let us, at nine", false]);
+    for (const t of [xena, yuri, phone]) await t.close();
+  }],
+  ["an edit made offline arrives once, or says why not", async () => {
+    const [zoe, abel] = await couple("zoe", "abel");
+    await zoe.say("Tomorow");
+    await zoe.say("Good bye");
+    await abel.says(4, "Good bye");
+    const { browserContextId } = (await call("Target.getTargetInfo", { targetId: zoe.targetId })).targetInfo, phone = await Tab.open(browserContextId, { address: "/#abel" });
+    await phone.says(4, "Good bye");
+    await zoe.cut(true);
+    await zoe.edit(3, "Tomorrow");
+    await zoe.edit(4, "Goodbye");
+    await zoe.until("both to wait", "document.querySelectorAll('#messages .waiting').length === 2");
+    assert.deepEqual((await zoe.texts("#messages .body")).slice(2), ["Tomorrow", "Goodbye"]);
+    await phone.act(4, "delete");
+    await phone.click("#remove-now");
+    await abel.says(4, "This message was deleted");
+    await zoe.cut(false);
+    await zoe.until("the reason", "document.getElementById('status').textContent === 'Not changed. The message was deleted.'", 40_000);
+    await zoe.says(4, "This message was deleted");
+    assert.equal(await zoe.eval("document.getElementById('body').value"), "Goodbye", "what was written is lost");
+    for (const t of [zoe, abel, phone]) await t.says(3, "Tomorrow");
+    // 4 messages, the deletion, and one edit.
+    assert.equal(await abel.count("#messages li"), 4);
+    await zoe.eval("document.getElementById('body').value = ''; document.getElementById('body').oninput()");
+    await zoe.say("Next");
+    await abel.says(7, "Next");
+    for (const t of [zoe, abel, phone]) await t.close();
+  }],
+  ["a message is edited by keyboard alone, and by touch", async () => {
+    const [bea, carl] = await couple("bea", "carl", { width: 390, height: 760 });
+    await bea.say("First");
+    await bea.say("Second");
+    await carl.says(4, "Second");
+    const at = () => bea.eval("[document.activeElement.closest('#messages li')?.dataset.n, document.activeElement.className]"), field = () => bea.eval("[document.activeElement.id, document.getElementById('body').value]");
+    await bea.eval("document.getElementById('body').focus()");
+    await bea.key("Tab", true);
+    assert.deepEqual(await at(), ["4", "round more"]);
+    await bea.key("ArrowUp");
+    assert.deepEqual(await at(), ["3", "round more"]);
+    await bea.enter();
+    assert.equal(await bea.eval("document.activeElement.id"), "act-edit");
+    await bea.key("Escape");
+    assert.deepEqual(await at(), ["3", "round more"]);
+    await bea.enter();
+    await bea.enter();
+    assert.deepEqual(await field(), ["body", "First"]);
+    await bea.key("Escape");
+    assert.deepEqual([await at(), await bea.visible("#answering")], [["3", "round more"], false]);
+    await bea.enter();
+    await bea.enter();
+    await bea.call("Input.insertText", { text: " of all" });
+    await bea.enter();
+    await carl.says(3, "First of all");
+    // One stop for all messages, or the way to the field would be as long as the conversation.
+    assert.equal(await bea.eval("document.querySelectorAll('#messages .more:not([tabindex=\"-1\"])').length"), 1);
+    // On a phone a tap shows the buttons, and pulling a message answers it.
+    await carl.call("Emulation.setTouchEmulationEnabled", { enabled: true });
+    const touch = async (n, ...ways) => {
+      const p = await carl.eval(`(() => { const r = document.querySelector('#messages li[data-n="${n}"] p').getBoundingClientRect(); return { x: r.x + 20, y: r.y + r.height / 2 }; })()`);
+      await carl.call("Input.dispatchTouchEvent", { type: "touchStart", touchPoints: [p] });
+      for (const dx of ways) await carl.call("Input.dispatchTouchEvent", { type: "touchMove", touchPoints: [{ x: p.x + dx, y: p.y }] });
+      await carl.call("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+    };
+    await touch(4);
+    await carl.until("the buttons", `getComputedStyle(document.querySelector('#messages li[data-n="4"] .tools')).opacity === "1"`);
+    await touch(3, 20, 40, 60);
+    await carl.until("the answer to begin", "document.getElementById('answering-what').textContent === 'First of all'");
+    for (const size of [...SIZES, [1280, 800]]) { await bea.size(size); await bea.fits(`tools at ${size}`); }
+    await bea.close(); await carl.close();
+  }],
   ["nothing is pushed out of the list", async () => {
     const una = await Tab.open(await profile(), { width: 320, height: 568 }), long = "a_name_as_long_as_a_name_can_be_";
     assert.equal(long.length, 32);
@@ -1424,7 +1680,7 @@ const chatChecks = [
   }],
   ),
   ["a tab that was away has no hole", async () => {
-    const tab = await Tab.open(await profile(), { before: "{ window.sockets = []; const Honest = WebSocket; window.WebSocket = class extends Honest { constructor(...a) { super(...a); sockets.push(this); } }; }" });
+    const tab = await Tab.open(await profile(), { before: WATCHED });
     await tab.signUp("away");
     const kim = await noBrowser("kim");
     await greet(tab, "kim");
@@ -1536,6 +1792,8 @@ async function noBrowser(username) {
         if (line !== ws) line.close();
       }
     },
+    async answer(n, body) { const all = acks + 1; ws.send(JSON.stringify({ type: "send", client_id: crypto.randomUUID(), conversation, body, quote: { n, from: 0, to: 0 } })); await until("the ack", () => acks === all); },
+    async erase(n) { const all = acks + 1; ws.send(JSON.stringify({ type: "delete", client_id: crypto.randomUUID(), conversation, n })); await until("the ack", () => acks === all); },
     remove: () => fetch(`${site}/delete`, { method: "POST", headers: { ...headers, cookie }, body: JSON.stringify({ secret }) }).then((r) => r.status),
     /** In the conversation that something last happened in. */
     write: () => ws.send(JSON.stringify({ type: "typing", conversation })),
