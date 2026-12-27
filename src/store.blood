@@ -887,10 +887,6 @@ priv fn wipe(user_id: i64) needs { sql.Db } fails { sql.Error } {
         let id = r.id
         let _ = sql"DELETE FROM identities WHERE id = $id".exec()?
     }
-    for r in sql"SELECT id FROM hidden INDEXED BY hidden_by_user WHERE user_id = $user_id".query_as<RowId>()? {
-        let id = r.id
-        let _ = sql"DELETE FROM hidden WHERE id = $id".exec()?
-    }
     for r in sql"SELECT id FROM past INDEXED BY past_by_user WHERE user_id = $user_id".query_as<RowId>()? {
         let id = r.id
         let _ = sql"DELETE FROM past WHERE id = $id".exec()?
@@ -913,7 +909,7 @@ priv fn take_name(user_id: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql"UPDATE users SET username = $name WHERE id = $user_id".exec()?
 }
 
-/// Has the messages of someone who has left looked through.
+/// Has what they hid removed, and the messages of someone who has left looked through. It can be too much for one turn.
 priv fn clear_later(user_id: i64) needs { sql.Db } fails { sql.Error } {
     let _ = sql"INSERT INTO leftovers(user_id, after_id) VALUES($user_id, 0)".exec()?
 }
@@ -924,13 +920,26 @@ priv struct Leftover {
     after_id: i64
 }
 
-/// Looks through the conversations of someone who has left, and deletes those that nobody can read any more
-/// because everyone who was in them has left, too. Looks at up to `limit` of them, and deletes as many messages.
+/// Forgets what someone who has left hid. Then looks through their conversations, and deletes those that nobody can
+/// read any more because everyone who was in them has left, too. Looks at up to `limit` of each, and deletes as many
+/// messages.
 /// Answers whether there may be more to do.
 pub fn clear_leftovers(limit: i64) -> bool needs { sql.Db } fails { sql.Error } {
     let .Some(l) = sql"SELECT user_id, after_id FROM leftovers ORDER BY user_id LIMIT 1".query_opt<Leftover>()? else { return false }
     let user_id = l.user_id
     let after_id = l.after_id
+    let hidden = sql"SELECT id FROM hidden INDEXED BY hidden_by_user WHERE user_id = $user_id LIMIT $limit".query_as<RowId>()?
+    if hidden.len() > 0 {
+        sql.tx_write({ mut t =>
+            provide { sql.InTx(t.id()) } {
+                for r in hidden {
+                    let id = r.id
+                    let _ = sql"DELETE FROM hidden WHERE id = $id".exec()?
+                }
+            }
+        })?
+        return true
+    }
     let rows = sql"SELECT id, conversation_id FROM members INDEXED BY members_by_user WHERE user_id = $user_id AND id > $after_id ORDER BY id LIMIT $limit".query_as<Place>()?
     sql.tx_write({ mut t =>
         provide { sql.InTx(t.id()) } {

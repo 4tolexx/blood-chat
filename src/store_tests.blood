@@ -350,6 +350,21 @@ test "reading that arrives after an account ended leaves nothing of it" {
     }
 }
 
+test "however much someone hid, it doesn't go in one turn" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_users()?
+        let _ = write(["1>ben hi", "2>ada yo"])?
+        sql.exec_script("INSERT INTO hidden(user_id, conversation_id, n) VALUES (1, 1001, 1), (1, 1001, 2), (1, 1001, 3), (1, 1001, 4), (1, 1001, 5), (2, 1001, 1)")?
+        delete_account(1, [1], 20)?
+        for left in [5i64, 3, 1] {
+            assert sql.scalar<i64>("SELECT count(*) FROM hidden WHERE user_id = 1", [])? == left
+            assert clear_leftovers(2)?
+        }
+        while clear_leftovers(2)? {}
+        assert traces(1)?.is_empty() && traces(2)?.contains("hidden")
+    }
+}
+
 test "a conversation goes once everyone in it has left, however little is done in one turn" {
     provide { sql.sqlite.Memory, std.sys.Clock.Test } {
         three_users()?
