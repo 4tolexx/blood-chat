@@ -20,7 +20,7 @@ export const PROBLEMS = {
   email_taken: "That address already belongs to another account.",
   bad_visit: "That login with Google took too long, or began in another browser. Try again.",
   visit_failed: "Google didn’t confirm who you are. Try again, or log in another way.",
-  address_in_use: "You already have an account with this email address. Log in with your password first. Then you can connect Google under “Account”.",
+  address_in_use: "You already have an account with this email address. Log in with your password first. Then you can connect Google under “Your account”.",
   connected_already: "That Google account already belongs to another account here, or yours has another one.",
   too_many_emails: "You have asked for too many links. Try again in an hour.",
   bad_link: "This link no longer works. Links work once and for 30 minutes, so ask for a new one.",

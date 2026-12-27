@@ -156,6 +156,10 @@ class Tab {
     await this.type("#password", password);
     await this.click("#enter");
   }
+  /** Presses something in the menu behind the person's own circle. */
+  async menu(id) { await this.click("#self"); await this.click(`#${id}`); }
+  /** Opens one part of the account window. */
+  async part(name) { await this.click(`#settings [data-part=${name}] > summary`); await this.until(`${name} to open`, `document.querySelector("#settings [data-part=${name}]").open`); }
   /** The recovery key on the screen, once it is confirmed the way a person would. */
   async saveKey() {
     await this.until("the recovery key", "document.getElementById('recovery').open");
@@ -189,7 +193,7 @@ class Tab {
   /** That nothing sticks out sideways, and everything to press is big enough for a finger. */
   async fits(what) {
     assert.ok(await this.eval("document.documentElement.scrollWidth <= innerWidth"), `${what}: the page scrolls sideways`);
-    assert.deepEqual(await this.eval(`[...document.querySelectorAll("button, a, input, textarea")].filter((e) => e.checkVisibility()).filter((e) => { const r = e.getBoundingClientRect(); return r.width < 24 || r.height < 24 || r.left < 0 || r.right > innerWidth; }).map((e) => e.id || e.outerHTML.slice(0, 80))`), [], `${what}: too small, or over the edge`);
+    assert.deepEqual(await this.eval(`[...document.querySelectorAll("button, a, input, textarea, summary")].filter((e) => e.checkVisibility()).filter((e) => { const r = e.getBoundingClientRect(); return r.width < 24 || r.height < 24 || r.left < 0 || r.right > innerWidth; }).map((e) => e.id || e.outerHTML.slice(0, 80))`), [], `${what}: too small, or over the edge`);
   }
   async close() {
     assert.deepEqual(this.problems, []);
@@ -426,6 +430,7 @@ const frontChecks = [
   ["nothing went wrong unseen on the front page", nothingUnseen],
 ];
 const accountChecks = [
+  ...together(
   ["no account is made until the person shows that they have the recovery key", async () => {
     const hal = await profile(), t = await Tab.open(hal);
     await t.account("hal", "short", true);
@@ -461,32 +466,6 @@ const accountChecks = [
     await t.ready();
     await t.close();
   }],
-  ["changing the password needs the old one, and logs out everywhere else", async () => {
-    const [here, there] = [await Tab.open(await profile()), await Tab.open(await profile())];
-    await here.signUp("ida");
-    accountKeys.push(await here.accountKey("ida"));
-    await there.account("ida", PASSWORD);
-    await there.ready();
-    assert.equal(await there.accountKey("ida"), accountKeys.at(-1), "another browser opened another key");
-    await here.click("#settings-open");
-    await here.type("#old-password", "not my password");
-    await here.type("#new-password", NEW_PASSWORD);
-    await here.click("#change-password");
-    await here.error("settings-error", "isn’t your current password");
-    await here.eval("document.getElementById('old-password').value = ''");
-    await here.type("#old-password", PASSWORD);
-    await here.click("#change-password");
-    await here.error("settings-done", "Your password is changed");
-    await here.shot("settings");
-    assert.equal(await here.eval("document.getElementById('old-password').value + document.getElementById('new-password').value"), "");
-    await there.until("the door", "!document.getElementById('door').hidden");
-    await here.click("#settings-close");
-    await here.ready();
-    await there.account("ida", NEW_PASSWORD);
-    await there.ready();
-    assert.equal(await there.accountKey("ida"), accountKeys.at(-1), "the account key changed with the password");
-    await here.close(); await there.close();
-  }],
   ["a password can be seen while it is typed, and is covered once it is sent", async () => {
     const t = await Tab.open(await profile(), { width: 390, height: 760 });
     const kind = () => t.eval("document.getElementById('password').type");
@@ -505,16 +484,192 @@ const accountChecks = [
     assert.equal(await t.eval("[...document.querySelectorAll('input')].filter((i) => i.autocomplete.endsWith('-password') && !document.getElementById(`${i.id}-show`)).length"), 0, "a password field without the button");
     await t.close();
   }],
+  ["the menu opens and closes as people expect", async () => {
+    const t = await Tab.open(await profile(), { width: 390, height: 760 });
+    await t.signUp("max");
+    const open = () => t.visible("#menu"), focus = () => t.eval("document.activeElement.id"), shut = () => t.until("the menu to close", "!document.getElementById('menu').checkVisibility()");
+    const press = async (key, code, text) => { for (const type of ["keyDown", "keyUp"]) await t.call("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode: code, text: type === "keyDown" ? text : undefined }); };
+    assert.ok(!(await open()));
+    await t.click("#self");
+    assert.deepEqual([await open(), await t.eval("document.getElementById('self').ariaExpanded"), await t.text("#menu p")], [true, "true", "Logged in as max"]);
+    await t.fits("the menu");
+    await t.shot("phone-menu");
+    await t.click("#self");
+    await shut();
+    await t.click("#self");
+    await t.click("#people h1");
+    await shut();
+    // The same with the keyboard.
+    await t.eval("document.getElementById('self').focus()");
+    await press("Enter", 13, "\r");
+    assert.ok(await open());
+    await press("Tab", 9);
+    assert.equal(await focus(), "settings-open");
+    await press("Escape", 27);
+    await shut();
+    assert.deepEqual([await focus(), await t.eval("document.getElementById('self').ariaExpanded")], ["self", "false"]);
+    await press("Tab", 9);
+    assert.equal(await focus(), "find-name", "Tab goes through what is closed");
+    // Going on past its end closes it, too.
+    await t.click("#self");
+    for (let i = 0; i < 3; i++) await press("Tab", 9);
+    await shut();
+    // The window gives the focus back, and a press beside it closes it.
+    await t.size([1100, 720]);
+    await t.menu("settings-open");
+    assert.deepEqual([await open(), await t.eval("document.getElementById('settings').open")], [false, true]);
+    await press("Escape", 27);
+    await t.until("the window to close", "!document.getElementById('settings').open");
+    assert.equal(await focus(), "self");
+    await t.menu("settings-open");
+    const mouse = (type, x, y) => t.call("Input.dispatchMouseEvent", { type, x, y, button: "left", clickCount: 1 });
+    // Not when a text is being selected and the mouse leaves the window.
+    await t.part("password");
+    const field = await t.eval("(() => { const r = document.getElementById('old-password').getBoundingClientRect(); return [r.x + 20, r.y + 20]; })()");
+    await mouse("mousePressed", ...field); await mouse("mouseMoved", 5, 300); await mouse("mouseReleased", 5, 300);
+    assert.ok(await t.eval("document.getElementById('settings').open"), "selecting a text closes the window");
+    await mouse("mousePressed", 5, 300); await mouse("mouseReleased", 5, 300);
+    await t.until("the window to close", "!document.getElementById('settings').open");
+    await t.close();
+  }],
+  ["each part of the account window says itself what happened", async () => {
+    const t = await Tab.open(await profile(), { width: 320, height: 568 });
+    await t.signUp("nia");
+    await t.menu("settings-open");
+    const said = () => t.eval("[...document.querySelectorAll('#settings :is(.error, [role=status])')].filter((e) => e.textContent).map((e) => e.id)");
+    for (const name of ["password", "key", "sessions", "delete"]) { await t.part(name); await t.fits(`the account window, ${name}`); await t.shot(`part-${name}`); }
+    await t.part("key");
+    assert.equal(await t.count("#settings [data-part][open]"), 1);
+    await t.type("#key-password", "not my password");
+    await t.click("#change-recovery");
+    await t.error("key-error", "isn’t your current password");
+    assert.deepEqual([await said(), await t.visible("#key-error")], [["key-error"], true]);
+    await t.part("password");
+    await t.type("#new-password", "half of a new");
+    await t.click("#settings-close");
+    await t.until("nothing to be left in it", "!document.getElementById('settings').open && ![...document.querySelectorAll('#settings input')].some((i) => i.value) && !document.querySelector('#settings [data-part][open]')");
+    assert.deepEqual(await said(), []);
+    await t.close();
+  }],
+  ["a hint under a new password says what it still lacks, and a common one is refused", async () => {
+    const t = await Tab.open(await profile(), { width: 390, height: 760 });
+    assert.ok(!(await t.visible("#password-hint")), "a hint for a password that exists already");
+    await t.click("#switch");
+    await t.error("password-hint", "At least 8 characters, and any will do.");
+    await t.shot("phone-sign-up");
+    await t.type("#username", "Longname");
+    for (const [more, words] of [["pass", "4 more characters."], ["wor", "1 more character."], ["d", "Too easy to guess."], ["s of a giraffe", "Long enough."]]) {
+      await t.type("#password", more);
+      await t.error("password-hint", words);
+    }
+    for (const bad of ["Password2026!", "longname1"]) {
+      await t.eval("document.getElementById('password').value = ''");
+      await t.type("#password", bad);
+      await t.click("#enter");
+      await t.error("account-error", "one of the first that others would try");
+    }
+    await t.shot("phone-common-password");
+    assert.ok(!(await t.eval("document.getElementById('recovery').open")));
+    await t.close();
+  }],
+  ["the account shows where it is logged in, and any other place can be logged out", async () => {
+    const [here, there, third] = [await Tab.open(await profile(), { width: 390, height: 760 }), await Tab.open(await profile()), await Tab.open(await profile())];
+    await here.signUp("lea");
+    for (const t of [there, third]) { await t.account("lea", PASSWORD); await t.ready(); }
+    await here.menu("settings-open");
+    await here.until("the list", "document.querySelectorAll('#sessions li').length === 3");
+    assert.equal(await here.text("#places"), "3 places");
+    await here.shot("phone-settings");
+    await here.part("sessions");
+    const rows = await here.texts("#sessions li");
+    assert.equal(rows.filter((r) => r.includes("This browser")).length, 1); assert.equal(await here.count("#sessions button"), 2);
+    assert.ok(rows.every((r) => /^Chrome on Linux\n/.test(r) && r.includes("from 10.0.0.") && r.includes("logged in today")), rows.join("; "));
+    assert.ok(await here.eval("document.documentElement.scrollWidth <= innerWidth && document.getElementById('settings').scrollWidth <= document.getElementById('settings').clientWidth"), "the page scrolls sideways");
+    await here.shot("phone-places");
+    await here.click("#sessions button");
+    await here.shot("phone-sessions");
+    await here.error("sessions-done", "It is logged out.");
+    const isOut = (t) => t.eval("!document.getElementById('door').hidden");
+    await until("one of them out", async () => (await isOut(there)) !== (await isOut(third)));
+    await here.click("#end-others");
+    await here.error("sessions-done", "logged out everywhere else");
+    for (const t of [there, third]) await t.until("the door", "!document.getElementById('door').hidden");
+    assert.equal(await here.count("#sessions li"), 1); assert.ok(!(await here.visible("#end-others")));
+    for (const t of [here, there, third]) await t.close();
+  }],
+  ["a deleted account is gone, and its messages stay with the others under no name", async () => {
+    const [sue, tom] = [await Tab.open(await profile()), await Tab.open(await profile())];
+    await sue.signUp("sue"); await tom.signUp("tom");
+    await sue.eval("location.hash = 'tom'");
+    await sue.until("the conversation", "document.getElementById('peer').textContent === 'tom'");
+    await sue.say("I will be gone soon");
+    await tom.until("the message", "document.querySelector('#talks .last')?.textContent === 'I will be gone soon'");
+    await sue.menu("settings-open");
+    await sue.part("delete");
+    await sue.click("#delete-start");
+    await sue.type("#delete-password", "not my password");
+    await sue.click("#delete-now");
+    await sue.error("delete-error", "isn’t your current password");
+    await sue.shot("delete");
+    await sue.click("#delete-cancel");
+    assert.ok(!(await sue.visible("#delete")) && await sue.visible("#delete-start"));
+    await sue.click("#delete-start");
+    await sue.type("#delete-password", PASSWORD);
+    await sue.click("#delete-now");
+    await sue.error("account-done", "Your account is deleted.");
+    assert.equal(await sue.accountKey("sue"), null);
+    assert.ok(!(await sue.eval("JSON.stringify({ ...localStorage, ...sessionStorage })")).includes("tom"));
+    await sue.account("sue", PASSWORD);
+    await sue.error("account-error", "match");
+    await tom.eval("location.reload()");
+    await tom.until("the message", "document.querySelector('#talks strong')?.textContent === 'Deleted account'");
+    await tom.click("#talks a");
+    await tom.until("the conversation", "document.getElementById('peer').textContent === 'Deleted account'");
+    assert.deepEqual([await tom.visible("#composer"), await tom.visible("#gone"), await tom.text("#peer-status")], [false, true, ""]);
+    assert.ok((await tom.text("#messages")).includes("I will be gone soon"));
+    await tom.shot("deleted-account");
+    await tom.until("it is read", "!document.querySelector('.count')");
+    await sue.close(); await tom.close();
+  }],
+  ),
+  ["changing the password needs the old one, and logs out everywhere else", async () => {
+    const [here, there] = [await Tab.open(await profile()), await Tab.open(await profile())];
+    await here.signUp("ida");
+    accountKeys.push(await here.accountKey("ida"));
+    await there.account("ida", PASSWORD);
+    await there.ready();
+    assert.equal(await there.accountKey("ida"), accountKeys.at(-1), "another browser opened another key");
+    await here.menu("settings-open");
+    await here.part("password");
+    await here.type("#old-password", "not my password");
+    await here.type("#new-password", NEW_PASSWORD);
+    await here.click("#change-password");
+    await here.error("password-error", "isn’t your current password");
+    await here.eval("document.getElementById('old-password').value = ''");
+    await here.type("#old-password", PASSWORD);
+    await here.click("#change-password");
+    await here.error("password-done", "Your password is changed");
+    await here.shot("settings");
+    assert.equal(await here.eval("document.getElementById('old-password').value + document.getElementById('new-password').value"), "");
+    await there.until("the door", "!document.getElementById('door').hidden");
+    await here.click("#settings-close");
+    await here.ready();
+    await there.account("ida", NEW_PASSWORD);
+    await there.ready();
+    assert.equal(await there.accountKey("ida"), accountKeys.at(-1), "the account key changed with the password");
+    await here.close(); await there.close();
+  }],
   ["a new recovery key replaces the old one, and brings back an account whose password is forgotten", async () => {
     const t = await Tab.open(await profile(), { width: 390, height: 760 });
     const old = await t.signUp("joy");
     accountKeys.push(await t.accountKey("joy"));
-    await t.click("#settings-open");
-    await t.type("#old-password", PASSWORD);
+    await t.menu("settings-open");
+    await t.part("key");
+    await t.type("#key-password", PASSWORD);
     await t.click("#change-recovery");
     const now = await t.saveKey();
     assert.notEqual(now, old);
-    await t.error("settings-done", "new recovery key works");
+    await t.error("key-done", "new recovery key works");
     await t.click("#settings-close");
     // Someone else, or the same person on a new computer.
     const other = await Tab.open(await profile(), { width: 390, height: 760 });
@@ -543,87 +698,11 @@ const accountChecks = [
     await t.error("account-error", "match");
     await t.close(); await other.close();
   }],
-  ["a hint under a new password says what it still lacks, and a common one is refused", async () => {
-    const t = await Tab.open(await profile(), { width: 390, height: 760 });
-    assert.ok(!(await t.visible("#password-hint")), "a hint for a password that exists already");
-    await t.click("#switch");
-    await t.error("password-hint", "At least 8 characters, and any will do.");
-    await t.shot("phone-sign-up");
-    await t.type("#username", "Longname");
-    for (const [more, words] of [["pass", "4 more characters."], ["wor", "1 more character."], ["d", "Too easy to guess."], ["s of a giraffe", "Long enough."]]) {
-      await t.type("#password", more);
-      await t.error("password-hint", words);
-    }
-    for (const bad of ["Password2026!", "longname1"]) {
-      await t.eval("document.getElementById('password').value = ''");
-      await t.type("#password", bad);
-      await t.click("#enter");
-      await t.error("account-error", "one of the first that others would try");
-    }
-    await t.shot("phone-common-password");
-    assert.ok(!(await t.eval("document.getElementById('recovery').open")));
-    await t.close();
-  }],
-  ["the account shows where it is logged in, and any other place can be logged out", async () => {
-    const [here, there, third] = [await Tab.open(await profile(), { width: 390, height: 760 }), await Tab.open(await profile()), await Tab.open(await profile())];
-    await here.signUp("lea");
-    for (const t of [there, third]) { await t.account("lea", PASSWORD); await t.ready(); }
-    await here.click("#settings-open");
-    await here.until("the list", "document.querySelectorAll('#sessions li').length === 3");
-    const rows = await here.texts("#sessions li");
-    assert.equal(rows.filter((r) => r.includes("This browser")).length, 1); assert.equal(await here.count("#sessions button"), 2);
-    assert.ok(rows.every((r) => /^Chrome on Linux\n/.test(r) && r.includes("from 10.0.0.") && r.includes("logged in today")), rows.join("; "));
-    assert.ok(await here.eval("document.documentElement.scrollWidth <= innerWidth && document.getElementById('settings').scrollWidth <= document.getElementById('settings').clientWidth"), "the page scrolls sideways");
-    await here.shot("phone-settings");
-    await here.click("#sessions button");
-    await here.shot("phone-sessions");
-    await here.error("sessions-done", "It is logged out.");
-    const isOut = (t) => t.eval("!document.getElementById('door').hidden");
-    await until("one of them out", async () => (await isOut(there)) !== (await isOut(third)));
-    await here.click("#end-others");
-    await here.error("sessions-done", "logged out everywhere else");
-    for (const t of [there, third]) await t.until("the door", "!document.getElementById('door').hidden");
-    assert.equal(await here.count("#sessions li"), 1); assert.ok(!(await here.visible("#end-others")));
-    for (const t of [here, there, third]) await t.close();
-  }],
-  ["a deleted account is gone, and its messages stay with the others under no name", async () => {
-    const [sue, tom] = [await Tab.open(await profile()), await Tab.open(await profile())];
-    await sue.signUp("sue"); await tom.signUp("tom");
-    await sue.eval("location.hash = 'tom'");
-    await sue.until("the conversation", "document.getElementById('peer').textContent === 'tom'");
-    await sue.say("I will be gone soon");
-    await tom.until("the message", "document.querySelector('#talks .last')?.textContent === 'I will be gone soon'");
-    await sue.click("#settings-open");
-    await sue.click("#delete-start");
-    await sue.type("#delete-password", "not my password");
-    await sue.click("#delete-now");
-    await sue.error("delete-error", "isn’t your current password");
-    await sue.shot("delete");
-    await sue.click("#delete-cancel");
-    assert.ok(!(await sue.visible("#delete")) && await sue.visible("#delete-start"));
-    await sue.click("#delete-start");
-    await sue.type("#delete-password", PASSWORD);
-    await sue.click("#delete-now");
-    await sue.error("account-done", "Your account is deleted.");
-    assert.equal(await sue.accountKey("sue"), null);
-    assert.ok(!(await sue.eval("JSON.stringify({ ...localStorage, ...sessionStorage })")).includes("tom"));
-    await sue.account("sue", PASSWORD);
-    await sue.error("account-error", "match");
-    await tom.eval("location.reload()");
-    await tom.until("the message", "document.querySelector('#talks strong')?.textContent === 'Deleted account'");
-    await tom.click("#talks a");
-    await tom.until("the conversation", "document.getElementById('peer').textContent === 'Deleted account'");
-    assert.deepEqual([await tom.visible("#composer"), await tom.visible("#gone"), await tom.text("#peer-status")], [false, true, ""]);
-    assert.ok((await tom.text("#messages")).includes("I will be gone soon"));
-    await tom.shot("deleted-account");
-    await tom.until("it is read", "!document.querySelector('.count')");
-    await sue.close(); await tom.close();
-  }],
   ["a lying server gets no secret, and no key of its choice is taken for ours", async () => {
     const t = await Tab.open(await profile());
     await t.signUp("kim");
     accountKeys.push(await t.accountKey("kim"));
-    const out = async () => { await t.click("#logout"); await t.until("the door", "!document.getElementById('door').hidden"); };
+    const out = async () => { await t.menu("logout"); await t.until("the door", "!document.getElementById('door').hidden"); };
     const refused = async () => {
       await t.eval("document.getElementById('account').reset()");
       await t.account("kim", PASSWORD);
@@ -903,7 +982,7 @@ const chatChecks = [
     await other.ready();
     // The end of the connection arrives before the answer to the request, which can happen by itself too.
     await ada.eval("{ const honest = window.fetch; window.fetch = async (...a) => { const r = await honest(...a); if (a[0] === '/logout') await new Promise((ok) => setTimeout(ok, 300)); return r; }; }");
-    await ada.click("#logout");
+    await ada.menu("logout");
     for (const t of [ada, other]) {
       await t.until("the door", "!document.getElementById('door').hidden");
       assert.equal(await t.count("#messages li, #talks li"), 0);
@@ -1225,8 +1304,8 @@ const emailChecks = [
     await ada.click("#link-close");
     await ada.ready();
     assert.ok(!(await ada.visible("#door")));
-    await ada.click("#settings-open");
-    await ada.until("the address", "document.getElementById('email-now').textContent.includes('ada@example.org')");
+    await ada.menu("settings-open");
+    await ada.until("the address", "document.getElementById('email-now').textContent === 'ada@example.org'");
     await ada.shot("email-settings");
     await ada.click("#settings-close");
   }],
@@ -1391,13 +1470,14 @@ const emailChecks = [
     await t.close();
   }],
   ["an address can be changed, every session hears of it, and the old one no longer logs in", async () => {
-    await ben.click("#settings-open");
+    await ben.menu("settings-open");
     await ben.until("the address", "document.getElementById('email-now').textContent.includes('ben@example.org')");
-    await ben.type("#old-password", NEW_PASSWORD);
+    await ben.part("email");
+    await ben.type("#email-password", NEW_PASSWORD);
     await ben.type("#new-email", "benjamin@example.org");
     await ben.click("#change-email");
-    await ben.error("settings-done", "We sent a link to benjamin@example.org");
-    assert.ok(await ben.eval("(() => { const r = document.getElementById('settings-done').getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; })()"), "the answer is out of sight");
+    await ben.error("email-done", "We sent a link to benjamin@example.org");
+    assert.ok(await ben.eval("(() => { const r = document.getElementById('email-done').getBoundingClientRect(); return r.top >= 0 && r.bottom <= innerHeight; })()"), "the answer is out of sight");
     await ben.click("#settings-close");
     assert.equal((await post("/email/confirm", { token: await link("benjamin@example.org", "Confirm", "confirm") })).status, 200);
     await ben.error("status", "email address of your account was changed");
@@ -1428,8 +1508,10 @@ const emailChecks = [
     await t.ready();
     assert.equal(await t.text("#me"), "gia");
     accountKeys.push(await t.accountKey("gia"));
-    await t.click("#settings-open");
-    await t.until("the ways in", "document.getElementById('no-password').checkVisibility()");
+    await t.menu("settings-open");
+    await t.until("the ways in", "!document.getElementById('no-password').hidden");
+    assert.deepEqual(await t.eval("[...document.querySelectorAll('#settings [data-part]')].filter((p) => p.checkVisibility()).map((p) => p.dataset.part)"), ["password", "sessions", "delete"], "offers what needs a password");
+    await t.part("password");
     assert.ok(!(await t.visible("#old-password")));
     await t.shot("google-account");
     await t.click("#ask-password");
@@ -1451,7 +1533,7 @@ const emailChecks = [
     await other.click("#google");
     await other.ready();
     assert.equal(await other.text("#me"), "gia");
-    await other.click("#logout");
+    await other.menu("logout");
     await other.until("the door", "!document.getElementById('door').hidden");
     await other.account("gia", PASSWORD);
     await other.ready();
@@ -1472,25 +1554,27 @@ const emailChecks = [
     await phone.click("#google");
     await phone.error("account-error", "already have an account with this email address");
     await phone.shot("google-in-use");
-    await t.click("#settings-open");
+    await t.menu("settings-open");
     await t.until("the button", "document.getElementById('change-google').textContent === 'Connect Google'");
-    await t.type("#old-password", "not my password");
+    await t.part("google");
+    await t.type("#google-password", "not my password");
     await t.click("#change-google");
-    await t.error("settings-error", "isn’t your current password");
+    await t.error("google-error", "isn’t your current password");
     assert.equal(t.visits, undefined, "Google was asked without the password");
-    await t.eval("document.getElementById('old-password').value = ''");
-    await t.type("#old-password", PASSWORD);
+    await t.eval("document.getElementById('google-password').value = ''");
+    await t.type("#google-password", PASSWORD);
     await t.click("#change-google");
-    await t.error("settings-done", "Google is connected");
+    await t.error("google-done", "Google is connected");
+    assert.deepEqual([await t.visible("#google-done"), await t.eval("sessionStorage.length")], [true, 0], "it doesn't say so where it began");
     assert.equal(await t.text("#change-google"), "Disconnect Google");
     await t.shot("google-connected");
     await mailbox.next("hal@gmail.com", "was changed");
     await phone.click("#google");
     await phone.ready();
     assert.equal(await phone.text("#me"), "hal");
-    await t.type("#old-password", PASSWORD);
+    await t.type("#google-password", PASSWORD);
     await t.click("#change-google");
-    await t.error("settings-done", "Google is disconnected");
+    await t.error("google-done", "Google is disconnected");
     await phone.until("the door", "!document.getElementById('door').hidden");
     await t.ready();
     await phone.close(); await t.close();
@@ -1504,11 +1588,12 @@ const emailChecks = [
     await t.click("#enter");
     await t.saveKey();
     await t.ready();
-    const open = async () => { await t.click("#settings-open"); await t.until("the ways in", "document.getElementById('no-password').checkVisibility()"); };
+    const open = async () => { await t.menu("settings-open"); await t.until("the ways in", "!document.getElementById('no-password').hidden"); await t.part("delete"); };
     await open();
     t.person = { sub: "4005", email: "other@gmail.com" };
     await t.click("#delete-start");
-    await t.error("settings-error", "Nothing was deleted");
+    await t.error("delete-error", "Nothing was deleted");
+    assert.ok(await t.visible("#delete-error"), "it doesn't say so where it began");
     t.person = gus;
     await t.click("#delete-start");
     await t.until("the last question", "document.getElementById('delete-proved').checkVisibility()");
@@ -1603,7 +1688,7 @@ const emailChecks = [
     await t.close();
   }],
   ["logging out leaves no address in the page", async () => {
-    await ada.click("#logout");
+    await ada.menu("logout");
     await ada.until("the door", "!document.getElementById('door').hidden");
     assert.ok(!(await ada.eval("document.documentElement.outerHTML + JSON.stringify({ ...localStorage, ...sessionStorage })")).includes("example.org"));
   }],
@@ -1627,6 +1712,11 @@ const emailChecks = [
     await t.account("ada", NEW_PASSWORD);
     await t.ready();
     await t.close();
+  }],
+  ["emails call the buttons of the page as the page does", async () => {
+    const page = await ada.eval("[...document.querySelectorAll('button, h2')].map((e) => e.textContent.trim())"), named = new Set(mailbox.mails.flatMap((m) => [...m.text.matchAll(/(?:choose|under)\s+"([^"]+)"/g)].map((n) => n[1])));
+    assert.ok(named.size >= 2, [...named].join());
+    for (const name of named) assert.ok(page.includes(name), `an email sends people to “${name}”, which the page doesn't have`);
   }],
   ["no password, key or link is in the database, its log or the server's log", async () => {
     const found = await databaseSearch();
@@ -1668,7 +1758,7 @@ try {
   console.log(`FAIL  ${e.message}\n${e.stack}`);
   let n = 0;
   for (const t of tabs.values()) {
-    const said = await t.eval("['account-error', 'account-done', 'settings-error', 'settings-done', 'sessions-error', 'delete-error', 'recovery-error', 'link-title', 'link-text', 'link-error', 'inbox-title', 'inbox-text', 'inbox-error', 'inbox-done', 'status'].map((id) => document.getElementById(id).textContent).filter(Boolean).join(' / ')").catch(() => null);
+    const said = await t.eval("['account-error', 'account-done', 'password-error', 'password-done', 'key-error', 'email-error', 'google-error', 'sessions-error', 'delete-error', 'recovery-error', 'link-title', 'link-text', 'link-error', 'inbox-title', 'inbox-text', 'inbox-error', 'inbox-done', 'status'].map((id) => document.getElementById(id).textContent).filter(Boolean).join(' / ')").catch(() => null);
     if (said === null) continue; // Closed.
     console.log(`      tab ${++n} said: ${said}`);
     await t.shot(`failed-${n}`).catch(() => {});

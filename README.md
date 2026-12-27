@@ -100,7 +100,7 @@ Then take the `#` away from the last line of the `Caddyfile` and from the two li
 The server only ever calls its own machine. Caddy or nginx makes the secure connection and refuses anything that can't prove to be Google.
 
 - Someone new chooses a username and gets a recovery key, but needs no password. They can set one later with a link by email, and need it for the Android app, which has no Google login.
-- An account that has the same address is never opened or connected by itself. Its owner logs in first and connects Google under "Account".
+- An account that has the same address is never opened or connected by itself. Its owner logs in first and connects Google under "Your account".
 - If Google can't be reached, every other way to log in still works. The log says why.
 
 To try it on your own computer, use the redirect URI `http://127.0.0.1:3000/login/google/back`, open the page under `127.0.0.1` and not `localhost`, and run Caddy in Docker:

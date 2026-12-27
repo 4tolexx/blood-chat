@@ -31,6 +31,15 @@
   <symbol id="i-back" viewBox="0 0 24 24"><path d="M14.5 5.5 8 12l6.5 6.5"/></symbol>
   <symbol id="i-sent" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
   <symbol id="i-read" viewBox="0 0 24 24"><path d="m1.5 12.5 4.5 4.5 9.5-9.5M11.5 16.5l.5.5 9.5-9.5"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9.5 6 6 6-6"/></symbol>
+  <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+  <symbol id="i-person" viewBox="0 0 24 24"><circle cx="12" cy="8.2" r="3.9"/><path d="M4.8 20c.6-3.8 3.4-5.8 7.2-5.8s6.6 2 7.2 5.8"/></symbol>
+  <symbol id="i-leave" viewBox="0 0 24 24"><path d="M10 4.5H6.5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2H10M15 8l4 4-4 4M19 12H9.5"/></symbol>
+  <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="9.5" rx="2.5"/><path d="M8.3 10.5V8a3.7 3.7 0 0 1 7.4 0v2.5"/></symbol>
+  <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15.5" r="4"/><path d="m11 12.5 8-8M15.5 8l3 3"/></symbol>
+  <symbol id="i-mail" viewBox="0 0 24 24"><rect x="3.5" y="5.5" width="17" height="13" rx="2.5"/><path d="m4.5 8 7.5 5.5L19.5 8"/></symbol>
+  <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 14a4 4 0 0 0 5.7 0l3-3A4 4 0 0 0 13 5.3l-1.200 1.200M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1.200-1.200"/></symbol>
+  <symbol id="i-bin" viewBox="0 0 24 24"><path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l.8 12.5h9.4L17.5 7"/></symbol>
   <symbol id="i-pen" viewBox="0 0 24 24"><path d="m5 19 .9-3.9L16.3 4.7a1.7 1.7 0 0 1 2.4 0l.6.6a1.7 1.7 0 0 1 0 2.4L8.9 18.1z"/></symbol>
   <symbol id="i-reply" viewBox="0 0 24 24"><path d="M9.5 6l-5 5 5 5M5 11h8.5a6 6 0 0 1 6 6v1"/></symbol>
   <symbol id="i-laptop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="10" rx="2"/><path d="M2.8 19h18.4"/></symbol>
@@ -129,7 +138,7 @@
     </section>
     <section class="point">
       <div class="say"><h2>See where you’re logged in, and end it.</h2><p>Lost a phone, or used a friend’s laptop? Log it out from here. You can also delete your account at any time.</p></div>
-      <div class="card"><ul id="where">
+      <div class="card"><ul id="where" class="places">
         <li><span class="thing"><svg class="icon" aria-hidden="true"><use href="#i-laptop"/></svg></span><div><b>Chrome on Linux</b><p>Used just now</p></div><span>This one</span></li>
         <li><span class="thing"><svg class="icon" aria-hidden="true"><use href="#i-phone"/></svg></span><div><b>Safari on iPhone</b><p>Last used yesterday</p></div><button type="button" class="plain" aria-label="Log out Safari on iPhone">Log out</button></li>
         <li><span class="thing"><svg class="icon" aria-hidden="true"><use href="#i-laptop"/></svg></span><div><b>Firefox on Windows</b><p>Last used 3 weeks ago</p></div><button type="button" class="plain" aria-label="Log out Firefox on Windows">Log out</button></li>
@@ -154,9 +163,13 @@
   <p id="status" role="status"></p>
   <nav id="people" aria-label="Conversations">
     <header>
-      <h1 id="me"></h1>
-      <button id="settings-open" type="button" class="plain">Account</button>
-      <button id="logout" type="button" class="plain">Log out</button>
+      <h1>Chats</h1>
+      <button id="self" type="button" aria-label="Your account" aria-controls="menu" aria-expanded="false"></button>
+      <div id="menu" hidden>
+        <p>Logged in as <strong id="me"></strong></p>
+        <button id="settings-open" type="button"><svg class="icon" aria-hidden="true"><use href="#i-person"/></svg>Your account</button>
+        <button id="logout" type="button"><svg class="icon" aria-hidden="true"><use href="#i-leave"/></svg>Log out</button>
+      </div>
     </header>
     <form id="find">
       <label for="find-name" class="sr">Find someone, or write to a new person</label>
@@ -201,59 +214,97 @@
 </div>
 
 <dialog id="settings" aria-labelledby="settings-title">
-  <h2 id="settings-title">Your account</h2>
-  <form id="change">
-    <div id="no-password" hidden>
-      <p>You log in with Google and have no password. With one you can also log in without Google, change your address and make a new recovery key.</p>
-      <button id="ask-password" type="button">Send me a link to set one</button>
-    </div>
-    <div id="with-password">
-    <label for="old-password">Current password</label>
-    <input id="old-password" type="password" autocomplete="current-password" required>
-    <label for="new-password">New password</label>
-    <input id="new-password" type="password" autocomplete="new-password" aria-describedby="new-hint">
-    <p id="new-hint"></p>
-    <button id="change-password">Change password</button>
-    <p class="quiet">Lost your recovery key? Make a new one with your current password. The old one stops working.</p>
-    <button id="change-recovery">Make a new recovery key</button>
-    <div id="email-part" hidden>
-      <p id="email-now" class="quiet"></p>
-      <label for="new-email">New email address</label>
-      <input id="new-email" type="text" inputmode="email" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="254">
-      <button id="change-email">Send a link to confirm it</button>
-    </div>
-    <div id="google-part" hidden>
-      <p id="google-now" class="quiet"></p>
-      <button id="change-google"></button>
-    </div>
-    </div>
-    <p id="settings-error" class="error" role="alert"></p>
-    <p id="settings-done" role="status"></p>
-  </form>
-  <section aria-labelledby="sessions-title">
-    <h3 id="sessions-title">Where you are logged in</h3>
-    <ul id="sessions"></ul>
-    <button id="end-others" type="button" hidden>Log out everywhere else</button>
-    <p id="sessions-error" class="error" role="alert"></p>
-    <p id="sessions-done" role="status"></p>
-  </section>
-  <section aria-labelledby="delete-title">
-    <h3 id="delete-title">Delete your account</h3>
-    <p>Your name, email address, keys and logins are deleted for good. Messages you sent stay with the people you wrote to, marked as from a deleted account. Nobody can take your username again, you included.</p>
-    <button id="delete-start" type="button">Delete my account…</button>
-    <form id="delete" hidden>
-      <div id="delete-secret">
-        <label for="delete-password">Your password, to show that it’s you</label>
-        <input id="delete-password" type="password" autocomplete="current-password" required>
+  <header>
+    <h2 id="settings-title" tabindex="-1" autofocus>Your account</h2>
+    <button id="settings-close" type="button" class="round" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+  </header>
+  <details name="part" data-part="password">
+    <summary><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg><span>Password<small id="password-now"></small></span><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></summary>
+    <div>
+      <div id="no-password" hidden>
+        <p>You log in with Google and have no password. With one you can also log in without Google, change your address and make a new recovery key.</p>
+        <button id="ask-password" type="button">Send me a link to set one</button>
       </div>
-      <p id="delete-proved" hidden></p>
-      <button id="delete-now">Delete it for good</button>
-      <button id="delete-cancel" type="button" class="plain">Keep my account</button>
-    </form>
-    <p id="delete-error" class="error" role="alert"></p>
-    <p id="delete-done" role="status"></p>
-  </section>
-  <button id="settings-close" type="button" class="plain">Close</button>
+      <form id="password-form">
+        <label for="old-password">Current password</label>
+        <input id="old-password" type="password" autocomplete="current-password" required>
+        <label for="new-password">New password</label>
+        <input id="new-password" type="password" autocomplete="new-password" aria-describedby="new-hint">
+        <p id="new-hint"></p>
+        <button id="change-password">Change password</button>
+      </form>
+      <p id="password-error" class="error" role="alert"></p>
+      <p id="password-done" role="status"></p>
+    </div>
+  </details>
+  <details name="part" data-part="key">
+    <summary><svg class="icon" aria-hidden="true"><use href="#i-key"/></svg><span>Recovery key<small>Brings your account back if you forget your password</small></span><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></summary>
+    <div>
+      <form id="key-form">
+        <p>Lost it? Make a new one. The old one stops working.</p>
+        <label for="key-password">Current password</label>
+        <input id="key-password" type="password" autocomplete="current-password" required>
+        <button id="change-recovery">Make a new recovery key</button>
+      </form>
+      <p id="key-error" class="error" role="alert"></p>
+      <p id="key-done" role="status"></p>
+    </div>
+  </details>
+  <details name="part" data-part="email" hidden>
+    <summary><svg class="icon" aria-hidden="true"><use href="#i-mail"/></svg><span>Email address<small id="email-now"></small></span><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></summary>
+    <div>
+      <form id="email-form">
+        <p>You can log in with it, and set a new password if you forget yours.</p>
+        <label for="email-password">Current password</label>
+        <input id="email-password" type="password" autocomplete="current-password" required>
+        <label for="new-email">New email address</label>
+        <input id="new-email" type="text" inputmode="email" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="254">
+        <button id="change-email">Send a link to confirm it</button>
+      </form>
+      <p id="email-error" class="error" role="alert"></p>
+      <p id="email-done" role="status"></p>
+    </div>
+  </details>
+  <details name="part" data-part="google" hidden>
+    <summary><svg class="icon" aria-hidden="true"><use href="#i-link"/></svg><span>Google<small id="google-state"></small></span><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></summary>
+    <div>
+      <form id="google-form">
+        <p id="google-now"></p>
+        <label for="google-password">Current password</label>
+        <input id="google-password" type="password" autocomplete="current-password" required>
+        <button id="change-google"></button>
+      </form>
+      <p id="google-error" class="error" role="alert"></p>
+      <p id="google-done" role="status"></p>
+    </div>
+  </details>
+  <details name="part" data-part="sessions">
+    <summary><svg class="icon" aria-hidden="true"><use href="#i-laptop"/></svg><span>Where you are logged in<small id="places"></small></span><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></summary>
+    <div>
+      <ul id="sessions" class="places"></ul>
+      <button id="end-others" type="button" class="soft" hidden>Log out everywhere else</button>
+      <p id="sessions-error" class="error" role="alert"></p>
+      <p id="sessions-done" role="status"></p>
+    </div>
+  </details>
+  <details name="part" data-part="delete">
+    <summary><svg class="icon" aria-hidden="true"><use href="#i-bin"/></svg><span>Delete your account<small>For good. Nobody can undo it</small></span><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></summary>
+    <div>
+      <p>Your name, email address, keys and logins are deleted for good. Messages you sent stay with the people you wrote to, marked as from a deleted account. Nobody can take your username again, you included.</p>
+      <button id="delete-start" type="button" class="soft">Delete my account…</button>
+      <form id="delete" hidden>
+        <div id="delete-secret">
+          <label for="delete-password">Your password, to show that it’s you</label>
+          <input id="delete-password" type="password" autocomplete="current-password" required>
+        </div>
+        <p id="delete-proved" hidden></p>
+        <button id="delete-now">Delete it for good</button>
+        <button id="delete-cancel" type="button" class="plain">Keep my account</button>
+      </form>
+      <p id="delete-error" class="error" role="alert"></p>
+      <p id="delete-done" role="status"></p>
+    </div>
+  </details>
 </dialog>
 
 <dialog id="recovery" aria-labelledby="recovery-title">

@@ -50,16 +50,9 @@
 .act button { padding-inline: .9rem; font-size: .925rem; }
 /* As wide with its shorter words, so that the button beside it stays. */
 #cut { min-width: 12.75rem; }
-button.soft { background: var(--field); color: var(--ink); }
 #away { position: relative; }
 #offline { position: absolute; inset-inline: 0; top: 4.75rem; display: flex; align-items: center; gap: .6rem; padding: .55rem 1.1rem; background: var(--ink); color: var(--ground); font-size: .925rem; }
-#where { padding: .4rem 1.1rem; list-style: none; }
-#where li { display: flex; align-items: center; gap: .9rem; padding: .7rem 0; }
-#where li + li { border-top: 1px solid var(--line); }
-#where div { flex: 1; min-width: 0; line-height: 1.35; }
-#where :is(p, div + span) { color: var(--quiet); font-size: .9rem; }
-#where button { flex: none; font-size: .9rem; }
-.thing { display: grid; place-items: center; width: 2.75rem; height: 2.75rem; border-radius: .9rem; background: var(--field); }
+#where { padding: .4rem 1.1rem; }
 
 /* Where the name comes from. Dark in both, so its colours don't change. */
 #story { background: #17193a; color: #eceefa; }
@@ -93,7 +86,7 @@ button.soft { background: var(--field); color: var(--ink); }
   .point, .point:nth-child(even), #story .wrap { grid-template-columns: minmax(0, 1fr); gap: 1.4rem; }
   .point:nth-child(even) .say { order: 0; }
 }
-@media (max-width: 24rem) { #entry { padding: 1.4rem 1.2rem; } #where li { gap: .7rem; } }
+@media (max-width: 24rem) { #entry { padding: 1.4rem 1.2rem; } }
 
 /* Only the card and the lines move. The rest stays out of it, or nothing could be pressed meanwhile. */
 :root { view-transition-name: none; }

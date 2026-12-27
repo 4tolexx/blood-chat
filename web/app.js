@@ -93,7 +93,6 @@ function enter(user) {
   if (location.hash === FORM) history.replaceState(null, "", location.pathname);
   hide();
   $("app").hidden = false;
-  $("me").textContent = user.username;
   chat = new Chat(user.username, { changed: talk.drawSoon, ended: showDoor, unconfirmed: () => askToConfirm(user.username), account: settings.changedElsewhere });
   talk.begin(chat);
   settings.begin(chat, { mails, logins }, { loggedOut: showDoor, deleted: leaveForGood });
@@ -296,9 +295,9 @@ $("google").onclick = async () => {
 
 /** Someone is back from Google. */
 async function comeBack() {
-  // Whoever connects it to their account is logged in, and began under "Account".
+  // Whoever connects it to their account is logged in, and began under "Your account".
   const here = chat;
-  if (here) $("settings-open").click();
+  if (here) settings.reopen();
   else { $("enter").disabled = $("google").disabled = true; $("account-done").textContent = "Asking Google who you are…"; }
   try {
     const answer = await arrive();
@@ -310,7 +309,7 @@ async function comeBack() {
     $("email").value = comer.email;
     $("username").focus();
   } catch (e) {
-    if (here) say("settings-error", problem(e));
+    if (here) settings.failed(problem(e));
     else { $("account-done").textContent = ""; say("account-error", problem(e)); }
   } finally { $("enter").disabled = $("google").disabled = false; }
 }
