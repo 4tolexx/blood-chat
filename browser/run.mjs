@@ -3,7 +3,7 @@
 //   blood build && node browser/run.mjs [front|account|chat|email]
 // It plays four stories side by side, or the one that is named: "front" is what visitors see, "account" and "chat" are
 // on a server that sends no email, and "email" on one that does.
-// CHROME names another Chrome. SHOTS=dir also saves screenshots there.
+// ONLY=words plays only the checks with these words in their names. CHROME names another Chrome. SHOTS=dir also saves screenshots there.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -197,7 +197,7 @@ class Tab {
     return this.eval(`{ const honest = window.honest ??= window.fetch; window.asked = []; window.fetch = async (to, how) => { asked.push(to); const r = await honest(to, how); return to === ${JSON.stringify(path)} && r.ok ? Response.json((${change})(await r.json()), { status: r.status }) : r; }; }`);
   }
   error(id, words) { return this.until(`"${words}"`, `document.getElementById('${id}').textContent.includes(${JSON.stringify(words)})`); }
-  ready() { return this.until("the history", "!document.getElementById('app').hidden && document.getElementById('status').textContent === ''"); }
+  ready() { return this.until("the history", "!document.getElementById('app').hidden && document.getElementById('status').textContent === '' && document.getElementById('messages').ariaBusy !== 'true'"); }
   size([width, height]) { return this.call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false }); }
   /** Once the card has finished growing. Until then nothing in it can be pressed. */
   still() { return this.until("the card to stand still", "!document.activeViewTransition"); }
@@ -1021,20 +1021,24 @@ const chatChecks = [
     await greet(ada, "cara");
     await cara.send("ada", Array.from({ length: 450 }, (_, i) => `Note ${i + 1}`));
     const elsewhere = await Tab.open(adaProfile);
-    await elsewhere.until("the count there", "document.querySelector('.count')?.textContent === '450'");
+    await elsewhere.until("the count there", "document.querySelector('.count')?.textContent === '99+'");
     cara.leave();
-    await ada.until("the count", "document.querySelector('.count')?.textContent === '450'");
+    await ada.until("the count", "document.querySelector('.count')?.textContent === '99+'");
     await ada.call("Page.reload");
     await ada.until("a new page", "performance.now() < 4000 && !document.getElementById('app').hidden");
     await ada.ready();
-    await ada.until("the count again", "document.querySelector('.count')?.textContent === '450'");
+    await ada.until("the count again", "document.querySelector('.count')?.textContent === '99+'");
     await ada.click("#talks a[href='#cara']");
     await ada.until("the newest", "[...document.querySelectorAll('#messages .body')].at(-1)?.textContent === 'Note 450'");
     await elsewhere.until("the count to go there too", "!document.querySelector('.count')");
     await call("Target.closeTarget", { targetId: elsewhere.targetId });
-    assert.equal(await ada.count("#messages li"), 200);
+    assert.equal(await ada.count("#messages li"), 50);
     assert.ok(await ada.eval("(() => { const s = document.getElementById('scroll'); return s.scrollHeight - s.scrollTop - s.clientHeight < 5; })()"), "not scrolled to the end");
-    for (let i = 0; i < 2; i++) { await ada.eval("document.getElementById('scroll').scrollTop = 0"); await ada.click("#earlier"); }
+    // The button is for whoever can't scroll.
+    for (let n = 50; n < 451; n += 50) {
+      await ada.eval("document.getElementById('earlier').click()");
+      await ada.until("the ones before", `document.querySelectorAll('#messages li').length === ${Math.min(n + 50, 451)}`);
+    }
     assert.deepEqual(await ada.texts("#messages .body"), ["Hello cara", ...Array.from({ length: 450 }, (_, i) => `Note ${i + 1}`)]);
     assert.ok(!(await ada.visible("#earlier")));
   }],
@@ -1211,7 +1215,7 @@ const chatChecks = [
     assert.ok((await place())[1]);
     assert.deepEqual(await roy.eval("moved"), [], "a history moves");
     // At the end, what is new comes into view.
-    sam.write("roy");
+    sam.write();
     await roy.until("the sign of writing", "document.getElementById('writing').checkVisibility()");
     assert.ok((await place())[1], "the sign of writing is below what is seen");
     assert.equal(await roy.eval("document.getElementById('writing').ariaHidden"), "true");
@@ -1241,7 +1245,7 @@ const chatChecks = [
     // Further up, nothing moves under the eyes. The field has to have its height again first.
     await sleep(100);
     await roy.eval("document.getElementById('scroll').scrollTop = 400");
-    sam.write("roy");
+    sam.write();
     await roy.until("the sign again", "!document.getElementById('writing').hidden");
     assert.deepEqual(await place(), [400, false]);
     await sam.send("roy", ["And another"]);
@@ -1259,18 +1263,71 @@ const chatChecks = [
     await wes.send("vic", Array.from({ length: 260 }, (_, i) => `Note ${i + 1}`));
     await vic.eval("location.hash = 'wes'");
     await vic.until("the newest", "[...document.querySelectorAll('#messages .body')].at(-1)?.textContent === 'Note 260'");
-    // Not every browser holds the place by itself.
-    await vic.eval("document.getElementById('scroll').style.overflowAnchor = 'none'; document.getElementById('scroll').scrollTop = 0");
-    const first = () => vic.eval("document.querySelector('#messages .body').textContent");
-    assert.equal(await first(), "Note 61");
+    // Up to where the conversation begins. What stood at the top of the screen stays there each time.
+    const seen = () => vic.eval("(() => { const top = document.getElementById('scroll').getBoundingClientRect().top, e = [...document.querySelectorAll('#messages li')].find((e) => e.getBoundingClientRect().bottom > top + 1); return [e.querySelector('.body').textContent, Math.round(e.getBoundingClientRect().top - top)]; })()");
+    while (await vic.visible("#earlier")) {
+      const n = await vic.count("#messages li");
+      const [before, after] = await vic.eval(`(async () => {
+        const s = document.getElementById("scroll"), all = () => document.querySelectorAll("#messages li"), e = all()[3], top = () => Math.round(e.getBoundingClientRect().top);
+        s.scrollTop = 250;
+        const before = top();
+        while (all().length === ${n}) await new Promise((r) => setTimeout(r, 5));
+        return [before, top()];
+      })()`);
+      assert.ok(Math.abs(before - after) < 2, `the text moved from ${before} to ${after}`);
+    }
+    assert.deepEqual((await vic.texts("#messages .body")).slice(0, 3), ["Hello wes", "Note 1", "Note 2"]);
+    await vic.eval("document.getElementById('scroll').scrollTop = 0");
     await sleep(100);
+    const place = await seen();
     for (const body of ["News", "More news"]) {
       await wes.send("vic", [body]);
       await vic.until("the news", `[...document.querySelectorAll('#messages .body')].at(-1).textContent === '${body}'`);
     }
-    assert.deepEqual([await first(), await vic.eval("document.getElementById('scroll').scrollTop")], ["Note 61", 0]);
+    assert.deepEqual(await seen(), place);
     wes.leave();
     await vic.close();
+  }],
+  ["a long history opens with its newest", async () => {
+    const zed = await Tab.open(await profile(), { before: "{ window.said = []; const honest = WebSocket.prototype.send; WebSocket.prototype.send = function (m) { said.push(JSON.parse(m)); return honest.call(this, m); }; }" });
+    await zed.signUp("zed");
+    const amy = await noBrowser("amy");
+    await greet(zed, "amy");
+    await amy.send("zed", Array.from({ length: 2000 }, (_, i) => `Note ${i + 1}`));
+    const asked = () => zed.eval("said.filter((m) => m.type === 'history')");
+    await zed.eval("window.said = []");
+    await zed.call("Page.reload");
+    await zed.until("the count", "performance.now() < 8000 && document.querySelector('.count')?.textContent === '99+'");
+    assert.deepEqual(await asked(), [], "asked for a history that nobody has opened");
+    await zed.click("#talks a");
+    await zed.until("the newest", "[...document.querySelectorAll('#messages .body')].at(-1)?.textContent === 'Note 2000'");
+    await zed.ready();
+    assert.deepEqual([await zed.count("#messages li"), (await asked()).length], [50, 1]);
+    // Going up quickly brings the rest, each once.
+    for (let n = 50; n < 400; n = await zed.count("#messages li")) { await zed.eval("document.getElementById('scroll').scrollTop = 0"); await zed.until("more", `document.querySelectorAll("#messages li").length > ${n}`); }
+    const texts = await zed.texts("#messages .body");
+    assert.deepEqual(texts, Array.from({ length: texts.length }, (_, i) => `Note ${2001 - texts.length + i}`));
+    amy.leave();
+    await zed.close();
+  }],
+  ["a conversation that begins on one device appears on the other", async () => {
+    const mine = await profile(), desk = await Tab.open(mine);
+    await desk.signUp("two_tabs");
+    const other = await noBrowser("newcomer"), phone = await Tab.open(mine, { address: "/" });
+    await phone.ready();
+    await desk.eval("location.hash = 'newcomer'");
+    await desk.say("First");
+    await desk.say("Second");
+    await phone.until("the conversation", "document.querySelector('#talks a')?.hash === '#newcomer' && document.querySelector('#talks .last').textContent === 'You: Second'");
+    await phone.click("#talks a");
+    await phone.until("both messages", "JSON.stringify([...document.querySelectorAll('#messages .body')].map((e) => e.textContent)) === '[\"First\",\"Second\"]'");
+    assert.equal(await phone.count(".count"), 0);
+    // And one that someone else begins.
+    const third = await noBrowser("third_one");
+    await third.send("two_tabs", ["Hello"]);
+    for (const t of [desk, phone]) await t.until("the other one", "document.querySelector('.count')?.textContent === '1' && document.querySelectorAll('#talks li').length === 2");
+    other.leave(); third.leave();
+    await desk.close(); await phone.close();
   }],
   ["a press on a conversation counts, also when a message arrives before the finger is lifted", async () => {
     const xia = await Tab.open(await profile());
@@ -1323,7 +1380,7 @@ const chatChecks = [
     await Promise.all([talker.send("una", Array.from({ length: 450 }, (_, i) => `Note ${i + 1}`)), wordy.send("una", ["Unbreakable".repeat(20)]), gone.send("una", ["Bye"])]);
     assert.equal(await gone.remove(), 204);
     await una.call("Page.reload");
-    await una.until("all of them", "document.querySelectorAll('#talks li').length === 3 && [...document.querySelectorAll('.count')].some((e) => e.textContent === '450') && document.querySelector('#talks').textContent.includes('Deleted account')");
+    await una.until("all of them", "document.querySelectorAll('#talks li').length === 3 && [...document.querySelectorAll('.count')].some((e) => e.textContent === '99+') && document.querySelector('#talks').textContent.includes('Deleted account')");
     const over = () => una.eval(`(() => { const list = document.getElementById("talks").getBoundingClientRect(); return [...document.querySelectorAll("#talks li *")].filter((e) => !e.closest(".sr") && e.getBoundingClientRect().width).filter((e) => { const r = e.getBoundingClientRect(); return r.left < list.left || r.right > list.right; }).map((e) => e.outerHTML.slice(0, 80)); })()`);
     for (const size of [[320, 568], [390, 760], [768, 1024], [844, 390]]) {
       await una.size(size);
@@ -1366,6 +1423,46 @@ const chatChecks = [
     await una.close();
   }],
   ),
+  ["a tab that was away has no hole", async () => {
+    const tab = await Tab.open(await profile(), { before: "{ window.sockets = []; const Honest = WebSocket; window.WebSocket = class extends Honest { constructor(...a) { super(...a); sockets.push(this); } }; }" });
+    await tab.signUp("away");
+    const kim = await noBrowser("kim");
+    await greet(tab, "kim");
+    await kim.send("away", ["Note 1"]);
+    await tab.eval("location.hash = 'kim'");
+    await tab.until("the first", "[...document.querySelectorAll('#messages .body')].at(-1)?.textContent === 'Note 1'");
+    let sent = 1;
+    // A few are asked for by their numbers. After many, the page begins again with the newest.
+    for (const more of [30, 3000]) {
+      // The page tries again after a quarter of a second at the earliest.
+      await tab.eval("new Promise((done) => { const line = sockets.find((s) => s.readyState === 1); line.addEventListener('close', () => done()); line.close(); })");
+      await tab.call("Network.emulateNetworkConditions", { offline: true, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+      await tab.until("the notice", "document.getElementById('status').textContent.startsWith('Not connected')");
+      await kim.send("away", Array.from({ length: more }, (_, i) => `Note ${sent + i + 1}`));
+      sent += more;
+      await tab.call("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
+      await tab.until("the newest", `[...document.querySelectorAll('#messages .body')].at(-1)?.textContent === 'Note ${sent}'`, 40_000);
+      await tab.ready();
+    }
+    assert.equal(await tab.count("#messages li"), 50);
+    while (await tab.visible("#earlier")) { const n = await tab.count("#messages li"); await tab.eval("document.getElementById('earlier').click()"); await tab.until("more", `document.querySelectorAll("#messages li").length > ${n}`); }
+    assert.deepEqual(await tab.texts("#messages .body"), ["Hello kim", ...Array.from({ length: sent }, (_, i) => `Note ${i + 1}`)]);
+    kim.leave();
+    await tab.close();
+  }],
+  ["a page that is too old says so", async () => {
+    const tab = await Tab.open(await profile());
+    await tab.signUp("old");
+    await tab.call("Page.addScriptToEvaluateOnNewDocument", { source: "{ const honest = window.fetch; window.fetch = async (to, how) => { const r = await honest(to, how); return to === '/me' && r.ok ? Response.json({ ...(await r.json()), protocol: 3 }) : r; }; }" });
+    await tab.call("Page.reload");
+    await tab.until("the notice", "performance.now() < 8000 && document.getElementById('status').textContent === 'There is a new version of this page. Reload it.'");
+    // What is written now waits for that.
+    (await noBrowser("newer")).leave();
+    await tab.eval("location.hash = 'newer'");
+    await tab.say("Hello from an old page");
+    await tab.until("it waits", "document.querySelectorAll('#messages .waiting').length === 1");
+    await tab.close();
+  }],
   ["a slow network has ten seconds to connect and ten more to answer", async () => {
     const tab = await Tab.open(await profile());
     // The page's own chat with its clock ten times as fast, and connections that open and answer when we say.
@@ -1373,7 +1470,7 @@ const chatChecks = [
       const { Chat } = await import("/chat.js");
       const later = window.setTimeout, plans = [[800, 800], [800, null], [null, null]], ends = [];
       window.setTimeout = (what, ms) => later(what, ms / 10);
-      window.fetch = async () => Response.json({ username: "slow" });
+      window.fetch = async () => Response.json({ username: "slow", protocol: 2 });
       window.WebSocket = class {
         constructor() {
           this.n = ends.push(null) - 1;
@@ -1381,7 +1478,7 @@ const chatChecks = [
           const [opens, answers] = plans[this.n] ?? [null, null];
           if (opens) later(() => {
             this.onopen?.();
-            if (answers) later(() => this.onmessage?.({ data: '{"type":"sync_done","last_id":0,"more":false}' }), answers);
+            if (answers) later(() => this.onmessage?.({ data: '{"type":"sync_done","last":0,"more":false}' }), answers);
           }, opens);
         }
         send() {}
@@ -1418,24 +1515,35 @@ const chatChecks = [
 async function noBrowser(username) {
   const secret = "ab".repeat(32), sealed_key = "cd".repeat(60), headers = { "Content-Type": "application/json", "X-Forwarded-For": `10.0.0.${++addresses}` };
   const made = await fetch(`${site}/register`, { method: "POST", headers, body: JSON.stringify({ username, password: { salt: "ef".repeat(16), memory_kib: 65536, passes: 3, secret, sealed_key }, recovery: { secret, sealed_key } }) });
-  const cookie = made.headers.get("set-cookie").split(";")[0], ws = new WebSocket(`${site.replace("http", "ws")}/ws`, { headers: { cookie } });
-  let acks = 0, live = false;
-  ws.onopen = () => ws.send(JSON.stringify({ type: "sync", after_id: 0 }));
-  ws.onmessage = ({ data }) => { const { type } = JSON.parse(data); if (type === "ack") acks++; if (type === "sync_done") live = true; };
+  const cookie = made.headers.get("set-cookie").split(";")[0];
+  let acks = 0, live = false, conversation;
+  const connect = async () => {
+    const ws = new WebSocket(`${site.replace("http", "ws")}/ws?protocol=2`, { headers: { cookie } });
+    ws.onmessage = ({ data }) => { const m = JSON.parse(data); if (m.type === "ack") acks++; if (m.type === "sync_done") live = true; conversation = m.conversation ?? conversation; };
+    await new Promise((done) => { ws.onopen = done; });
+    return ws;
+  };
+  const ws = await connect();
+  ws.send(JSON.stringify({ type: "sync", after: 0 }));
   await until(`${username} to be online`, () => live);
   return {
     async send(to, bodies) {
-      const all = acks + bodies.length;
-      for (const body of bodies) ws.send(JSON.stringify({ type: "send", client_id: crypto.randomUUID(), to, body }));
-      await until(`${bodies.length} acks`, () => acks === all);
+      // One connection may send 500 at once, and after that only a few a second.
+      for (let i = 0; i < bodies.length; i += 450) {
+        const some = bodies.slice(i, i + 450), all = acks + some.length, line = bodies.length > 450 ? await connect() : ws;
+        for (const body of some) line.send(JSON.stringify({ type: "send", client_id: crypto.randomUUID(), to, body }));
+        await until(`${some.length} acks`, () => acks === all);
+        if (line !== ws) line.close();
+      }
     },
     remove: () => fetch(`${site}/delete`, { method: "POST", headers: { ...headers, cookie }, body: JSON.stringify({ secret }) }).then((r) => r.status),
-    write: (to) => ws.send(JSON.stringify({ type: "typing", to })),
+    /** In the conversation that something last happened in. */
+    write: () => ws.send(JSON.stringify({ type: "typing", conversation })),
     leave: () => ws.close(),
   };
 }
 /** Writes to someone first, so that they are no stranger, without opening the conversation. */
-const greet = (tab, to) => tab.eval(`new Promise((done) => { const ws = new WebSocket("/ws"); ws.onopen = () => ws.send(JSON.stringify({ type: "send", client_id: "to-${to}", to: "${to}", body: "Hello ${to}" })); ws.onmessage = ({ data }) => { if (JSON.parse(data).type === "ack") { ws.close(); done(); } }; })`);
+const greet = (tab, to) => tab.eval(`new Promise((done) => { const ws = new WebSocket("/ws?protocol=2"); ws.onopen = () => ws.send(JSON.stringify({ type: "send", client_id: "to-${to}", to: "${to}", body: "Hello ${to}" })); ws.onmessage = ({ data }) => { if (JSON.parse(data).type === "ack") { ws.close(); done(); } }; })`);
 
 /** For each of my messages the tick it has: "sent", "read" or null. */
 const ticks = (tab) => tab.eval('[...document.querySelectorAll("#messages .out .note")].map((n) => n.querySelector("use")?.getAttribute("href").slice(3) ?? null)');
@@ -1991,6 +2099,9 @@ const emailChecks = [
 ];
 
 const checks = { front: frontChecks, account: accountChecks, chat: chatChecks, email: emailChecks }[part];
+// ONLY=words plays just the checks whose names hold them, for work on one that needs nothing from those before it.
+const only = process.env.ONLY;
+if (only) checks.splice(0, Infinity, ...checks.flatMap((next) => (Array.isArray(next[0]) ? next : [next])).filter(([name]) => name.includes(only)));
 let failed = null, done = 0;
 try {
   await startServer();

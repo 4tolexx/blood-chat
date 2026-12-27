@@ -269,7 +269,8 @@ details > div > button { justify-self: start; }
 #back { display: none; flex: none; place-items: center; width: 2.75rem; height: 2.75rem; margin-inline: -.6rem -.4rem; border-radius: 50%; color: inherit; }
 #back .icon { width: 1.5rem; height: 1.5rem; }
 /* A short conversation stands at the bottom, beside the field. */
-#scroll { flex: 1; display: flex; flex-direction: column; overflow-y: auto; padding: 1rem 1.5rem; scrollbar-width: thin; }
+/* The page itself keeps the text in its place when something comes above it. */
+#scroll { flex: 1; display: flex; flex-direction: column; overflow-y: auto; overflow-anchor: none; padding: 1rem 1.5rem; scrollbar-width: thin; }
 #scroll > * { flex: none; }
 #earlier { margin: 0 auto 1rem; }
 #messages li:first-child .day { margin-top: 0; }

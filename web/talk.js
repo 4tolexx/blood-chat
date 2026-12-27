@@ -6,13 +6,15 @@ import { problem } from "/words.js";
 
 const $ = (id) => document.getElementById(id);
 const MAX_BODY = 4096;
-const SHOWN = 200;
+/** Closer to the top than this, what came before is loaded. */
+const NEAR_TOP = 300;
+/** A conversation that is open for long keeps this many messages, unless someone goes up in it. */
+const MOST_HELD = 400;
 /** Messages closer together than this, from one person, are drawn as one run. */
 const RUN_MS = 5 * 60_000;
 
 let chat = null;
 let open = null;
-let shown = SHOWN;
 /** Something to tell the person for a few seconds. */
 let notice = "";
 const drafts = new Map();
@@ -64,7 +66,7 @@ const nobody = (name) => `Nobody here is called ${name}.`;
 
 /** Whether someone has this name. The server is asked only about people we have no conversation with. */
 async function exists(name) {
-  if (found.has(name) || chat.talks.get(name)?.length) return true;
+  if (found.has(name) || chat.talks.get(name)?.latest) return true;
   const there = await isPerson(name);
   if (there) found.add(name);
   return there;
@@ -76,7 +78,6 @@ export function openFromAddress() {
   if (open) drafts.set(open, $("body").value);
   const name = location.hash.slice(1);
   open = isName(name) || isGone(name) ? name : null;
-  shown = SHOWN;
   $("app").classList.toggle("in-talk", open !== null);
   $("peer").textContent = nameFor(open ?? "");
   $("composer").hidden = !open || isGone(open);
@@ -85,6 +86,7 @@ export function openFromAddress() {
   $("body").value = drafts.get(open) ?? "";
   fitComposer();
   drawn = null;
+  chat.open(open);
   draw();
   toEnd();
   if (open && !isGone(open) && matchMedia("(pointer: fine)").matches) $("body").focus();
@@ -185,7 +187,16 @@ const atEnd = () => { const s = $("scroll"); return s.scrollHeight - s.scrollTop
 let stays = true, room = 0;
 function toEnd() { $("scroll").scrollTop = $("scroll").scrollHeight; stays = true; }
 // The room gets smaller when a keyboard opens or the field grows. That scrolls too, but nobody has gone up.
-$("scroll").onscroll = () => { if ($("scroll").clientHeight === room) stays = atEnd(); };
+$("scroll").onscroll = () => {
+  if ($("scroll").clientHeight === room) stays = atEnd();
+  if ($("scroll").scrollTop < NEAR_TOP && !stays) loadEarlier();
+};
+function loadEarlier() {
+  if (!open || chat.loading(open)) return;
+  chat.earlier(open);
+  drawSoon();
+}
+$("earlier").onclick = loadEarlier;
 new ResizeObserver(() => { room = $("scroll").clientHeight; if (stays) toEnd(); }).observe($("scroll"));
 
 // Drawing.
@@ -200,22 +211,25 @@ export function drawSoon() {
 
 function draw() {
   if (open && document.visibilityState === "visible" && chat.live) chat.markRead(open);
-  $("status").textContent = chat.connected ? (chat.live ? notice : "Getting your messages…") : chat.failures ? "Not connected. Trying again…" : "Connecting…";
+  $("status").textContent = chat.outdated ? "There is a new version of this page. Reload it." : chat.connected ? (chat.live ? notice : "Getting your messages…") : chat.failures ? "Not connected. Trying again…" : "Connecting…";
   drawTalks();
   drawMessages();
 }
 
+/** A number as it is shown. The server doesn't count further either. */
+const many = (n) => (n > 99 ? "99+" : n ? String(n) : "");
+
 /** The link of each conversation. It stays the same one, or a press on it would be lost when something new arrives. */
 const rows = new Map();
 function drawTalks() {
-  const when = (peer) => chat.talks.get(peer).at(-1)?.at ?? 0;
-  const peers = [...chat.talks.keys()].filter((p) => chat.talks.get(p).length).sort((a, b) => when(b) - when(a));
+  const latest = (peer) => chat.talks.get(peer).latest;
+  const peers = [...chat.talks.keys()].filter(latest).sort((a, b) => latest(b).at - latest(a).at);
   const wanted = plain($("find-name").value), like = peers.filter((p) => plain(nameFor(p)).includes(wanted));
-  const unread = peers.reduce((sum, peer) => sum + chat.unread(peer), 0);
+  const unread = many(peers.reduce((sum, peer) => sum + chat.unread(peer), 0));
   const focused = document.activeElement?.closest("#talks a");
   arrange($("talks"), like.map((peer) => {
-    const last = chat.talks.get(peer).at(-1);
-    const n = chat.unread(peer), online = chat.online.get(peer) ?? false;
+    const last = latest(peer);
+    const n = many(chat.unread(peer)), online = chat.online.get(peer) ?? false;
     const name = el("strong", { className: "name" }, nameFor(peer));
     if (online) name.append(el("span", { className: "online" }, el("span", { className: "sr" }, " (online)")));
     if (!rows.has(peer)) rows.set(peer, el("a", { href: `#${peer}` }));
@@ -226,8 +240,8 @@ function drawTalks() {
       face(peer, online),
       name,
       el("time", {}, shortTime(last.at)),
-      el("span", { className: "last" }, chat.typing.has(peer) ? "Writing…" : (last.mine ? "You: " : "") + last.body));
-    if (n) link.append(el("span", { className: "count", ariaLabel: `${n} unread` }, String(n)));
+      el("span", { className: "last" }, chat.talks.get(peer).typing.size ? "Writing…" : (last.mine ? "You: " : "") + last.body));
+    if (n) link.append(el("span", { className: "count", ariaLabel: `${n} unread` }, n));
     return link.parentElement ?? el("li", {}, link);
   }));
   // Moved to another place, it loses the focus.
@@ -240,39 +254,43 @@ function drawTalks() {
   document.title = unread ? `(${unread}) Blood chat` : "Blood chat";
 }
 
-/** What the last drawing showed: whose conversation, whether its history was complete, how many messages there were, and the last one. */
+/** What the last drawing showed: whose conversation, whether all of it had arrived, and the last message. */
 let drawn = null;
 function drawMessages() {
   if (!open) return;
   $("peer-face").replaceChildren(face(open, chat.online.get(open)));
-  $("peer-status").textContent = chat.typing.has(open) ? "Writing…" : chat.online.has(open) ? (chat.online.get(open) ? "Online" : "Offline") : "";
-  const all = chat.talks.get(open) ?? [];
-  const stay = atEnd();
-  // For whoever reads further up, what is new comes below, and takes nothing away above.
-  if (!stay && drawn?.peer === open) shown += all.length - drawn.count;
-  const list = all.slice(-shown);
-  $("earlier").hidden = all.length <= shown;
-  $("empty").hidden = all.length > 0 || !chat.live;
+  const talk = chat.talks.get(open), writes = talk?.typing.size > 0, loading = chat.loading(open);
+  $("peer-status").textContent = writes ? "Writing…" : chat.online.has(open) ? (chat.online.get(open) ? "Online" : "Offline") : "";
+  const scroll = $("scroll"), stay = atEnd();
+  // Something new came at the end, so what is far above isn't being read.
+  if (stay && drawn && !loading && talk?.events.length > MOST_HELD && talk.messages.at(-1) !== drawn.last) chat.trim(open, MOST_HELD / 2);
+  const list = talk?.messages ?? [];
+  // For whoever reads further up, the first message in sight stays where it is.
+  const top = scroll.getBoundingClientRect().top, kept = stay ? null : [...$("messages").children].find((e) => e.getBoundingClientRect().bottom > top), was = kept?.getBoundingClientRect().top;
+  $("earlier").hidden = !talk?.hasEarlier;
+  $("messages").ariaBusy = String(loading);
+  $("empty").hidden = list.length > 0 || !chat.live || loading;
   $("empty").textContent = isGone(open) ? "Nothing here." : `Nothing here yet. Write the first message to ${open}.`;
 
   // Elements stay with their message, so an outline can fill in and a screen reader hears only news.
-  const upTo = chat.readByPeer.get(open) ?? 0, read = all.findLast((m) => m.mine && m.id <= upTo);
-  // Only news moves: what comes after the last message, while the history before it was complete.
+  const upTo = talk?.readByAll ?? 0, read = list.findLast((m) => m.mine && m.n <= upTo);
+  // Only news moves: what comes after the last message, while nothing before it was missing.
   const news = drawn?.peer === open && drawn.live && chat.live ? list.slice(list.indexOf(drawn.last) + 1).filter((m) => !m.el) : [];
   arrange($("messages"), list.map((m) => (m.el ??= bubble(m))));
   list.forEach((m, i) => {
     const before = list[i - 1], after = list[i + 1];
     const starts = !sameRun(before, m), ends = !sameRun(m, after);
     const newDay = !before || dayOf(before.at) !== dayOf(m.at);
-    m.el.className = [m.mine ? "out" : "in", !m.id && !m.failed && "waiting", m.failed && "failed", starts && "starts", ends && "ends"].filter(Boolean).join(" ");
+    m.el.className = [m.mine ? "out" : "in", !m.n && !m.failed && "waiting", m.failed && "failed", starts && "starts", ends && "ends"].filter(Boolean).join(" ");
     m.el.querySelector(".day").textContent = newDay ? longDay(m.at) : "";
     m.el.querySelector(".sr").textContent = starts ? (m.mine ? "You: " : `${nameFor(open)}: `) : "";
-    drawNote(m, ends || m === read, m.id <= upTo);
+    drawNote(m, ends || m === read, m.n <= upTo);
   });
-  $("writing").hidden = !chat.typing.has(open);
-  if (stay) toEnd();
-  for (const m of news) move(m.el.querySelector("p"), ...(m.mine && !m.id ? rise($("composer").getBoundingClientRect().top - m.el.getBoundingClientRect().top) : slide(m.mine)));
-  drawn = { peer: open, live: chat.live, count: all.length, last: list.at(-1) };
+  $("writing").hidden = !writes;
+  if (stay || (kept && !kept.isConnected)) toEnd();
+  else if (kept) scroll.scrollTop += kept.getBoundingClientRect().top - was;
+  for (const m of news) move(m.el.querySelector("p"), ...(m.mine && !m.n ? rise($("composer").getBoundingClientRect().top - m.el.getBoundingClientRect().top) : slide(m.mine)));
+  drawn = { peer: open, live: chat.live && !loading, last: list.at(-1) };
 }
 
 function bubble(m) {
@@ -284,7 +302,7 @@ function bubble(m) {
 
 /** Below a message: why it wasn't sent, or when it was, and with a tick that the server has it, or two that it was read. */
 function drawNote(m, shows, read) {
-  const place = m.el.querySelector(".note"), text = note(m, shows), state = text && m.mine && m.id ? (read ? "read" : "sent") : null;
+  const place = m.el.querySelector(".note"), text = note(m, shows), state = text && m.mine && m.n ? (read ? "read" : "sent") : null;
   const words = state ? { read: " Read", sent: " Sent" }[state] : "", before = place.textContent;
   if (before === text + words) return;
   place.replaceChildren(text);
@@ -300,20 +318,12 @@ function note(m, shows) {
   if (m.failed === "server_full") return "Not sent. This server has no room for more messages.";
   if (m.failed === "storage_full") return "Not sent. You have used all your space on this server.";
   if (m.failed) return "Not sent. The server refused this message.";
-  return !shows ? "" : m.id ? clock.format(m.at) : "Sending…";
+  return !shows ? "" : m.n ? clock.format(m.at) : "Sending…";
 }
 
 function sameRun(a, b) {
   return a && b && a.mine === b.mine && !a.failed && !b.failed && b.at - a.at < RUN_MS && dayOf(a.at) === dayOf(b.at);
 }
-
-$("earlier").onclick = () => {
-  const scroll = $("scroll");
-  const fromEnd = scroll.scrollHeight - scroll.scrollTop;
-  shown += SHOWN;
-  drawMessages();
-  scroll.scrollTop = scroll.scrollHeight - fromEnd;
-};
 
 // With no conversation open, the vessels fill its place.
 const rest = vessels($("rest"));
