@@ -2,7 +2,7 @@
 // Text from people only ever goes in through `textContent`.
 import { Chat } from "/chat.js";
 import { BadServer, forget, prepare, tidy } from "/keys.js";
-import { show as turnTo } from "/front.js";
+import { leave, show as turnTo } from "/front.js";
 import { MIN_PASSWORD, lengthOf, prepareList, problemWith } from "/passwords.js";
 import { Refused, addresses, arrive, askForLink, changeEmail, changePassword, changeRecovery, checkReset, confirmAgain, confirmEmail, deleteAccount, deleteByLink, disconnect, endOtherSessions, endSession, isPerson, logIn, offers, openDevice, recover, reset, sessions, signUp, signUpFrom, wayTo, wayToProve } from "/account.js";
 
@@ -140,6 +140,7 @@ function enter(user) {
   $("inbox").reset();
   if (location.hash === FORM) history.replaceState(null, "", location.pathname);
   $("door").hidden = true;
+  leave();
   $("app").hidden = false;
   $("me").textContent = user.username;
   chat = new Chat(user.username, { changed: drawSoon, ended: showDoor, unconfirmed: () => askToConfirm(user.username), account: changedElsewhere });
@@ -920,6 +921,7 @@ const [session, offered] = await Promise.all([fetch("/me").catch(() => null), of
 mails = offered.email;
 logins = offered.logins;
 signups = offered.signups;
+$("not-open").hidden = signups;
 setDoing("login");
 if (session?.ok) enter(await session.json());
 else followAddress();

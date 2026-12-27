@@ -1,8 +1,8 @@
 // Drives the real page in Chrome, against a server and a database of its own.
 // Needs Node 22 and Chrome, and no packages.
-//   blood build && node browser/run.mjs [chat|email]
-// It plays two stories side by side, or the one that is named: "chat" on a server that sends no email, and
-// "email" on one that does.
+//   blood build && node browser/run.mjs [front|chat|email]
+// It plays three stories side by side, or the one that is named: "front" is what visitors see, "chat" is on a server
+// that sends no email, and "email" on one that does.
 // CHROME names another Chrome. SHOTS=dir also saves screenshots there.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -18,7 +18,7 @@ if (typeof WebSocket === "undefined") { console.error(`This needs Node 22 or lat
 
 const part = process.argv[2];
 if (!part) {
-  const codes = await Promise.all(["chat", "email"].map((story) => new Promise((done) => spawn(process.execPath, [import.meta.filename, story], { stdio: "inherit" }).once("exit", done))));
+  const codes = await Promise.all(["front", "chat", "email"].map((story) => new Promise((done) => spawn(process.execPath, [import.meta.filename, story], { stdio: "inherit" }).once("exit", done))));
   process.exit(codes.some((c) => c !== 0) ? 1 : 0);
 }
 
@@ -90,7 +90,7 @@ function call(method, params = {}, sessionId) {
 let addresses = 0;
 /** One browser tab. Tabs share a login only when they share a `profile`. */
 class Tab {
-  static async open(profile, { width = 1100, height = 720, dark = false, address = "/#log-in", before } = {}) {
+  static async open(profile, { width = 1100, height = 720, dark = false, still = false, address = "/#log-in", before } = {}) {
     const t = new Tab();
     t.problems = [];
     const { targetId } = await call("Target.createTarget", { url: "about:blank", browserContextId: profile });
@@ -102,7 +102,7 @@ class Tab {
     await t.call("Network.setExtraHTTPHeaders", { headers: { "X-Forwarded-For": `10.0.0.${++addresses}` } });
     await t.call("Emulation.setFocusEmulationEnabled", { enabled: true });
     await t.call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false });
-    if (dark) await t.call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: "dark" }] });
+    await t.call("Emulation.setEmulatedMedia", { features: [{ name: "prefers-color-scheme", value: dark ? "dark" : "light" }, { name: "prefers-reduced-motion", value: still ? "reduce" : "no-preference" }] });
     // Nobody really goes to Google: whoever tries is that `person` there, and comes straight back. Without one, they say no.
     await t.call("Fetch.enable", { patterns: [{ urlPattern: "https://accounts.google.com/*" }] });
     if (before) await t.call("Page.addScriptToEvaluateOnNewDocument", { source: before });
@@ -180,7 +180,7 @@ class Tab {
   ready() { return this.until("the history", "!document.getElementById('app').hidden && document.getElementById('status').textContent === ''"); }
   size([width, height]) { return this.call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false }); }
   /** Once the card has finished growing. Until then nothing in it can be pressed. */
-  still() { return this.until("the card to stand still", "document.getAnimations().every((a) => !a.effect.pseudoElement?.startsWith('::view-transition'))"); }
+  still() { return this.until("the card to stand still", "!document.activeViewTransition"); }
   /** That nothing sticks out sideways, and everything to press is big enough for a finger. */
   async fits(what) {
     assert.ok(await this.eval("document.documentElement.scrollWidth <= innerWidth"), `${what}: the page scrolls sideways`);
@@ -215,6 +215,147 @@ function databaseSearch() {
   return found;
 }
 const wasmUrl = `data:application/wasm;base64,${readFileSync(join(root, "web/argon2id.wasm")).toString("base64")}`;
+const frontChecks = [
+  ["the front page leads to the form and back", async () => {
+    const t = await Tab.open(await profile(), { address: "/" });
+    const front = "document.getElementById('try').checkVisibility() && !document.getElementById('account').checkVisibility()";
+    const form = "document.getElementById('account').checkVisibility() && !document.getElementById('try').checkVisibility()";
+    assert.ok(await t.eval(front));
+    assert.ok(!(await t.eval("performance.getEntriesByType('resource').some((r) => /argon2id|common-passwords/.test(r.name))")), "a visitor loads what only the form needs");
+    await sleep(shots ? 1800 : 0);
+    await t.shot("front");
+    await t.click("#login-open");
+    await t.until("the form", `${form} && document.activeElement.id === 'username'`);
+    assert.equal(await t.eval("location.hash"), "#log-in");
+    await t.eval("history.back()");
+    await t.until("the front page", `location.hash === '' && ${front}`);
+    await t.eval("history.forward()");
+    await t.until("the form again", `location.hash === '#log-in' && ${form}`);
+    await t.call("Page.reload");
+    await t.until("a new page with the form", `performance.now() < 4000 && ${form}`);
+    await t.click("#home");
+    await t.until("the front page from its name", `location.hash === '' && ${front}`);
+    // Whoever wanted to sign up, and changed their mind, asks for the login now.
+    await t.click("#login-open");
+    await t.until("the form once more", form);
+    await t.still();
+    await t.click("#switch");
+    assert.equal(await t.text("#entry-title"), "Create your account");
+    await t.click("#home");
+    await t.until("the front page once more", front);
+    await t.click("#login-open");
+    await t.until("the form at last", form);
+    assert.equal(await t.text("#entry-title"), "Welcome back");
+    await t.close();
+  }],
+  ["nothing sticks out sideways, on any screen", async () => {
+    for (const dark of [false, true]) {
+      const t = await Tab.open(await profile(), { address: "/", dark });
+      await sleep(shots ? 1800 : 0);
+      const all = async (what) => {
+        for (const size of [...SIZES, [1280, 800]]) { await t.size(size); await t.fits(`${what} at ${size}`); await t.shot(`${what}-${size.join("x")}${dark ? "-dark" : ""}`); }
+      };
+      await all("front");
+      if (shots) for (const size of [[390, 3100], [1280, 2750]]) { await t.size(size); await sleep(100); await t.shot(`whole-${size[0]}${dark ? "-dark" : ""}`); }
+      await t.click("#login-open");
+      await t.until("the form", "document.getElementById('account').checkVisibility()");
+      await t.still();
+      await all("form");
+      await t.click("#switch");
+      await all("form-new");
+      await t.close();
+    }
+  }],
+  ["ada answers and the demos work", async () => {
+    const long = "o".repeat(120), html = "<img src=x onerror=alert(1)>";
+    const said = (t, side) => t.eval(`[...document.querySelectorAll("#talk0 .${side}:not(.writing)")].map((e) => e.textContent)`);
+    const play = async (size, name) => {
+      const t = await Tab.open(await profile(), { ...size, address: "/" });
+      await t.until("ada", "[...document.querySelectorAll('#talk0 li')].map((e) => e.textContent).join() === 'Is this thing on?,It is. Now you.'");
+      assert.ok(await t.eval("document.querySelector('#to-ada .send').disabled"));
+      await t.type("#line", "  ");
+      await t.enter();
+      assert.equal((await said(t, "out")).length, 1, "sent nothing");
+      await t.eval("document.getElementById('line').value = ''");
+      await t.type("#line", "hello");
+      assert.ok(!(await t.eval("document.querySelector('#to-ada .send').disabled")));
+      await t.click("#to-ada .send");
+      await t.until("the answer", "document.querySelector('#talk0 .in:last-child:not(.writing)')?.textContent === 'Hello! Watch the lines when you write.'");
+      await t.shot(`ada-${name}`);
+      for (const words of ["one", "two?", html, long, "five"]) { await t.type("#line", words); await t.enter(); }
+      assert.deepEqual((await said(t, "out")).slice(2), ["one", "two?", html, long, "five"], "what is written has to be there at once");
+      await t.until("five answers", "document.querySelectorAll('#talk0 .in:not(.writing)').length === 7", 20_000);
+      assert.deepEqual((await said(t, "in")).slice(2), ["Got it. That went all the way round.", "Good question. Ask me when I’m real.", "Your turn again.", "Red out, blue back. Every time.", "I only know a few sentences, but I’m quick."]);
+      assert.equal(await t.count("#talk0 img"), 0);
+      assert.ok(await t.eval("[...document.querySelectorAll('#talk0 li')].every((e) => e.scrollWidth <= e.clientWidth)"), "text runs out of its bubble");
+      await t.fits(`ada, ${name}`);
+      // What is written without a connection waits for it.
+      await t.click("#more");
+      await t.until("a message", "document.querySelectorAll('#away .out').length === 2 && !document.querySelector('#away .waiting')");
+      const place = () => t.eval("(({ left, top }) => [left, top + scrollY])(document.getElementById('more').getBoundingClientRect())"), before = await place();
+      await t.click("#cut");
+      assert.ok(await t.visible("#offline"));
+      await t.click("#more"); await t.click("#more");
+      assert.deepEqual(await place(), before, "the button moved away from under the finger");
+      await sleep(500);
+      assert.equal(await t.count("#away .waiting"), 2);
+      await t.shot(`away-${name}`);
+      await t.click("#cut");
+      await t.until("both to go", "!document.querySelector('#away .waiting')");
+      assert.ok(!(await t.visible("#offline")));
+      // A stranger has five messages.
+      assert.deepEqual([await t.count("#five .in"), await t.text("#tries")], [3, "2 messages left"]);
+      await t.click("#again");
+      assert.equal(await t.text("#tries"), "1 message left");
+      await t.click("#again");
+      assert.deepEqual([await t.count("#five .in"), await t.text("#tries"), await t.eval("document.getElementById('again').disabled")], [5, "They have to wait for you", true]);
+      await t.shot(`five-${name}`);
+      await t.click("#answer");
+      assert.equal(await t.text("#tries"), "You can both write freely");
+      assert.equal(await t.count("#where li"), 3);
+      await t.click("#where li:nth-child(2) button");
+      await t.until("one less", "document.querySelectorAll('#where li').length === 2");
+      await t.fits(`the demos, ${name}`);
+      await t.eval("document.getElementById('story').scrollIntoView()");
+      await t.shot(`story-${name}`);
+      assert.ok(await t.visible("#story") && !(await t.visible("#not-open")) && !(await t.visible("#source")));
+      await t.close();
+    };
+    await Promise.all([play({ width: 360, height: 760 }, "phone"), play({}, "computer")]);
+  }],
+  ["nothing goes on behind the form, and ada has answered when someone comes back", async () => {
+    const t = await Tab.open(await profile(), { address: "/" });
+    await t.until("ada", "document.querySelectorAll('#talk0 .in:not(.writing)').length === 1");
+    await t.type("#line", "Still there?");
+    await t.enter();
+    await t.until("the pulse", "document.getElementById('loop').getAnimations({ subtree: true }).length > 0");
+    await t.click("#login-open");
+    await t.until("the form", "document.getElementById('account').checkVisibility()");
+    await t.still();
+    assert.equal(await t.eval("document.getAnimations().length"), 0, "something still moves");
+    await t.click("#home");
+    await t.until("the front page", "document.getElementById('try').checkVisibility()");
+    assert.equal(await t.eval("document.querySelector('#talk0 li:last-child').textContent"), "Good question. Ask me when I’m real.");
+    await t.close();
+  }],
+  ["nothing moves for whoever asked for that", async () => {
+    const watch = "window.moved = []; setInterval(() => { for (const a of document.getAnimations()) moved.push(a.effect.target?.id || a.effect.target?.className || String(a)); }, 10);";
+    const t = await Tab.open(await profile(), { address: "/", still: true, before: watch });
+    await t.until("ada", "document.querySelectorAll('#talk0 .in:not(.writing)').length === 1");
+    await t.type("#line", "hello");
+    await t.enter();
+    await t.until("the answer", "document.querySelectorAll('#talk0 .in:not(.writing)').length === 2");
+    for (const id of ["cut", "more", "cut", "again", "answer"]) await t.click(`#${id}`);
+    await t.click("#where button");
+    await t.click("#login-open");
+    await t.until("the form", "document.getElementById('account').checkVisibility()");
+    await t.click("#password-show");
+    await sleep(300);
+    assert.deepEqual(await t.eval("moved"), []);
+    await t.close();
+  }],
+  ["nothing went wrong unseen on the front page", nothingUnseen],
+];
 const chatChecks = [
   ["a wrong login says so, and creating an account logs in", async () => {
     adaProfile = await profile();
@@ -304,38 +445,6 @@ const chatChecks = [
     assert.equal(await there.accountKey("ida"), accountKeys.at(-1), "the account key changed with the password");
     await here.close(); await there.close();
   }],
-  ["the front page leads to the form and back", async () => {
-    const t = await Tab.open(await profile(), { address: "/" });
-    const front = "document.getElementById('try').checkVisibility() && !document.getElementById('account').checkVisibility()";
-    const form = "document.getElementById('account').checkVisibility() && !document.getElementById('try').checkVisibility()";
-    assert.ok(await t.eval(front));
-    assert.ok(!(await t.eval("performance.getEntriesByType('resource').some((r) => /argon2id|common-passwords/.test(r.name))")), "a visitor loads what only the form needs");
-    await sleep(shots ? 1800 : 0);
-    await t.shot("front");
-    await t.click("#login-open");
-    await t.until("the form", `${form} && document.activeElement.id === 'username'`);
-    assert.equal(await t.eval("location.hash"), "#log-in");
-    await t.eval("history.back()");
-    await t.until("the front page", `location.hash === '' && ${front}`);
-    await t.eval("history.forward()");
-    await t.until("the form again", `location.hash === '#log-in' && ${form}`);
-    await t.call("Page.reload");
-    await t.until("a new page with the form", `performance.now() < 4000 && ${form}`);
-    await t.click("#home");
-    await t.until("the front page from its name", `location.hash === '' && ${front}`);
-    // Whoever wanted to sign up, and changed their mind, asks for the login now.
-    await t.click("#login-open");
-    await t.until("the form once more", form);
-    await t.still();
-    await t.click("#switch");
-    assert.equal(await t.text("#entry-title"), "Create your account");
-    await t.click("#home");
-    await t.until("the front page once more", front);
-    await t.click("#login-open");
-    await t.until("the form at last", form);
-    assert.equal(await t.text("#entry-title"), "Welcome back");
-    await t.close();
-  }],
   ["the address of the form is no conversation, and someone may be called login", async () => {
     const t = await Tab.open(await profile());
     await t.signUp("login");
@@ -344,23 +453,6 @@ const chatChecks = [
     await other.ready();
     await other.until("the conversation", "document.getElementById('peer').textContent === 'login' && document.getElementById('composer').checkVisibility()");
     await t.close(); await other.close();
-  }],
-  ["nothing sticks out sideways, on any screen", async () => {
-    for (const dark of [false, true]) {
-      const t = await Tab.open(await profile(), { address: "/", dark });
-      await sleep(shots ? 1800 : 0);
-      const all = async (what) => {
-        for (const size of [...SIZES, [1280, 800]]) { await t.size(size); await t.fits(`${what} at ${size}`); await t.shot(`${what}-${size.join("x")}${dark ? "-dark" : ""}`); }
-      };
-      await all("front");
-      await t.click("#login-open");
-      await t.until("the form", "document.getElementById('account').checkVisibility()");
-      await t.still();
-      await all("form");
-      await t.click("#switch");
-      await all("form-new");
-      await t.close();
-    }
   }],
   ["a password can be seen while it is typed, and is covered once it is sent", async () => {
     const t = await Tab.open(await profile(), { width: 390, height: 760 });
@@ -1248,6 +1340,12 @@ const emailChecks = [
     assert.ok((await t.text("#other-way")).includes(closed) && !(await t.visible("#switch")));
     await t.fits("a closed server");
     await t.shot("closed");
+    await t.click("#home");
+    await t.until("the front page", "document.getElementById('try').checkVisibility()");
+    assert.ok((await t.visible("#not-open")) && (await t.text("#not-open")) === closed);
+    await t.click("#login-open");
+    await t.until("the form", "document.getElementById('google').checkVisibility()");
+    await t.still();
     t.person = { sub: "5005", email: "kim@gmail.com" };
     await t.click("#google");
     await t.error("account-error", closed);
@@ -1280,7 +1378,7 @@ const emailChecks = [
   ["nothing went wrong unseen here either", nothingUnseen],
 ];
 
-const checks = part === "email" ? emailChecks : chatChecks;
+const checks = { front: frontChecks, chat: chatChecks, email: emailChecks }[part];
 let failed = null;
 try {
   await startServer();

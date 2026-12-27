@@ -19,6 +19,7 @@ blood check
 blood build
 (blood test && blood lint src/*.blood) >"$work/unit" 2>&1 & unit=$!
 (client-crypto/build.sh --check && node client-crypto/test.mjs) >"$work/keys" 2>&1 & keys=$!
+node browser/run.mjs front >"$work/browser-front" 2>&1 & browser_front=$!
 node browser/run.mjs chat >"$work/browser" 2>&1 & browser=$!
 node browser/run.mjs email >"$work/browser-email" 2>&1 & browser_email=$!
 # The protocol in four parts, each against a server of its own: chat, a server with email, one without, and
@@ -44,11 +45,12 @@ conformance() {
 failed=0
 wait "$unit" || failed=1
 wait "$keys" || failed=1
+wait "$browser_front" || failed=1
 wait "$browser" || failed=1
 wait "$browser_email" || failed=1
 wait "$conformance" || failed=1
 wait "$conformance_email" || failed=1
 wait "$conformance_none" || failed=1
 wait "$conformance_closed" || failed=1
-for part in unit keys browser browser-email conformance conformance-email conformance-none conformance-closed server-chat server-email server-none server-closed; do echo "== $part"; cat "$work/$part"; done
+for part in unit keys browser-front browser browser-email conformance conformance-email conformance-none conformance-closed server-chat server-email server-none server-closed; do echo "== $part"; cat "$work/$part"; done
 exit "$failed"
