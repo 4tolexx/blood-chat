@@ -18,8 +18,9 @@ async function ask(path, body) {
   return answer;
 }
 
-/** What this server offers: whether it sends email, the other services people can log in with, and whether new people can sign up. */
-export const offers = () => fetch("/ways").then((r) => r.json()).then(({ email, logins, signups }) => ({ email: email === true, logins: logins ?? [], signups: signups !== false }), () => ({ email: false, logins: [], signups: true }));
+/** What this server offers: whether it sends email, the other services people can log in with, and whether new people can sign up.
+    The page is blank until this is known, so it doesn't wait for long. */
+export const offers = () => fetch("/ways", { signal: AbortSignal.timeout(3_000) }).then((r) => r.json()).then(({ email, logins, signups }) => ({ email: email === true, logins: logins ?? [], signups: signups !== false }), () => ({ email: false, logins: [], signups: true }));
 
 /** Names are kept in small letters, and the keys are bound to the name, so it has to be the same here. */
 const clean = (name) => name.trim().toLowerCase();

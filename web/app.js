@@ -48,8 +48,9 @@ function followAddress() {
   else if (!confirming) location.hash ? openForm() : turnTo("front");
 }
 $("login-open").onclick = () => {
-  if (doing !== "login") setDoing("login");
-  history.pushState(null, "", FORM);
+  // Someone new from Google may have wanted to look around first.
+  if (doing !== "login" && doing !== "join") setDoing("login");
+  if (location.hash !== FORM) history.pushState(null, "", FORM);
   followAddress();
 };
 $("home").onclick = () => {
@@ -416,6 +417,8 @@ $("link").onclose = () => $("follow").reset();
 
 addEventListener("hashchange", () => {
   const link = takeLink();
+  // A link stays in front of the form, also after Back.
+  if ($("link").open && !chat && !location.hash) history.replaceState(null, "", FORM);
   if (!link || !chat) followAddress();
   if (link) follow(link);
 });

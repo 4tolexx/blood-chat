@@ -246,6 +246,7 @@ const frontChecks = [
     await t.until("a new page with the form", `performance.now() < 4000 && ${form}`);
     await t.click("#home");
     await t.until("the front page from its name", `location.hash === '' && ${front}`);
+    await t.still();
     // Whoever wanted to sign up, and changed their mind, asks for the login now.
     await t.click("#login-open");
     await t.until("the form once more", form);
@@ -254,6 +255,7 @@ const frontChecks = [
     assert.equal(await t.text("#entry-title"), "Create your account");
     await t.click("#home");
     await t.until("the front page once more", front);
+    await t.still();
     await t.click("#login-open");
     await t.until("the form at last", form);
     assert.equal(await t.text("#entry-title"), "Welcome back");
@@ -279,10 +281,10 @@ const frontChecks = [
   }],
   ["ada answers and the demos work", async () => {
     const long = "o".repeat(120), html = "<img src=x onerror=alert(1)>";
-    const said = (t, side) => t.eval(`[...document.querySelectorAll("#talk0 .${side}:not(.writing)")].map((e) => e.textContent)`);
+    const said = (t, side) => t.eval(`[...document.querySelectorAll("#talk0 .${side}:not(.writing)")].map((e) => e.lastChild.textContent)`);
     const play = async (size, name) => {
       const t = await Tab.open(await profile(), { ...size, address: "/" });
-      await t.until("ada", "[...document.querySelectorAll('#talk0 li')].map((e) => e.textContent).join() === 'Is this thing on?,It is. Now you.'");
+      await t.until("ada", "[...document.querySelectorAll('#talk0 li:not(.writing)')].map((e) => e.lastChild.textContent).join() === 'Is this thing on?,It is. Now you.'");
       assert.ok(await t.eval("document.querySelector('#to-ada .send').disabled"));
       await t.type("#line", "  ");
       await t.enter();
@@ -291,7 +293,7 @@ const frontChecks = [
       await t.type("#line", "hello");
       assert.ok(!(await t.eval("document.querySelector('#to-ada .send').disabled")));
       await t.click("#to-ada .send");
-      await t.until("the answer", "document.querySelector('#talk0 .in:last-child:not(.writing)')?.textContent === 'Hello! Watch the lines when you write.'");
+      await t.until("the answer", "document.querySelector('#talk0 .in:last-child:not(.writing)')?.lastChild.textContent === 'Hello! Watch the lines when you write.'");
       await t.shot(`ada-${name}`);
       for (const words of ["one", "two?", html, long, "five"]) { await t.type("#line", words); await t.enter(); }
       assert.deepEqual((await said(t, "out")).slice(2), ["one", "two?", html, long, "five"], "what is written has to be there at once");
@@ -304,6 +306,7 @@ const frontChecks = [
       await t.eval("document.getElementById('talk0').scrollTop = 0");
       assert.ok(await inside("first"), "the oldest message is out of reach");
       await t.fits(`ada, ${name}`);
+      assert.deepEqual(await t.eval("[...document.querySelectorAll('#talk0 li, #away li, #five li')].map((e) => e.querySelector('.sr')?.textContent)").then((all) => [...new Set(all)]), ["You: ", "ada: ", "tunde: ", "someone_new: "]);
       // What is written without a connection waits for it.
       await t.click("#more");
       await t.until("a message", "document.querySelectorAll('#away .out').length === 2 && !document.querySelector('#away .waiting')");
@@ -325,11 +328,18 @@ const frontChecks = [
       await t.click("#again");
       assert.deepEqual([await t.count("#five .in"), await t.text("#tries"), await t.eval("document.getElementById('again').disabled")], [5, "They have to wait for you", true]);
       await t.shot(`five-${name}`);
+      const focus = () => t.eval("document.activeElement.id || document.activeElement.closest('li, .card')?.textContent.trim().slice(0, 18)");
+      assert.equal(await focus(), "answer", "the focus is lost with the button");
       await t.click("#answer");
+      assert.equal(await focus(), "five-talk");
       assert.equal(await t.text("#tries"), "You can both write freely");
       assert.equal(await t.count("#where li"), 3);
       await t.click("#where li:nth-child(2) button");
       await t.until("one less", "document.querySelectorAll('#where li').length === 2");
+      assert.equal(await focus(), "Firefox on Windows");
+      await t.click("#where button");
+      await t.until("one more less", "document.querySelectorAll('#where li').length === 1");
+      assert.equal(await focus(), "where");
       await t.fits(`the demos, ${name}`);
       await t.eval("document.getElementById('story').scrollIntoView()");
       await t.shot(`story-${name}`);
@@ -337,6 +347,51 @@ const frontChecks = [
       await t.close();
     };
     await Promise.all([play({ width: 360, height: 760 }, "phone"), play({}, "computer")]);
+  }],
+  ["small things around the login", async () => {
+    const form = "document.getElementById('account').checkVisibility()", front = "document.getElementById('try').checkVisibility()";
+    // Two quick presses are one.
+    const t = await Tab.open(await profile(), { address: "/" });
+    await t.eval("document.getElementById('login-open').click(); document.getElementById('login-open').click()");
+    await t.until("the form", form);
+    await t.eval("history.back()");
+    await t.until("the front page", front);
+    // A link has the form behind it, also after Back.
+    await t.eval("location.hash = 'device=0000'");
+    await t.until("the link and the form", `document.getElementById('link').open && ${form}`);
+    await t.still();
+    await t.eval("history.back()");
+    await sleep(300);
+    assert.deepEqual([await t.eval(form), await t.eval("location.hash")], [true, "#log-in"], "the front page is behind a link");
+    await t.close();
+    // Text twice as large still fits on a phone.
+    const large = await Tab.open(await profile(), { address: "/", width: 390, height: 760 });
+    await large.eval("document.documentElement.style.fontSize = '200%'");
+    await large.fits("the front page with large text");
+    await large.shot("phone-large-text");
+    await large.click("#login-open");
+    await large.until("the form", form);
+    await large.still();
+    await large.fits("the form with large text");
+    await large.close();
+  }],
+  ["whoever writes to ada at once isn't interrupted", async () => {
+    const t = await Tab.open(await profile(), { address: "/" });
+    await t.type("#line", "hello");
+    await t.enter();
+    await t.until("the answer", "document.querySelectorAll('#talk0 .in:not(.writing)').length === 1");
+    await sleep(1200);
+    assert.deepEqual(await t.eval("[...document.querySelectorAll('#talk0 li')].map((e) => e.lastChild.textContent)"), ["hello", "Hello! Watch the lines when you write."]);
+    await t.close();
+  }],
+  ["a server that never says what it offers doesn't keep the page blank", async () => {
+    // Without a limit the page would never open. The time is the page's own, or a busy computer would count too.
+    const t = await Tab.open(await profile(), { address: "/", before: `{ const honest = window.fetch; window.fetch = (to, how) => { if (to !== "/ways") return honest(to, how); const from = performance.now(); return new Promise((_, fail) => how?.signal?.addEventListener("abort", () => { window.waited = performance.now() - from; fail(how.signal.reason); })); }; }` });
+    assert.ok(await t.eval("waited") < 4_500);
+    await t.click("#login-open");
+    await t.until("the form", "document.getElementById('account').checkVisibility()");
+    assert.ok(!(await t.visible("#google")) && await t.visible("#switch"));
+    await t.close();
   }],
   ["nothing goes on behind the form, and ada has answered when someone comes back", async () => {
     const t = await Tab.open(await profile(), { address: "/" });
@@ -350,7 +405,7 @@ const frontChecks = [
     assert.equal(await t.eval("document.getAnimations().length"), 0, "something still moves");
     await t.click("#home");
     await t.until("the front page", "document.getElementById('try').checkVisibility()");
-    assert.equal(await t.eval("document.querySelector('#talk0 li:last-child').textContent"), "Good question. Ask me when I’m real.");
+    assert.equal(await t.eval("document.querySelector('#talk0 li:last-child').lastChild.textContent"), "Good question. Ask me when I’m real.");
     assert.ok(await t.eval("(() => { const list = document.getElementById('talk0'); return list.scrollHeight - list.scrollTop - list.clientHeight < 2; })()"), "the answer is out of sight");
     await t.close();
   }],
@@ -1498,6 +1553,14 @@ const emailChecks = [
     assert.equal(await t.eval("location.hash + location.search"), "#log-in");
     t.person = gia;
     await t.click("#google");
+    await t.error("hint", "Google says you are gia@gmail.com");
+    // Looking at the front page doesn't lose who they are.
+    await t.click("#home");
+    await t.until("the front page", "document.getElementById('try').checkVisibility()");
+    await t.still();
+    await t.click("#login-open");
+    await t.until("the form", "document.getElementById('account').checkVisibility()");
+    await t.still();
     await t.error("hint", "Google says you are gia@gmail.com");
     assert.ok(!(await t.visible("#password")) && !(await t.visible("#email")) && !(await t.visible("#google")));
     await t.type("#username", "Gia");

@@ -135,13 +135,13 @@
       <div class="say"><h2>Strangers get five messages. Then it’s your turn.</h2><p>Someone you never answered can’t fill your screen. Answer, and you can both write freely.</p></div>
       <div id="five" class="card">
         <div class="who"><span class="face grey" aria-hidden="true">s</span><div><p class="name">someone_new</p><p id="tries" role="status">2 messages left</p></div></div>
-        <ol class="lines"><li class="in starts">Hello!</li><li class="in">Is this the right person?</li><li class="in ends">We met last week</li></ol>
+        <ol id="five-talk" class="lines" aria-label="Messages" tabindex="-1"><li class="in starts">Hello!</li><li class="in">Is this the right person?</li><li class="in ends">We met last week</li></ol>
         <div class="act"><button id="again" type="button">Let them write again</button><button id="answer" type="button" class="soft"><svg class="icon" aria-hidden="true"><use href="#i-reply"/></svg>Answer</button></div>
       </div>
     </section>
     <section class="point">
       <div class="say"><h2>See where you’re logged in, and end it.</h2><p>Lost a phone, or used a friend’s laptop? Log it out from here. You can also delete your account at any time.</p></div>
-      <div class="card"><ul id="where" class="places">
+      <div class="card"><ul id="where" class="places" tabindex="-1">
         <li><span class="thing"><svg class="icon" aria-hidden="true"><use href="#i-laptop"/></svg></span><div><b>Chrome on Linux</b><p>Used just now</p></div><span>This one</span></li>
         <li><span class="thing"><svg class="icon" aria-hidden="true"><use href="#i-phone"/></svg></span><div><b>Safari on iPhone</b><p>Last used yesterday</p></div><button type="button" class="plain" aria-label="Log out Safari on iPhone">Log out</button></li>
         <li><span class="thing"><svg class="icon" aria-hidden="true"><use href="#i-laptop"/></svg></span><div><b>Firefox on Windows</b><p>Last used 3 weeks ago</p></div><button type="button" class="plain" aria-label="Log out Firefox on Windows">Log out</button></li>

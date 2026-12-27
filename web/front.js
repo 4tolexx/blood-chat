@@ -1,5 +1,5 @@
 // What people see without a login: the front page, and the form that takes its place. Knows nothing about accounts.
-import { LINES, calm, fly, move as glide, rise, slide, vessels as drawVessels } from "/look.js";
+import { LINES, calm, el, fly, move as glide, rise, slide, vessels as drawVessels } from "/look.js";
 
 const $ = (id) => document.getElementById(id);
 /** The lines run beside the card on a wide screen, and below it on a narrow one: the width in front.css. */
@@ -50,7 +50,8 @@ async function openOnce() {
   opened = true;
   if (!calm.matches) growAll();
   await wait(calm.matches ? 0 : 1700);
-  toAda("Is this thing on?", "It is. Now you.");
+  // Unless the visitor was quicker.
+  if (!said && !unanswered) toAda("Is this thing on?", "It is. Now you.");
 }
 function growAll() {
   vessels.forEach(({ go, bend, come }, i) => {
@@ -82,12 +83,17 @@ function round(list) {
     li.classList.toggle("ends", i === all.length - 1 || side(all[i + 1]) !== side(li));
   });
 }
+/** Says before a message whose it is, for a screen reader. */
+function sign(li, list) {
+  const name = li.classList.contains("out") ? "You" : list.closest(".card").querySelector(".name").textContent;
+  li.prepend(el("span", { className: "sr" }, `${name}: `));
+}
+for (const li of document.querySelectorAll("#does .lines li")) sign(li, li.parentElement);
 const KEPT = 20;
 /** Adds a message. With `from`, it leaves from the field or button it was written with. */
 function put(list, kind, text, from) {
-  const li = document.createElement("li");
-  li.className = kind;
-  li.textContent = text;
+  const li = el("li", { className: kind }, text);
+  if (text) sign(li, list);
   list.append(li);
   if (list.children.length > KEPT) list.firstElementChild.remove();
   round(list);
@@ -161,17 +167,22 @@ $("again").onclick = () => {
   put(five, "in", FROM_A_STRANGER.shift());
   $("tries").textContent = FROM_A_STRANGER.length ? "1 message left" : "They have to wait for you";
   $("again").disabled = !FROM_A_STRANGER.length;
+  // A button that can't be pressed any more loses the focus.
+  if ($("again").disabled) $("answer").focus();
 };
 $("answer").onclick = () => {
   put(five, "out", "Oh, hello! I remember.", $("answer"));
   $("tries").textContent = "You can both write freely";
   $("again").disabled = $("answer").disabled = true;
+  five.focus();
 };
 
 for (const button of $("where").querySelectorAll("button")) button.onclick = async () => {
   const line = button.closest("li");
   await move(line, [{ opacity: 1 }, { opacity: 0, transform: "translateX(1.5rem)" }], { duration: 220, easing: "ease-in" });
+  const next = line.nextElementSibling?.querySelector("button") ?? line.previousElementSibling?.querySelector("button") ?? $("where");
   line.remove();
+  next.focus();
 };
 
 // The two states.
