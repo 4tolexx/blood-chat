@@ -129,7 +129,7 @@ They are on the same machine, so copy them somewhere else as well. To go back to
 
 ## The Android app
 
-It does what the page does, on Android 12 and later. Messages stay on the phone and can be read without a connection, and what is written without one is sent later. There are no notifications yet: messages arrive when the app is opened. It is tested in emulators only, not on a real phone.
+It does nearly everything the page does, on Android 12 and later. Logging in with Google is missing. Messages stay on the phone and can be read without a connection, and what is written without one is sent later. There are no notifications yet: messages arrive when the app is opened. It is tested in emulators only, not on a real phone.
 
 You need Java 17 or later, Rust with the targets `aarch64-linux-android`, `armv7-linux-androideabi` and `x86_64-linux-android`, and the Android SDK in `~/Android/Sdk` or where `ANDROID_HOME` says, with these packages:
 
@@ -227,3 +227,18 @@ To add a kind of message: add it to `PROTOCOL.md`, then to the enums in `src/pro
 ## License
 
 [MIT](LICENSE).
+
+## What comes next
+
+In this order, and without dates:
+
+1. Groups, and deleting and editing messages
+2. End-to-end encryption, so that whoever runs the server can no longer read messages. Until then, this isn't meant for real use
+3. Notifications, on the page and on Android
+4. Sending files
+
+Ideas that aren't planned in detail yet: voice and video calls between two people, and profiles with a display name and a picture.
+
+## How it was made
+
+This project was built with heavy use of AI-assisted coding tools: Claude Opus 5.6, a model by Anthropic, in Claude Code. It is also a way to find out what Blood can do. The people who make Blood have no part in it. Nobody outside the project has reviewed its security yet.
