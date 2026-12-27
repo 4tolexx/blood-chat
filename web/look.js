@@ -1,0 +1,65 @@
+// What several parts of the page draw with. Knows nothing about accounts or messages.
+
+export const calm = matchMedia("(prefers-reduced-motion: reduce)");
+
+export function el(tag, props, ...children) {
+  const node = Object.assign(document.createElement(tag), props);
+  node.append(...children);
+  return node;
+}
+
+/** Shows words in a place that can be below what is seen on a small screen. */
+export function say(id, words) {
+  const place = document.getElementById(id);
+  place.textContent = words;
+  place.scrollIntoView({ block: "nearest" });
+}
+
+/** Moves something, and is done when that ends or is cut short. */
+export function move(node, frames, how) {
+  return calm.matches ? Promise.resolve() : node.animate(frames, how).finished.catch(() => {});
+}
+
+// The vessels: red on the way out, blue on the way back, and one turns into the other in the bend.
+
+export const LINES = 7;
+const NS = "http://www.w3.org/2000/svg";
+function shape(tag, attributes, parent) {
+  const node = document.createElementNS(NS, tag);
+  for (const name in attributes) node.setAttribute(name, attributes[name]);
+  parent.append(node);
+  return node;
+}
+
+/** Puts the lines into an SVG, for the caller to say where they run. `turn` places the change of colour. */
+export function vessels(svg) {
+  const id = `turn-${svg.id}`, gradient = shape("linearGradient", { id, gradientUnits: "userSpaceOnUse" }, svg);
+  shape("stop", { class: "artery", offset: 0 }, gradient);
+  shape("stop", { class: "vein", offset: 1 }, gradient);
+  // With a length of 1 each, however long they are drawn, so that they can grow at one pace.
+  const path = (kind) => shape("path", { class: kind, pathLength: 1 }, svg);
+  const lines = Array.from({ length: LINES }, () => {
+    const [go, come, bend] = ["go", "come", "bend"].map((kind) => path(`vessel ${kind}`));
+    bend.style.stroke = `url(#${id})`;
+    return { go, come, bend, pulse: path("pulse") };
+  });
+  return { lines, turn: (ends) => { for (const name in ends) gradient.setAttribute(name, ends[name]); } };
+}
+
+// Times.
+
+export const clock = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+const day = new Intl.DateTimeFormat(undefined, { weekday: "long", day: "numeric", month: "long" });
+export const longDate = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "long", year: "numeric" });
+const shortDay = new Intl.DateTimeFormat(undefined, { day: "numeric", month: "short" });
+
+export function dayOf(at) { return new Date(at).toDateString(); }
+
+export function longDay(at) {
+  if (dayOf(at) === dayOf(Date.now())) return "Today";
+  const yesterday = new Date();
+  yesterday.setDate(yesterday.getDate() - 1);
+  return dayOf(at) === yesterday.toDateString() ? "Yesterday" : day.format(at);
+}
+
+export function shortTime(at) { return (dayOf(at) === dayOf(Date.now()) ? clock : shortDay).format(at); }

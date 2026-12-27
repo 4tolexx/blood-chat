@@ -1,28 +1,11 @@
 // What people see without a login: the front page, and the form that takes its place. Knows nothing about accounts.
+import { LINES, calm, move as glide, vessels as drawVessels } from "/look.js";
+
 const $ = (id) => document.getElementById(id);
-const calm = matchMedia("(prefers-reduced-motion: reduce)");
 /** The lines run beside the card on a wide screen, and below it on a narrow one: the width in front.css. */
 const narrow = matchMedia("(max-width: 56rem)");
 
-// The vessels: red on the way out, blue on the way back, and one turns into the other in the bend.
-
-const LINES = 7;
-const NS = "http://www.w3.org/2000/svg";
-function shape(tag, attributes, parent) {
-  const node = document.createElementNS(NS, tag);
-  for (const name in attributes) node.setAttribute(name, attributes[name]);
-  parent.append(node);
-  return node;
-}
-
-const turn = shape("linearGradient", { id: "turn", gradientUnits: "userSpaceOnUse" }, $("loop"));
-shape("stop", { class: "artery", offset: 0 }, turn);
-shape("stop", { class: "vein", offset: 1 }, turn);
-/** With a length of 1 each, however long they are drawn, so that they can grow at one pace. */
-const vessels = Array.from({ length: LINES }, () => {
-  const [go, come, bend] = ["go", "come", "bend"].map((kind) => shape("path", { class: `vessel ${kind}`, pathLength: 1 }, $("loop")));
-  return { go, come, bend, pulse: shape("path", { class: "pulse", pathLength: 1 }, $("loop")) };
-});
+const { lines: vessels, turn } = drawVessels($("loop"));
 
 /** Leads the lines out of the card and back to it, wherever it stands. */
 function draw() {
@@ -47,8 +30,7 @@ function draw() {
     follow();
   });
   const middle = (100 + H - 48) / 2;
-  const ends = narrow.matches ? { x1: W / 2 + 60, x2: W / 2 - 60, y1: 0, y2: 0 } : { x1: 0, x2: 0, y1: middle - 95, y2: middle + 95 };
-  for (const name in ends) turn.setAttribute(name, ends[name]);
+  turn(narrow.matches ? { x1: W / 2 + 60, x2: W / 2 - 60, y1: 0, y2: 0 } : { x1: 0, x2: 0, y1: middle - 95, y2: middle + 95 });
 }
 const sizes = new ResizeObserver(draw);
 for (const id of ["hero", "box"]) sizes.observe($(id));
@@ -90,11 +72,7 @@ const wait = (ms) => new Promise((done) => {
   const { signal } = here, timer = setTimeout(done, ms);
   signal.addEventListener("abort", () => { clearTimeout(timer); done(); }, { once: true });
 });
-/** Moves something, and is done when that ends or is cut short. */
-function move(node, frames, how) {
-  if (calm.matches || here.signal.aborted) return Promise.resolve();
-  return node.animate(frames, how).finished.catch(() => {});
-}
+const move = (node, frames, how) => (here.signal.aborted ? Promise.resolve() : glide(node, frames, how));
 
 /** Rounds the corners where a run of messages by one person begins and ends. */
 function round(list) {

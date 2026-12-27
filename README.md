@@ -232,7 +232,10 @@ Only the hub thread touches live connections, so nothing needs a lock. It collec
 | `src/mail.blood`, `src/smtp.blood` | What emails say and when they go out; how they are sent. The second knows nothing about chat |
 | `src/openid.blood`, `src/visits.blood`, `src/outside.blood` | Logging in with Google: what is asked and believed; who is on the way there and back; the thread that makes the calls. The first and the last know nothing about chat |
 | `src/main.blood` | Settings and startup |
-| `web/chat.js`, `web/app.js` | The connection and its state; what the page shows |
+| `web/app.js` | Where the page starts: who is logged in, and how people get in |
+| `web/chat.js`, `web/talk.js` | The connection and its state; the conversations drawn from it |
+| `web/settings.js`, `web/recovery-key.js` | The windows for the account and for a new recovery key |
+| `web/look.js`, `web/words.js` | What the parts of the page draw with; what they say when something goes wrong |
 | `web/front.js`, `web/front.css` | The front page, which visitors can try without a server or an account |
 | `web/share.png` | What other sites show beside a link to the page. `browser/share.mjs` draws it from the front page |
 | `web/keys.js`, `web/account.js` | What the browser makes of a password and a recovery key; signing up, logging in, recovering |
