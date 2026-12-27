@@ -123,7 +123,34 @@ sudo cp deploy/blood-chat-backup.* /etc/systemd/system/
 sudo systemctl enable --now blood-chat-backup.timer
 ```
 
-They are on the same machine, so copy them somewhere else as well. To go back to one, stop the server, put the copy in the place of `chat.db`, remove `chat.db-wal` and `chat.db-shm`, and start it again.
+To go back to one, stop the server, put the copy in the place of `chat.db`, remove `chat.db-wal` and `chat.db-shm`, and start it again.
+
+Those copies are on the same machine, and are lost with it. `deploy/` can also upload each one, encrypted, to a bucket at Cloudflare R2 or another service that speaks S3:
+
+1. Make a bucket that isn't public. Add a lock rule that keeps everything for 30 days, so that nobody who breaks into the server can delete the backups, and a lifecycle rule that deletes after 31.
+2. Make a token that can read and write objects in this bucket only.
+3. On your own computer, make the key that opens the backups: `age-keygen -o backup-key.txt`. It prints the public key, which can only lock. Keep the file off the server and in more than one place. **Without it, nobody can open the backups.**
+4. On the server, write `/etc/blood-chat/upload`, which only root may read (`chmod 600`):
+
+```sh
+BUCKET_URL=https://ACCOUNT_ID.r2.cloudflarestorage.com/BUCKET
+ACCESS_KEY_ID=...
+SECRET_ACCESS_KEY=...
+RECIPIENT=age1...
+```
+
+5. Install the upload. It runs after each nightly copy, and tries again when it fails:
+
+```sh
+sudo apt install age
+sudo install deploy/upload-backup.sh /usr/local/sbin/blood-chat-upload
+sudo cp deploy/blood-chat-*.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start blood-chat-backup.service
+journalctl -u blood-chat-upload -n 5
+```
+
+To open one, download it from the bucket and run `age -d -i backup-key.txt -o chat.db chat-….db.age`. Try it once before you rely on it. One upload can be 5 GB at most.
 
 **Updates.** Replace the program and `web/`, then restart. The database is brought up to date at startup. There is no way back to an older version except a backup. A database with accounts from before 24 December 2026 can't be brought up to date, because the server never had what the new accounts need. The server refuses to start with one and leaves it as it was.
 

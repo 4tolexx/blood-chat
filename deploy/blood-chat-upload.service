@@ -1,0 +1,23 @@
+# Puts the nightly copy of the database somewhere else, encrypted. blood-chat-backup.service starts it when
+# a copy is made. Without /etc/blood-chat/upload it does nothing.
+[Unit]
+Description=Upload the backup of Blood chat
+ConditionPathExists=/etc/blood-chat/upload
+Wants=network-online.target
+After=network-online.target
+StartLimitIntervalSec=1d
+StartLimitBurst=8
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/blood-chat-upload
+# When the network or the other side is down. Eight tries a day at most.
+Restart=on-failure
+RestartSec=15min
+UMask=0077
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict
