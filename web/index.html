@@ -27,6 +27,8 @@
   <symbol id="i-plane" viewBox="0 0 24 24"><path d="M4.2 4.6 20.6 12 4.2 19.4l2-6.1 7.3-1.3-7.3-1.3z"/></symbol>
   <symbol id="i-signal" viewBox="0 0 24 24"><path d="M8.3 15.2a5.5 5.5 0 0 1 7.4 0M5.2 11.6a10 10 0 0 1 13.6 0M12 19h.01"/></symbol>
   <symbol id="i-no-signal" viewBox="0 0 24 24"><path d="M4.5 4.5l15 15M8.3 15.2a5.5 5.5 0 0 1 6.4-.9M5.2 11.6a10 10 0 0 1 3.9-2.3M13 8.7a10 10 0 0 1 5.8 2.9M12 19h.01"/></symbol>
+  <symbol id="i-find" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="5.8"/><path d="m15.2 15.2 4.3 4.3"/></symbol>
+  <symbol id="i-back" viewBox="0 0 24 24"><path d="M14.5 5.5 8 12l6.5 6.5"/></symbol>
   <symbol id="i-pen" viewBox="0 0 24 24"><path d="m5 19 .9-3.9L16.3 4.7a1.7 1.7 0 0 1 2.4 0l.6.6a1.7 1.7 0 0 1 0 2.4L8.9 18.1z"/></symbol>
   <symbol id="i-reply" viewBox="0 0 24 24"><path d="M9.5 6l-5 5 5 5M5 11h8.5a6 6 0 0 1 6 6v1"/></symbol>
   <symbol id="i-laptop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="10" rx="2"/><path d="M2.8 19h18.4"/></symbol>
@@ -46,7 +48,7 @@
       <p id="lead">A small, quiet messenger. What you write goes out red. What you get comes back blue.</p>
       <div id="box">
         <div id="try" class="card">
-          <div class="who"><span class="face online-now" aria-hidden="true">a</span><div><p class="name">ada</p><p id="ada">Online</p></div></div>
+          <div class="who"><span class="face amber online-now" aria-hidden="true">a</span><div><p class="name">ada</p><p id="ada">Online</p></div></div>
           <ol id="talk0" class="lines" aria-live="polite" aria-label="Messages" tabindex="0"></ol>
           <form id="to-ada" class="write">
             <input id="line" aria-label="Message" placeholder="Write something to ada" maxlength="120" autocomplete="off" enterkeyhint="send">
@@ -155,21 +157,28 @@
       <button id="logout" type="button" class="plain">Log out</button>
     </header>
     <form id="find">
-      <label for="find-name">Write to</label>
-      <input id="find-name" placeholder="Their username" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32">
-      <button>Open</button>
-      <p id="find-error" class="error" role="alert"></p>
+      <label for="find-name" class="sr">Find someone, or write to a new person</label>
+      <svg class="icon" aria-hidden="true"><use href="#i-find"/></svg>
+      <input id="find-name" type="search" placeholder="Find or write to someone" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32" enterkeyhint="go">
     </form>
-    <ul id="talks"></ul>
-    <p id="no-talks" hidden>No conversations yet. Enter someone’s username above to write to them.</p>
+    <p id="find-error" class="error" role="alert"></p>
+    <div id="list">
+      <ul id="talks"></ul>
+      <button id="write-to" form="find" hidden></button>
+      <p id="nobody-like" hidden>No conversation with that name. Type a whole username to write to someone new.</p>
+      <p id="no-talks" hidden>No conversations yet. Enter someone’s username above to write to them.</p>
+    </div>
   </nav>
 
   <main id="talk">
-    <p id="none-open">Pick a conversation, or write to someone new.</p>
-    <header id="peer-bar">
-      <a id="back" href="#">Back</a>
-      <h2 id="peer"></h2>
-      <p id="peer-status"></p>
+    <div id="none-open">
+      <svg id="rest" aria-hidden="true"></svg>
+      <p>Pick someone to write to</p>
+    </div>
+    <header id="peer-bar" class="who">
+      <a id="back" href="#"><span class="sr">Back</span><svg class="icon" aria-hidden="true"><use href="#i-back"/></svg></a>
+      <span id="peer-face"></span>
+      <div><h2 id="peer" class="name"></h2><p id="peer-status"></p></div>
     </header>
     <div id="scroll" tabindex="-1">
       <button id="earlier" type="button" class="plain" hidden>Show earlier messages</button>

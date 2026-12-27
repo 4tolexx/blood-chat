@@ -8,6 +8,34 @@ export function el(tag, props, ...children) {
   return node;
 }
 
+const NS = "http://www.w3.org/2000/svg";
+function shape(tag, attributes, parent) {
+  const node = document.createElementNS(NS, tag);
+  for (const name in attributes) node.setAttribute(name, attributes[name]);
+  parent?.append(node);
+  return node;
+}
+
+/** One of the icons that stand at the top of the page. */
+export function icon(name) {
+  const svg = shape("svg", { class: "icon", "aria-hidden": "true" });
+  shape("use", { href: `#i-${name}` }, svg);
+  return svg;
+}
+
+// People.
+
+/** What the server calls whoever deleted their account. No username has a hyphen. */
+export const isGone = (name) => /^deleted-[0-9]+$/.test(name);
+export const nameFor = (name) => (isGone(name) ? "Deleted account" : name);
+
+const TINTS = ["amber", "green", "teal", "violet", "olive", "sand"];
+/** A circle with the initial of a person, whose colour comes from the name, so that it is the same everywhere. */
+export function face(name, online = false) {
+  const tint = isGone(name) ? "grey" : TINTS[[...name].reduce((sum, letter) => sum + letter.codePointAt(0), 0) % TINTS.length];
+  return el("span", { className: `face ${tint}${online ? " online-now" : ""}`, ariaHidden: "true" }, isGone(name) ? "" : name[0]);
+}
+
 /** Shows words in a place that can be below what is seen on a small screen. */
 export function say(id, words) {
   const place = document.getElementById(id);
@@ -23,14 +51,6 @@ export function move(node, frames, how) {
 // The vessels: red on the way out, blue on the way back, and one turns into the other in the bend.
 
 export const LINES = 7;
-const NS = "http://www.w3.org/2000/svg";
-function shape(tag, attributes, parent) {
-  const node = document.createElementNS(NS, tag);
-  for (const name in attributes) node.setAttribute(name, attributes[name]);
-  parent.append(node);
-  return node;
-}
-
 /** Puts the lines into an SVG, for the caller to say where they run. `turn` places the change of colour. */
 export function vessels(svg) {
   const id = `turn-${svg.id}`, gradient = shape("linearGradient", { id, gradientUnits: "userSpaceOnUse" }, svg);

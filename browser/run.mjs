@@ -785,21 +785,13 @@ const chatChecks = [
     await ada.shot("chat");
   }],
   ["a long history arrives whole and in order, and unread messages survive a reload", async () => {
-    // Nobody logs in as Cara, so her keys can be made up.
-    const secret = "ab".repeat(32), sealed_key = "cd".repeat(60);
-    const made = await fetch(`${site}/register`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username: "cara", password: { salt: "ef".repeat(16), memory_kib: 65536, passes: 3, secret, sealed_key }, recovery: { secret, sealed_key } }) });
-    const cookie = made.headers.get("set-cookie").split(";")[0];
+    const cara = await noBrowser("cara");
     // Ada writes first, or Cara would be a stranger and could send her only a few.
-    await ada.eval(`new Promise((done) => { const ws = new WebSocket("/ws"); ws.onopen = () => ws.send(JSON.stringify({ type: "send", client_id: "to-cara", to: "cara", body: "Hello Cara" })); ws.onmessage = () => { ws.close(); done(); }; })`);
-    const ws = new WebSocket(`${site.replace("http", "ws")}/ws`, { headers: { cookie } });
-    await new Promise((r) => (ws.onopen = r));
-    let acks = 0;
-    ws.onmessage = () => acks++;
-    for (let i = 1; i <= 450; i++) ws.send(JSON.stringify({ type: "send", client_id: `c${i}`, to: "ada", body: `Note ${i}` }));
-    await until("450 acks", () => acks === 450);
+    await greet(ada, "cara");
+    await cara.send("ada", Array.from({ length: 450 }, (_, i) => `Note ${i + 1}`));
     const elsewhere = await Tab.open(adaProfile);
     await elsewhere.until("the count there", "document.querySelector('.count')?.textContent === '450'");
-    ws.close();
+    cara.leave();
     await ada.until("the count", "document.querySelector('.count')?.textContent === '450'");
     await ada.call("Page.reload");
     await ada.until("a new page", "performance.now() < 4000 && !document.getElementById('app').hidden");
@@ -812,8 +804,60 @@ const chatChecks = [
     assert.equal(await ada.count("#messages li"), 200);
     assert.ok(await ada.eval("(() => { const s = document.getElementById('scroll'); return s.scrollHeight - s.scrollTop - s.clientHeight < 5; })()"), "not scrolled to the end");
     for (let i = 0; i < 2; i++) { await ada.eval("document.getElementById('scroll').scrollTop = 0"); await ada.click("#earlier"); }
-    assert.deepEqual(await ada.texts("#messages .body"), ["Hello Cara", ...Array.from({ length: 450 }, (_, i) => `Note ${i + 1}`)]);
+    assert.deepEqual(await ada.texts("#messages .body"), ["Hello cara", ...Array.from({ length: 450 }, (_, i) => `Note ${i + 1}`)]);
     assert.ok(!(await ada.visible("#earlier")));
+  }],
+  ["the field finds conversations while one types", async () => {
+    const names = () => ada.eval("[...document.querySelectorAll('#talks a')].map((a) => a.hash.slice(1))"), row = "#write-to", find = async (text) => { await ada.eval("document.getElementById('find-name').value = ''"); await ada.type("#find-name", text); };
+    assert.deepEqual((await names()).sort(), ["ben", "cara"]);
+    assert.ok(!(await ada.visible(row)));
+    await find("Bé");
+    assert.deepEqual([await names(), await ada.visible(row)], [["ben"], false]);
+    await ada.shot("find");
+    // What arrives meanwhile is drawn into the same few, and takes nothing away from whoever is typing.
+    await ben.say("Are you looking for me?");
+    await ada.until("the message", "document.querySelector('#talks .last').textContent === 'Are you looking for me?'");
+    assert.deepEqual([await names(), await ada.eval("document.getElementById('find-name').value"), await ada.eval("document.activeElement.id")], [["ben"], "Bé", "find-name"]);
+    // Down goes to the first row, and Up comes back.
+    const press = async (key) => { for (const type of ["keyDown", "keyUp"]) await ada.call("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode: { ArrowUp: 38, ArrowDown: 40 }[key] }); };
+    await press("ArrowDown");
+    assert.equal(await ada.eval("document.activeElement.hash"), "#ben");
+    await press("ArrowUp");
+    assert.equal(await ada.eval("document.activeElement.id"), "find-name");
+    // Someone new: the server is asked only when the row is pressed.
+    await find("Zóe");
+    assert.deepEqual([await names(), await ada.text(row)], [[], "Write to zoe"]);
+    await ada.shot("find-new");
+    await ada.click(row);
+    await ada.error("find-error", "Nobody here is called zoe.");
+    assert.deepEqual([await ada.visible(row), await ada.eval("document.activeElement.id")], [false, "find-name"], "still offers to write to nobody");
+    await ada.eval("document.getElementById('find-name').value = ''");
+    await ada.type("#find-name", "zo");
+    assert.deepEqual([await names(), await ada.visible(row), await ada.visible("#nobody-like")], [[], false, true]);
+    await find("ben");
+    assert.ok(!(await ada.visible(row)), "offers someone who is in the list already");
+    await ada.eval("document.getElementById('find-name').select()");
+    await press("Backspace");
+    await ada.eval("document.getElementById('find-name').value = ''; document.getElementById('find-name').dispatchEvent(new Event('input'))");
+    assert.equal((await names()).length, 2);
+    // Opening a conversation ends the search.
+    await find("car");
+    await ada.click("#talks a");
+    await ada.until("the conversation", "document.getElementById('peer').textContent === 'cara'");
+    await ada.until("the whole list", "document.getElementById('find-name').value === '' && document.querySelectorAll('#talks a').length === 2");
+  }],
+  ["Enter means the name as it is written", async () => {
+    await ada.type("#find-name", "be");
+    await ada.enter();
+    await ada.error("find-error", "3 to 32 letters");
+    await ada.type("#find-name", "nn");
+    await ada.enter();
+    await ada.error("find-error", "Nobody here is called benn.");
+    assert.equal(await ada.eval("location.hash"), "#cara", "opened someone else");
+    await ada.eval("document.getElementById('find').reset()");
+    await ada.type("#find-name", "Ben");
+    await ada.enter();
+    await ada.until("the conversation", "document.getElementById('peer').textContent === 'ben'");
   }],
   ["on a narrow screen the list and the conversation take turns", async () => {
     const phone = await Tab.open(benProfile, { width: 390, height: 760, dark: true });
@@ -883,6 +927,7 @@ const chatChecks = [
     for (const t of [first, second, watcher]) await t.close();
     await ada.ready();
   }],
+  ...together(
   ["someone whose last tab closes is shown offline", async () => {
     await ada.click("#talks a[href='#ben']");
     await ada.until("online", "document.getElementById('peer-status').textContent === 'Online'");
@@ -907,6 +952,33 @@ const chatChecks = [
     await jay.until("the seventh", "[...document.querySelectorAll('#messages .body')].at(-1)?.textContent === 'Hello 7'");
     for (const t of [ivy, jay]) await t.close();
   }],
+  ["nothing is pushed out of the list", async () => {
+    const una = await Tab.open(await profile(), { width: 320, height: 568 }), long = "a_name_as_long_as_a_name_can_be_";
+    assert.equal(long.length, 32);
+    await una.signUp("una");
+    const [talker, wordy, gone] = await Promise.all(["talker", long, "gone"].map((name) => noBrowser(name)));
+    await greet(una, "talker");
+    await Promise.all([talker.send("una", Array.from({ length: 450 }, (_, i) => `Note ${i + 1}`)), wordy.send("una", ["Unbreakable".repeat(20)]), gone.send("una", ["Bye"])]);
+    assert.equal(await gone.remove(), 204);
+    await una.call("Page.reload");
+    await una.until("all of them", "document.querySelectorAll('#talks li').length === 3 && [...document.querySelectorAll('.count')].some((e) => e.textContent === '450') && document.querySelector('#talks').textContent.includes('Deleted account')");
+    const over = () => una.eval(`(() => { const list = document.getElementById("talks").getBoundingClientRect(); return [...document.querySelectorAll("#talks li *")].filter((e) => !e.closest(".sr") && e.getBoundingClientRect().width).filter((e) => { const r = e.getBoundingClientRect(); return r.left < list.left || r.right > list.right; }).map((e) => e.outerHTML.slice(0, 80)); })()`);
+    for (const size of [[320, 568], [390, 760], [768, 1024], [844, 390]]) {
+      await una.size(size);
+      assert.deepEqual(await over(), [], `at ${size}`);
+      await una.fits(`the list at ${size}`);
+      await una.shot(`list-${size[0]}`);
+    }
+    await una.size([320, 568]);
+    assert.deepEqual(await una.eval("[...document.querySelectorAll('#talks a')].map((a) => { const n = a.querySelector('strong').textContent, f = a.querySelector('.face'); return [n, f.textContent, f.ariaHidden]; })").then((all) => all.sort()), [["Deleted account", "", "true"], [long, "a", "true"], ["talker", "t", "true"]]);
+    await una.click(`#talks a[href='#${long}']`);
+    await una.until("the conversation", `document.getElementById('peer').textContent === '${long}'`);
+    await una.fits("a conversation with a long name");
+    await una.shot("long-name");
+    for (const person of [talker, wordy]) person.leave();
+    await una.close();
+  }],
+  ),
   ["a slow network has ten seconds to connect and ten more to answer", async () => {
     const tab = await Tab.open(await profile());
     // The page's own chat with its clock ten times as fast, and connections that open and answer when we say.
@@ -954,6 +1026,27 @@ const chatChecks = [
   }],
   ["nothing went wrong unseen", nothingUnseen],
 ];
+
+/** Someone who only writes. Nobody logs in as them, so their keys can be made up. */
+async function noBrowser(username) {
+  const secret = "ab".repeat(32), sealed_key = "cd".repeat(60), headers = { "Content-Type": "application/json", "X-Forwarded-For": `10.0.0.${++addresses}` };
+  const made = await fetch(`${site}/register`, { method: "POST", headers, body: JSON.stringify({ username, password: { salt: "ef".repeat(16), memory_kib: 65536, passes: 3, secret, sealed_key }, recovery: { secret, sealed_key } }) });
+  const cookie = made.headers.get("set-cookie").split(";")[0], ws = new WebSocket(`${site.replace("http", "ws")}/ws`, { headers: { cookie } });
+  await new Promise((r) => (ws.onopen = r));
+  let acks = 0;
+  ws.onmessage = ({ data }) => { if (JSON.parse(data).type === "ack") acks++; };
+  return {
+    async send(to, bodies) {
+      const all = acks + bodies.length;
+      for (const body of bodies) ws.send(JSON.stringify({ type: "send", client_id: crypto.randomUUID(), to, body }));
+      await until(`${bodies.length} acks`, () => acks === all);
+    },
+    remove: () => fetch(`${site}/delete`, { method: "POST", headers: { ...headers, cookie }, body: JSON.stringify({ secret }) }).then((r) => r.status),
+    leave: () => ws.close(),
+  };
+}
+/** Writes to someone first, so that they are no stranger, without opening the conversation. */
+const greet = (tab, to) => tab.eval(`new Promise((done) => { const ws = new WebSocket("/ws"); ws.onopen = () => ws.send(JSON.stringify({ type: "send", client_id: "to-${to}", to: "${to}", body: "Hello ${to}" })); ws.onmessage = ({ data }) => { if (JSON.parse(data).type === "ack") { ws.close(); done(); } }; })`);
 
 /** That no password and no key is in the database. `there` is what must be, or this would look in the wrong place. */
 async function nothingSecret(username, there, accounts, keys) {

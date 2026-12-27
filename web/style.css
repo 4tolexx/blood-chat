@@ -75,6 +75,27 @@ button:disabled { opacity: .55; cursor: default; }
 button.plain { min-height: 0; padding: .25rem 0; background: none; color: inherit; text-decoration: underline; text-underline-offset: .2em; }
 :focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
 
+/* The vessels */
+.vessel { fill: none; stroke-width: 10; }
+.go { stroke: var(--artery); }
+.come { stroke: var(--vein); }
+.artery { stop-color: var(--artery); }
+.vein { stop-color: var(--vein); }
+
+/* A person: a circle with their initial. The green dot says that they are online. */
+.face { position: relative; flex: none; display: grid; place-items: center; width: 2.9rem; height: 2.9rem; border-radius: 50%; font: 700 1.15rem/1 var(--titles); }
+.amber { background: #f6d9a6; color: #5b3a00; }
+.green { background: #c4e3c1; color: #1d4a1f; }
+.teal { background: #b5e2df; color: #0d4a48; }
+.violet { background: #ecd0ea; color: #5a2358; }
+.olive { background: #dfe08f; color: #454600; }
+.sand { background: #e8cdb8; color: #57331a; }
+.grey { background: #d3d7e6; color: #333858; }
+.online-now::after { content: ""; position: absolute; right: 1px; bottom: 1px; width: 12px; height: 12px; border-radius: 50%; background: #1f9d61; box-shadow: 0 0 0 2.5px var(--behind, var(--surface)); }
+.who { display: flex; align-items: center; gap: .8rem; padding: .9rem 1.1rem; border-bottom: 1px solid var(--line); }
+.who p:not(.name) { color: var(--quiet); font-size: .875rem; line-height: 1.3; }
+.name { font: 700 1.1rem/1.25 var(--titles); letter-spacing: -.02em; }
+
 /* The form to log in with, whose place is in front.css, and the forms in windows */
 #door { min-height: 100%; }
 :is(#account, #inbox, dialog form, #with-password, #no-password, #google-part, #inbox-secret) { display: grid; }
@@ -155,45 +176,51 @@ dialog button:not(.plain) + .plain { margin-top: 1rem; }
 }
 
 /* The chat */
-#app { height: 100%; display: grid; grid-template: auto minmax(0, 1fr) / 20rem minmax(0, 1fr); }
+/* The list lies on the ground, and the conversation is a sheet on top of it. */
+#app { height: 100%; height: 100dvh; display: grid; grid-template: auto minmax(0, 1fr) / 22rem minmax(0, 1fr); }
 #people, #talk { grid-row: 2; }
-#people { display: flex; flex-direction: column; min-height: 0; }
-#people header { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; padding: 1.1rem 1.25rem .75rem; }
+#people { --behind: var(--ground); display: flex; flex-direction: column; min-height: 0; padding: .75rem .25rem 0 .75rem; }
+#people header { display: flex; justify-content: space-between; align-items: baseline; gap: 1rem; padding: .35rem .4rem .75rem; }
 #me { font-size: 1.35rem; overflow: hidden; text-overflow: ellipsis; }
 #settings-open { flex: none; margin-left: auto; }
 #logout { flex: none; }
-#find { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: .35rem .5rem; padding: 0 1.25rem 1.1rem; }
-#find label, #find .error { grid-column: 1 / -1; }
-#find label { font-weight: 600; }
-#talks { flex: 1; overflow-y: auto; padding: 0 .6rem 1rem; list-style: none; }
-#talks:empty { flex: none; padding: 0; }
-#talks a {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr) auto;
-  gap: .1rem .75rem;
-  padding: .6rem .65rem;
-  border-radius: 6px;
-  color: inherit;
-  text-decoration: none;
-}
-#talks a:hover { background: color-mix(in srgb, var(--surface) 55%, transparent); }
-#talks a[aria-current] { background: var(--surface); }
-#talks strong, .last { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#find { position: relative; margin: 0 .4rem .6rem; }
+#find .icon { position: absolute; left: 1rem; top: .75rem; color: var(--quiet); pointer-events: none; }
+#find input { padding-left: 2.9rem; border-radius: 1.6rem; appearance: none; }
+#find input:not(:focus) { background: var(--surface); }
+/* Chrome draws it blue, which means something else here. */
+#find input::-webkit-search-cancel-button { filter: grayscale(1); }
+#people .error { padding: 0 1rem .6rem; }
+#list { flex: 1; overflow: hidden auto; padding: 3px .4rem 1rem; }
+#list > p { padding: .4rem .7rem; color: var(--quiet); }
+#talks { display: grid; grid-template-columns: minmax(0, 1fr); gap: 2px; padding: 0; list-style: none; }
+#talks a, #write-to { display: grid; column-gap: .85rem; align-items: center; padding: .65rem .7rem; border-radius: 1.1rem; background: none; color: inherit; text-align: left; text-decoration: none; transition: background-color .15s; }
+#talks a { grid-template-columns: auto minmax(0, 1fr) auto; }
+#write-to { grid-template-columns: auto minmax(0, 1fr); width: 100%; margin-top: 2px; }
+#talks .face { grid-row: 1 / span 2; }
+@media (hover: hover) { #talks a:not([aria-current]):hover, #write-to:hover { background: color-mix(in srgb, var(--surface) 55%, transparent); } }
+#talks a[aria-current] { --behind: var(--surface); background: var(--surface); }
+#talks strong, #write-to .name, .last { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#list .name { font-size: 1.02rem; line-height: 1.35; }
 #talks time, .last { color: var(--quiet); }
-.online::before { content: ""; display: inline-block; width: .5rem; height: .5rem; margin-left: .45rem; border-radius: 50%; background: var(--ink); vertical-align: .1em; }
-#talks time { font-size: .875rem; }
-.count { min-width: 1.5rem; padding: 0 .4rem; border-radius: 1rem; background: var(--vein); color: var(--on-vessel); font-size: .875rem; font-weight: 600; text-align: center; }
-#no-talks { padding: 0 1.25rem; color: var(--quiet); }
+#talks time { font-size: .8125rem; }
+.last { font-size: .925rem; line-height: 1.35; }
+.new .last { color: var(--ink); font-weight: 600; }
+.count { justify-self: end; min-width: 1.4rem; padding: 0 .4rem; border-radius: 1rem; background: var(--vein); color: var(--on-vessel); font-size: .8125rem; font-weight: 700; line-height: 1.4rem; text-align: center; }
 
-#talk { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--surface); }
+#talk { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; margin: .75rem; background: var(--surface); border-radius: 1.6rem; box-shadow: var(--lift); overflow: hidden; }
 #status { grid-column: 1 / -1; padding: .45rem 1.25rem; background: var(--ink); color: var(--ground); }
 #gone { padding: 1rem 1.5rem; border-top: 1px solid var(--line); color: var(--quiet); }
-#none-open { margin: auto; padding: 2rem; color: var(--quiet); }
+#none-open { position: relative; flex: 1; min-height: 0; }
+#rest { position: absolute; inset: 0; width: 100%; height: 100%; }
+#none-open p { position: absolute; left: 2.5rem; top: 50%; translate: 0 -50%; max-width: min(12ch, 100% - 14rem); font: 700 1.6rem/1.15 var(--titles); letter-spacing: -.03em; }
 .in-talk #none-open, #app:not(.in-talk) :is(#peer-bar, #scroll, #composer) { display: none; }
-#peer-bar { display: flex; align-items: baseline; gap: 1rem; padding: 1.1rem 1.5rem .9rem; border-bottom: 1px solid var(--line); }
-#peer { font-size: 1.35rem; overflow: hidden; text-overflow: ellipsis; }
-#peer-status { flex: none; color: var(--quiet); }
-#back { display: none; color: inherit; }
+#peer-bar { padding: .8rem 1.25rem; }
+#peer-bar div { min-width: 0; }
+#peer { overflow: hidden; text-overflow: ellipsis; }
+#peer-status:empty { display: none; }
+#back { display: none; flex: none; place-items: center; width: 2.75rem; height: 2.75rem; margin-inline: -.6rem -.4rem; border-radius: 50%; color: inherit; }
+#back .icon { width: 1.5rem; height: 1.5rem; }
 #scroll { flex: 1; overflow-y: auto; padding: 1rem 1.5rem; }
 #earlier { display: block; margin: 0 auto 1rem; }
 #messages li:first-child .day { margin-top: 0; }
@@ -233,11 +260,17 @@ dialog button:not(.plain) + .plain { margin-top: 1rem; }
 @media (max-width: 46rem) {
   #app { grid-template-columns: minmax(0, 1fr); }
   #people, #talk { grid-column: 1; }
+  #people { padding-right: .75rem; }
+  #talk { margin: 0; border-radius: 0; box-shadow: none; }
   #app.in-talk #people, #app:not(.in-talk) #talk { display: none; }
-  #back { display: inline; }
+  #back { display: grid; }
   /* On a phone a window in a window only wastes room. */
   #settings { width: 100%; height: 100%; max-width: none; max-height: none; border: 0; border-radius: 0; }
   #scroll, #composer, #peer-bar { padding-inline: 1rem; }
+  #peer-bar { padding-block: .6rem; }
 }
+
+/* A phone on its side */
+@media (max-height: 30rem) { #people header { padding-bottom: .3rem; } #peer-bar { padding-block: .4rem; } #none-open p { font-size: 1.2rem; } }
 
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }

@@ -1,7 +1,7 @@
 // The list of conversations and the one that is open: draws what `Chat` knows, and passes on what the person writes.
 // Text from people only ever goes in through `textContent`.
 import { isPerson } from "/account.js";
-import { clock, dayOf, el, longDay, shortTime } from "/look.js";
+import { clock, dayOf, el, face, icon, isGone, longDay, nameFor, shortTime, vessels } from "/look.js";
 import { problem } from "/words.js";
 
 const $ = (id) => document.getElementById(id);
@@ -36,8 +36,8 @@ export function end() {
   found.clear();
   $("find").reset();
   $("find-error").textContent = "";
-  $("messages").replaceChildren();
-  $("talks").replaceChildren();
+  for (const id of ["messages", "talks", "write-to", "peer", "peer-face", "peer-status"]) $(id).replaceChildren();
+  for (const id of ["write-to", "nobody-like"]) $(id).hidden = true;
   $("body").value = "";
   document.title = "Blood chat";
 }
@@ -55,10 +55,7 @@ export function notify(text, ms = 6000) {
 
 // Choosing a conversation. The address holds the name, so Back and Reload work.
 
-/** What the server calls whoever deleted their account. No username has a hyphen. */
-const isGone = (name) => /^deleted-[0-9]+$/.test(name);
-const nameFor = (name) => (isGone(name) ? "Deleted account" : name);
-
+const isName = (text) => /^[a-z0-9_]{3,32}$/.test(text);
 const nobody = (name) => `Nobody here is called ${name}.`;
 
 /** Whether someone has this name. The server is asked only about people we have no conversation with. */
@@ -74,7 +71,7 @@ export function openFromAddress() {
   $("find-error").textContent = "";
   if (open) drafts.set(open, $("body").value);
   const name = location.hash.slice(1);
-  open = /^[a-z0-9_]{3,32}$/.test(name) || isGone(name) ? name : null;
+  open = isName(name) || isGone(name) ? name : null;
   shown = SHOWN;
   $("app").classList.toggle("in-talk", open !== null);
   $("peer").textContent = nameFor(open ?? "");
@@ -103,25 +100,40 @@ async function leaveIfNobody(name) {
   $("find-error").textContent = nobody(name);
 }
 
+/** Without capitals, dots and accents, which no username has. */
+const plain = (text) => text.normalize("NFD").replace(/\p{M}/gu, "").trim().toLowerCase();
 let finding = false;
+/** The name in the field, once the server has said that nobody has it. */
+let missing = "";
 $("find").onsubmit = async (e) => {
   e.preventDefault();
   if (finding) return;
   const here = chat;
-  const name = $("find-name").value.trim().toLowerCase();
-  const good = /^[a-z0-9_]{3,32}$/.test(name);
-  $("find-error").textContent = good ? "" : "A username is 3 to 32 letters, digits or underscores.";
-  if (!good) return;
+  const name = plain($("find-name").value);
+  $("find-error").textContent = isName(name) ? "" : "A username is 3 to 32 letters, digits or underscores.";
+  if (!isName(name)) return;
   finding = true;
-  let wrong = "";
-  try { if (!(await exists(name))) wrong = nobody(name); } catch (err) { wrong = problem(err); } finally { finding = false; }
+  let wrong = "", there = true;
+  try { there = await exists(name); } catch (err) { wrong = problem(err); } finally { finding = false; }
   if (chat !== here) return;
-  $("find-error").textContent = wrong;
-  if (wrong) return;
-  $("find-name").value = "";
+  $("find-error").textContent = there ? wrong : nobody(name);
+  if (!there) missing = name;
+  if (!there || wrong) { $("find-name").focus(); return drawTalks(); }
+  $("find").reset();
+  drawSoon();
   location.hash = name;
 };
-$("find-name").oninput = () => { $("find-error").textContent = ""; };
+$("find-name").oninput = () => { $("find-error").textContent = missing = ""; drawTalks(); $("list").scrollTop = 0; };
+// Choosing someone ends the search, also when their conversation is the one that is open.
+$("talks").onclick = (e) => { if (e.target.closest("a")) { $("find").reset(); drawSoon(); } };
+/** Up and Down go through the field and what stands below it. */
+$("people").onkeydown = (e) => {
+  const step = { ArrowDown: 1, ArrowUp: -1 }[e.key], rows = [$("find-name"), ...$("list").querySelectorAll("a, #write-to:not([hidden])")];
+  const next = step && rows[rows.indexOf(document.activeElement) + step];
+  if (!next || !rows.includes(document.activeElement)) return;
+  e.preventDefault();
+  next.focus();
+};
 
 // Writing.
 
@@ -177,15 +189,16 @@ function draw() {
 function drawTalks() {
   const when = (peer) => chat.talks.get(peer).at(-1)?.at ?? 0;
   const peers = [...chat.talks.keys()].filter((p) => chat.talks.get(p).length).sort((a, b) => when(b) - when(a));
-  let unread = 0;
+  const wanted = plain($("find-name").value), like = peers.filter((p) => plain(nameFor(p)).includes(wanted));
+  const unread = peers.reduce((sum, peer) => sum + chat.unread(peer), 0);
   const focused = document.activeElement?.closest("#talks a")?.hash;
-  $("talks").replaceChildren(...peers.map((peer) => {
+  $("talks").replaceChildren(...like.map((peer) => {
     const last = chat.talks.get(peer).at(-1);
-    const n = chat.unread(peer);
-    unread += n;
-    const name = el("strong", {}, nameFor(peer));
-    if (chat.online.get(peer)) name.append(el("span", { className: "online" }, el("span", { className: "sr" }, " (online)")));
-    const link = el("a", { href: `#${peer}` },
+    const n = chat.unread(peer), online = chat.online.get(peer) ?? false;
+    const name = el("strong", { className: "name" }, nameFor(peer));
+    if (online) name.append(el("span", { className: "online" }, el("span", { className: "sr" }, " (online)")));
+    const link = el("a", { href: `#${peer}`, className: n ? "new" : "" },
+      face(peer, online),
       name,
       el("time", {}, shortTime(last.at)),
       el("span", { className: "last" }, chat.typing.has(peer) ? "Writing…" : (last.mine ? "You: " : "") + last.body));
@@ -194,12 +207,17 @@ function drawTalks() {
     return el("li", {}, link);
   }));
   if (focused) $("talks").querySelector(`a[href="${focused}"]`)?.focus();
-  $("no-talks").hidden = peers.length > 0 || !chat.live;
+  const someone = isName(wanted) && !peers.includes(wanted) && wanted !== missing;
+  $("write-to").hidden = !someone;
+  if (someone) $("write-to").replaceChildren(el("span", { className: "face grey", ariaHidden: "true" }, icon("pen")), el("span", { className: "name" }, `Write to ${wanted}`));
+  $("nobody-like").hidden = !wanted || someone || wanted === missing || like.length > 0;
+  $("no-talks").hidden = peers.length > 0 || !chat.live || wanted !== "";
   document.title = unread ? `(${unread}) Blood chat` : "Blood chat";
 }
 
 function drawMessages() {
   if (!open) return;
+  $("peer-face").replaceChildren(face(open, chat.online.get(open)));
   $("peer-status").textContent = chat.typing.has(open) ? "Writing…" : chat.online.has(open) ? (chat.online.get(open) ? "Online" : "Offline") : "";
   const all = chat.talks.get(open) ?? [];
   const list = all.slice(-shown);
@@ -255,6 +273,21 @@ $("earlier").onclick = () => {
   drawMessages();
   scroll.scrollTop = scroll.scrollHeight - fromEnd;
 };
+
+// With no conversation open, the vessels fill its place.
+const rest = vessels($("rest"));
+new ResizeObserver(() => {
+  const { width: W, height: H } = $("none-open").getBoundingClientRect();
+  if (!W) return;
+  rest.lines.forEach(({ go, come, bend }, i) => {
+    const gap = Math.min(18, H * .03), top = H * .16 + i * gap, bottom = H - top, end = Math.min(W - 60, 720) - i * gap;
+    const turns = Math.max(60, end - (bottom - top) * .42), c = turns + (end - turns) / .75;
+    go.setAttribute("d", `M-10 ${top}H${turns + 2}`);
+    bend.setAttribute("d", `M${turns} ${top}C${c} ${top} ${c} ${bottom} ${turns} ${bottom}`);
+    come.setAttribute("d", `M${turns + 2} ${bottom}H-10`);
+  });
+  rest.turn({ x1: 0, x2: 0, y1: H / 2 - 90, y2: H / 2 + 90 });
+}).observe($("none-open"));
 
 document.addEventListener("visibilitychange", () => {
   if (!chat || document.visibilityState !== "visible") return;
