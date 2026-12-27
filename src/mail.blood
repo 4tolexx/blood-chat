@@ -179,7 +179,7 @@ priv fn words(m: blood_chat.store.Mail, site: str, link: str) -> (str, str) {
 
             $link
 
-            This can't be undone. If it wasn't you, don't open the link: someone else could get in. Go to $site, choose "Forgot your password?" there and set a new password at once, and then disconnect Google under "Account".
+            This can't be undone. If it wasn't you, don't open the link: someone else could get in. Go to $site, choose "Forgot it?" there and set a new password at once, and then disconnect Google under "Your account".
             """)
     }
     if kind == blood_chat.store.DELETED {
@@ -201,9 +201,9 @@ priv fn words(m: blood_chat.store.Mail, site: str, link: str) -> (str, str) {
         else if kind == blood_chat.store.DISCONNECTED { "Your account \"$name\" was disconnected from a Google account, which can't log in to it any more." }
         else { "This email address no longer belongs to your account \"$name\"." }
     // Someone whose address was taken off can't be helped by a link to it.
-    let help = if kind == blood_chat.store.ADDRESS_GONE { "set a new password with your recovery key, and then your address under \"Account\"" }
-        else if kind == blood_chat.store.CONNECTED { "choose \"Forgot your password?\" there and set a new password at once, and then disconnect Google under \"Account\"" }
-        else { "choose \"Forgot your password?\" there and set a new password at once" }
+    let help = if kind == blood_chat.store.ADDRESS_GONE { "set a new password with your recovery key, and then your address under \"Your account\"" }
+        else if kind == blood_chat.store.CONNECTED { "choose \"Forgot it?\" there and set a new password at once, and then disconnect Google under \"Your account\"" }
+        else { "choose \"Forgot it?\" there and set a new password at once" }
     ("Your Blood chat account was changed", """
         $what
 
@@ -219,7 +219,7 @@ priv fn taken(name: str, owner: str, site: str) -> (str, str) {
     ("Your email address is already in use", """
         Someone, probably you, wants to use this address for the account "$name" on Blood chat. It already belongs to your account "$owner", and an address can belong to one account only.
 
-        To log in, open $site and enter "$owner" or this address. To use the address for "$name", first give "$owner" another one under "Account".
+        To log in, open $site and enter "$owner" or this address. To use the address for "$name", first give "$owner" another one under "Your account".
 
         If this wasn't you, there is nothing to do.
         """)
