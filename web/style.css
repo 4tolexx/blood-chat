@@ -203,9 +203,10 @@ details > div > button { justify-self: start; }
 /* Letters of one width, in groups, so that it can be copied by hand without losing the place. */
 #recovery-text {
   display: grid;
-  grid-template-columns: repeat(4, auto);
-  justify-content: space-between;
+  /* Four in a row, or fewer where larger text leaves no room for that. */
+  grid-template-columns: repeat(auto-fit, minmax(max(4.2ch, (100% - 2.25rem) / 4), 1fr));
   gap: .4rem .75rem;
+  text-align: center;
   padding: 1rem 1.2rem;
   margin-bottom: .6rem;
   background: var(--ground);

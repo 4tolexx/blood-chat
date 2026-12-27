@@ -138,9 +138,11 @@ class Tab {
   count(selector) { return this.eval(`document.querySelectorAll(${JSON.stringify(selector)}).length`); }
   visible(selector) { return this.eval(`document.querySelector(${JSON.stringify(selector)})?.checkVisibility() ?? false`); }
   async click(selector) {
+    const e = `document.querySelector(${JSON.stringify(selector)})`;
+    await this.eval(`${e}.scrollIntoView({ block: "nearest" })`);
     // Chrome decides what lies under the mouse from the last picture it drew, so anything that just moved has to be drawn first.
     await this.eval("Promise.race([new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))), new Promise((r) => setTimeout(r, 200))])");
-    const at = await this.eval(`(() => { const e = document.querySelector(${JSON.stringify(selector)}); e.scrollIntoView({ block: "nearest" }); const r = e.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+    const at = await this.eval(`(() => { const r = ${e}.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
     for (const type of ["mousePressed", "mouseReleased"]) await this.call("Input.dispatchMouseEvent", { type, ...at, button: "left", clickCount: 1 });
   }
   async type(selector, text) { await this.click(selector); await this.call("Input.insertText", { text }); }
@@ -373,6 +375,15 @@ const frontChecks = [
     await large.until("the form", form);
     await large.still();
     await large.fits("the form with large text");
+    await large.click("#switch");
+    await large.type("#username", "largo");
+    // Its middle is under the eye by now.
+    await large.eval("document.getElementById('password').focus()");
+    await large.call("Input.insertText", { text: PASSWORD });
+    await large.enter();
+    await large.until("the recovery key", "document.getElementById('recovery').open");
+    await large.shot("phone-large-text-key");
+    assert.ok(await large.eval("document.getElementById('recovery').scrollWidth <= document.getElementById('recovery').clientWidth"), "the recovery key sticks out of its window with large text");
     await large.close();
   }],
   ["whoever writes to ada at once isn't interrupted", async () => {
