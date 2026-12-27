@@ -1,0 +1,286 @@
+namespace blood_chat.conversations
+
+/// Ada, Ben and Cy, with the ids 1 to 3.
+priv fn three_people() needs { sql.Db } fails { sql.Error } {
+    blood_chat.store.migrate()?
+    for name in ["ada", "ben", "cy"] { let _ = sql"INSERT INTO users(username, created_at) VALUES($name, 0)".exec()? }
+}
+
+/// More than any of these tests stores.
+priv const LOTS: Room = Room { person: 100_000_000, database: 1_000_000_000 }
+
+priv fn to(user_id: i64, client_id: str, name: str, body: str) -> Order {
+    Order { user_id, client_id: client_id.clone(), act: .Send { to: .Person(name.clone()), body: body.clone() } }
+}
+
+priv fn into(user_id: i64, client_id: str, conversation: i64, body: str) -> Order {
+    Order { user_id, client_id: client_id.clone(), act: .Send { to: .Id(conversation), body: body.clone() } }
+}
+
+/// Stores one turn. New conversations get the ids 1001, 1002 and so on, by the place of the order that began them.
+priv fn turn(first_id: i64, orders: Vec<Order>, readings: Vec<Reading>, room: Room = LOTS) -> Batch needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    let ids: Vec<i64> = []
+    for i in 0..orders.len() { ids.push(first_id + i.to_i64()) }
+    save(orders, readings, 10, room, ids)?
+}
+
+priv fn does(orders: Vec<Order>) -> Vec<Done> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } { turn(1001, orders, [])?.done }
+
+priv fn refused(code: str) -> Done { .Refused(code.clone()) }
+
+/// Where something was stored and under which number, as "1001/3", with a star if it was there before.
+priv fn place(d: Done) -> str {
+    match d {
+        .Stored { conversation, event, fresh, .. } => "$conversation/${event.n}${if fresh { "" } else { "*" }}"
+        .Refused(code) => code.clone()
+    }
+}
+
+priv fn places(all: Vec<Done>) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in all { out.push(place(d)) }
+    out
+}
+
+priv fn bodies(events: Vec<Event>) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in events { out.push(e.body.clone()) }
+    out
+}
+
+priv fn numbers(events: Vec<Event>) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for e in events { out.push(e.n) }
+    out
+}
+
+/// Everything one person can read of a conversation.
+priv fn all_of(user_id: i64, conversation: i64) -> Vec<Event> needs { sql.Db } fails { sql.Error } {
+    let .Some(s) = history(user_id, conversation, 0, 0, 1000)? else { return [] }
+    s.events
+}
+
+test "two people have one conversation, whoever begins, and numbers start again in each" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let done = does([to(1, "a", "ben", "hi"), to(2, "a", "ada", "yo"), to(1, "b", "cy", "hey"), into(2, "b", 1001, "how are you?"), to(3, "a", "cy", "a note"), to(3, "b", "cy", "another")])?
+        assert places(done) == ["1001/1", "1001/2", "1003/1", "1001/3", "1005/1", "1005/2"]
+        assert done[0] == .Stored { conversation: 1001, event: Event { n: 1, kind: "message", by: "ada", at: 10, body: "hi" }, fresh: true, met: .None }
+        assert bodies(all_of(1, 1001)?) == ["hi", "yo", "how are you?"] && all_of(2, 1001)? == all_of(1, 1001)?
+        assert bodies(all_of(3, 1005)?) == ["a note", "another"]
+        assert members_of(1001)? == [1, 2] && members_of(1005)? == [3] && members_of(7)? == []
+    }
+}
+
+test "a resend answers the first message, and an unknown person stores nothing" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        // The last one uses an old `client_id` for someone new, which must not begin an empty conversation.
+        assert places(does([to(1, "a", "ben", "hi"), to(1, "b", "nobody", "hi"), into(1, "a", 1001, "changed"), to(1, "a", "cy", "changed")])?) == ["1001/1", "no_such_user", "1001/1*", "1001/1*"]
+        // Another person may use the same `client_id`.
+        assert places(does([to(2, "a", "ada", "yo")])?) == ["1001/2"]
+        assert bodies(all_of(1, 1001)?) == ["hi", "yo"] && list(3, 0, 10)?.len() == 0
+        assert sql.scalar<i64>("SELECT count(*) FROM conversations", [])? == 1
+    }
+}
+
+test "a turn that fails part way stores nothing at all" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        sql.exec_script("CREATE TRIGGER no_boom BEFORE INSERT ON events WHEN NEW.body = 'boom' BEGIN SELECT RAISE(ABORT, 'boom'); END")?
+        assert (try does([to(1, "a", "ben", "hi"), to(1, "b", "ben", "boom")])) is .Err(_)
+        assert list(1, 0, 10)?.len() == 0
+        assert places(does([to(1, "a", "ben", "hi")])?) == ["1001/1"]
+    }
+}
+
+test "messages are saved at full durability, even on a connection that lost the setting" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
+        let _ = does([to(1, "a", "ben", "hi")])?
+        assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
+    }
+}
+
+test "nobody reads or writes in a conversation they aren't in" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let _ = does([to(1, "a", "ben", "hi")])?
+        assert history(3, 1001, 0, 0, 10)? is .None && history(3, 77, 0, 0, 10)? is .None
+        assert does([into(3, "a", 1001, "let me in"), into(3, "b", 77, "anyone?")])? == [refused("no_such_conversation"), refused("no_such_conversation")]
+        assert turn(1, [], [Reading { user_id: 3, conversation: 1001, up_to: 1 }])?.read[0] == .NoSuchMessage
+        assert list(3, 0, 10)?.len() == 0
+    }
+}
+
+/// `n` messages from one person to another, stored in one turn.
+priv fn many(user_id: i64, name: str, prefix: str, n: u64) -> Vec<Done> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    let orders: Vec<Order> = []
+    for i in 0..n { orders.push(to(user_id, "$prefix$i", name, "$prefix$i")) }
+    turn(5001, orders, [])?.done
+}
+
+priv fn stored(all: Vec<Done>) -> u64 {
+    let n: u64 = 0
+    for d in all { if d is .Stored { fresh: true, .. } { n += 1 } }
+    n
+}
+
+priv fn span(s: Option<Stretch>) -> (i64, i64, u64) {
+    let .Some(x) = s else { return (-1, -1, 0) }
+    (x.first, x.last, x.events.len())
+}
+
+test "history goes both ways and says what it covers" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let _ = does([to(1, "a", "ben", "1"), to(2, "a", "ada", "2")])?
+        let _ = many(1, "ben", "n", 228)?
+        assert span(history(2, 1001, 0, 0, 50)?) == (181, 230, 50)
+        assert span(history(2, 1001, 231, 0, 100)?) == (131, 230, 100)
+        assert span(history(2, 1001, 9999, 0, 100)?) == (131, 230, 100)
+        assert span(history(2, 1001, 31, 0, 100)?) == (1, 30, 30)
+        assert span(history(2, 1001, 0, 200, 100)?) == (201, 230, 30)
+        assert span(history(2, 1001, 0, 3, 2)?) == (4, 5, 2)
+        assert span(history(2, 1001, 1, 0, 100)?) == (0, 0, 0) && span(history(2, 1001, 0, 230, 100)?) == (0, 0, 0)
+        let .Some(s) = history(2, 1001, 5, 0, 3)? else { return assert false }
+        assert numbers(s.events) == [2, 3, 4] && bodies(s.events) == ["2", "n0", "n1"]
+    }
+}
+
+test "a page of history ends early when its messages are long, from whichever end it is read" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let orders: Vec<Order> = []
+        for i in 0..20u64 { orders.push(to(1, "n$i", "ada", "x".repeat(4096))) }
+        let _ = does(orders)?
+        assert span(history(1, 1001, 0, 0, 100)?) == (13, 20, 8)
+        assert span(history(1, 1001, 0, 2, 100)?) == (3, 10, 8)
+    }
+}
+
+test "the list says how each conversation stands, and what is new in it" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let _ = does([to(1, "a", "ben", "one"), to(1, "b", "ben", "two"), to(3, "a", "ben", "hello"), to(2, "a", "cy", "hello cy")])?
+        let all = list(2, 0, 10)?
+        assert all.len() == 2
+        assert all[0] == Summary {
+            id: 1003, kind: "pair", name: "", role: "member", first: 1, last: 2, read: 0, hides: 0,
+            members: [MemberView { user: "cy", role: "member", read: 0, mutual: true }, MemberView { user: "ben", role: "member", read: 0 }],
+            unread: 1, newest: .Some(Event { n: 2, kind: "message", by: "ben", at: 10, body: "hello cy" }),
+        }
+        assert all[1].id == 1001 && all[1].unread == 2 && all[1].newest is .Some(e) && e.body == "two"
+        // Ada doesn't learn what Ben has read before he answers, and he always knows it himself.
+        let _ = turn(1, [], [Reading { user_id: 2, conversation: 1001, up_to: 2 }])?
+        assert list(1, 0, 10)?[0].members == [MemberView { user: "ada", role: "member", read: 0 }, MemberView { user: "ben", role: "member", read: 0 }]
+        let own = list(2, 0, 10)?[1]
+        assert own.read == 2 && own.unread == 0
+        let _ = does([to(2, "b", "ada", "three")])?
+        assert list(1, 0, 10)?[0].members[1] == MemberView { user: "ben", role: "member", read: 2, mutual: true }
+    }
+}
+
+test "unread stops at a hundred, and one's own messages don't count" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let _ = many(1, "ben", "a", 3)?
+        let _ = many(2, "ada", "b", 2)?
+        assert list(2, 0, 10)?[0].unread == 3 && list(1, 0, 10)?[0].unread == 2
+        let _ = many(1, "ben", "c", 230)?
+        assert list(2, 0, 10)?[0].unread == 100
+    }
+}
+
+test "the list goes on after its last conversation, also when a new one began in between" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        for i in 4..=9i64 { let name = "p$i"; let _ = sql"INSERT INTO users(username, created_at) VALUES($name, 0)".exec()? }
+        let orders: Vec<Order> = []
+        for i in 4..=8i64 { orders.push(to(1, "c$i", "p$i", "hi")) }
+        let _ = does(orders)?
+        let first = list(1, 0, 2)?
+        assert first[0].id == 1005 && first[1].id == 1004
+        let _ = turn(2001, [to(1, "new", "p9", "hi")], [])?
+        let rest = list(1, 1004, 10)?
+        assert rest.len() == 3 && rest[0].id == 1003 && rest[2].id == 1001
+        // After one that isn't theirs, there is nothing.
+        assert list(1, 77, 10)?.len() == 0
+    }
+}
+
+priv fn reads(user_id: i64, up_to: i64) -> Reading { Reading { user_id, conversation: 1001, up_to } }
+
+test "a read position only moves forward, and only to a number that is there" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let _ = does([to(1, "a", "ben", "1"), to(1, "b", "ben", "2"), to(1, "c", "ben", "3")])?
+        let got = turn(1, [], [reads(2, 2), reads(2, 1), reads(2, 4), reads(2, 0), reads(2, -1), reads(3, 1)])?.read
+        assert got[0] == .Stored { reader: "ben", up_to: 2, fresh: true, shared: false }
+        assert got[1] == .Stored { reader: "ben", up_to: 2, fresh: false, shared: false }
+        for i in 2..got.len() { assert got[i] == .NoSuchMessage }
+        let _ = does([into(2, "a", 1001, "yes")])?
+        assert turn(1, [], [reads(1, 4)])?.read[0] == .Stored { reader: "ada", up_to: 4, fresh: true, shared: true }
+    }
+}
+
+test "two people meet when the second one writes, and only then" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        for d in turn(1001, [to(1, "a", "ben", "1"), to(1, "b", "ben", "2"), to(1, "c", "ada", "a note")], [])?.done { assert d is .Stored { met: .None, .. } }
+        let _ = turn(1, [], [reads(2, 1)])?
+        assert written_to(1)? == [2] && written_to(2)? == []
+        let back = does([to(2, "a", "ada", "3"), to(2, "b", "ada", "4"), to(2, "a", "ada", "3")])?
+        assert back[0] is .Stored { met: .Some(1), .. }
+        assert back[1] is .Stored { met: .None, .. }
+        assert back[2] is .Stored { met: .None, fresh: false, .. }
+        assert written_to(2)? == [1]
+    }
+}
+
+test "a stranger may write a few messages, and without end once there is an answer" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let first = many(1, "ben", "a", 7)?
+        assert stored(first) == 5 && first[5] == refused("no_reply_yet") && first[6] == refused("no_reply_yet")
+        assert places(many(1, "ben", "a", 1)?) == ["5001/1*"]
+        // Neither reading nor writing to someone else is an answer.
+        let _ = turn(6001, [to(2, "a", "cy", "x")], [Reading { user_id: 2, conversation: 5001, up_to: 1 }])?
+        assert stored(many(1, "ben", "b", 2)?) == 0
+        assert places(does([into(1, "z", 5001, "x")])?) == ["no_reply_yet"]
+        assert stored(turn(7001, [to(1, "c", "cy", "x")], [])?.done) == 1
+    }
+}
+
+test "notes to oneself have no such limit, and an answer lifts it" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        assert stored(many(1, "ada", "d", 9)?) == 9
+        assert stored(turn(8001, [to(1, "a", "ben", "x"), to(2, "a", "ada", "x")], [])?.done) == 2
+        assert stored(many(2, "ada", "e", 9)?) == 9 && stored(many(1, "ben", "f", 20)?) == 20
+    }
+}
+
+test "a person's messages stop at their share of the space, and a resend is still answered" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let room = Room { person: 2 * (EVENT_COST + 2), database: LOTS.database }
+        let done = turn(1001, [to(1, "a", "ben", "hi"), to(1, "a", "ben", "hi"), to(1, "b", "ben", "é"), to(1, "c", "ben", "x"), to(1, "b", "ben", "é"), to(2, "a", "ada", "yo")], [], room)?.done
+        assert places(done) == ["1001/1", "1001/1*", "1001/2", "storage_full", "1001/2*", "1001/3"]
+    }
+}
+
+test "a full database refuses messages, but answers a resend and keeps what was read" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let _ = does([to(1, "a", "ben", "x")])?
+        let full = Room { person: LOTS.person, database: size()? }
+        let batch = turn(2001, [to(1, "a", "ben", "x"), to(1, "b", "ben", "x"), to(1, "c", "cy", "x")], [reads(2, 1)], full)?
+        assert places(batch.done) == ["1001/1*", "server_full", "server_full"]
+        assert batch.read[0] is .Stored { fresh: true, .. }
+        // Nothing of a refused first message stays.
+        assert list(3, 0, 10)?.len() == 0
+        assert stored(turn(2001, [to(1, "b", "ben", "x")], [], Room { person: LOTS.person, database: full.database + 1 })?.done) == 1
+    }
+}

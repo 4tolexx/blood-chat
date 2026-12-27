@@ -1,0 +1,490 @@
+/// Conversations in the database: what is said in them, by whom, and who may read it.
+namespace blood_chat.conversations
+
+pub const MESSAGE: str = "message"
+
+pub const NO_SUCH_USER: str = "no_such_user"
+pub const NO_SUCH_CONVERSATION: str = "no_such_conversation"
+pub const NO_REPLY_YET: str = "no_reply_yet"
+pub const STORAGE_FULL: str = "storage_full"
+pub const SERVER_FULL: str = "server_full"
+
+/// What a stored event counts for beyond its text: its row and its index entries, roughly.
+priv const EVENT_COST: i64 = 200
+/// What someone may write to a person who has never written to them.
+priv const MAX_UNANSWERED: i64 = 5
+priv const ANSWERED: i64 = -1
+/// More unread messages than this are not counted.
+priv const MAX_UNREAD: i64 = 100
+/// How far back the list looks for a message to show.
+priv const LOOK_BACK: i64 = 20
+/// A stretch of history ends once it holds this many bytes of text. Even if each of them takes six in
+/// JSON, it fits in a connection's send buffer.
+priv const PAGE_TEXT: u64 = 32_768
+
+/// How much may be stored, in bytes: what one person sent, and the whole database.
+@derive(Copy)
+pub struct Room {
+    pub person: i64
+    pub database: i64
+}
+
+/// Something that happened in a conversation. The first is number 1, and none is left out.
+@derive(std.Json, Eq, Show)
+pub struct Event {
+    pub n: i64
+    pub kind: str
+    /// The username of whoever did it.
+    pub by: str
+    pub at: i64
+    @std.Json(omit_empty: true)
+    pub body: str
+}
+
+@derive(Eq, Show)
+pub enum Where {
+    /// The conversation with this person, which begins with the first message. A username in lowercase.
+    Person(str)
+    Id(i64)
+}
+
+@derive(Eq, Show)
+pub enum Act {
+    Send { to: Where, body: str }
+}
+
+/// What someone wants done. `client_id` is unique among everything they ever send.
+@derive(Eq, Show)
+pub struct Order {
+    pub user_id: i64
+    pub client_id: str
+    pub act: Act
+}
+
+@derive(Eq, Show)
+pub enum Done {
+    /// `fresh` is false when this person already did something under the same `client_id`. The rest then
+    /// describes that. `met` is set by the message that completes two people who have both written, and
+    /// holds the last number its sender had read there.
+    Stored { conversation: i64, event: Event, fresh: bool, met: Option<i64> }
+    Refused { code: str }
+}
+
+/// Someone's report that they have read everything up to the number `up_to`.
+@derive(Copy, Eq, Show)
+pub struct Reading {
+    pub user_id: i64
+    pub conversation: i64
+    pub up_to: i64
+}
+
+@derive(Eq, Show)
+pub enum Read {
+    /// `up_to` is the position now stored, which never moves back. `fresh` says whether it moved, and
+    /// `shared` whether the others in the conversation may know.
+    Stored { reader: str, up_to: i64, fresh: bool, shared: bool }
+    NoSuchMessage
+}
+
+/// What one turn stored. Each list lines up with the one it answers.
+pub struct Batch {
+    pub done: Vec<Done>
+    pub read: Vec<Read>
+}
+
+/// Someone in a conversation, as another member may see them.
+@derive(Eq, Show)
+pub struct MemberView {
+    pub user: str
+    pub role: str
+    /// The last number they have read, if whoever asks may know.
+    pub read: i64
+    /// This is the other one of two people who have both written, who may know whether each is online.
+    pub mutual: bool = false
+}
+
+/// How a conversation stands for one of its members.
+@derive(Eq, Show)
+pub struct Summary {
+    pub id: i64
+    pub kind: str
+    pub name: str
+    pub role: str
+    /// The first and the last number that they can see.
+    pub first: i64
+    pub last: i64
+    pub read: i64
+    /// How many messages they took out of their own view.
+    pub hides: i64
+    pub members: Vec<MemberView>
+    pub unread: i64
+    pub newest: Option<Event>
+}
+
+/// A stretch of a conversation, oldest first. It covers every number from `first` to `last`. Both are 0
+/// when there is nothing.
+@derive(Eq, Show)
+pub struct Stretch {
+    pub first: i64
+    pub last: i64
+    pub events: Vec<Event>
+}
+
+@derive(sql.Row)
+priv struct Conversation {
+    kind: str
+    name: str
+    last: i64
+}
+
+@derive(sql.Row)
+priv struct Member {
+    id: i64
+    conversation_id: i64
+    user_id: i64
+    peer_id: i64
+    role: str
+    from_n: i64
+    until_n: i64
+    wrote: bool
+    unanswered: i64
+    read_n: i64
+    hides: i64
+}
+
+/// The last number they can see, where `last` is the newest there is.
+priv fn Member.end(m: Member, last: i64) -> i64 { if m.until_n > 0 { m.until_n } else { last } }
+
+priv fn Member.role_now(m: Member) -> str { if m.until_n > 0 { blood_chat.rules.LEFT.clone() } else { m.role.clone() } }
+
+@derive(sql.Row)
+priv struct EventRow {
+    n: i64
+    sender_id: i64
+    kind: str
+    body: str
+    created_at: i64
+}
+
+@derive(sql.Row, Copy)
+priv struct FirstSent {
+    conversation_id: i64
+    n: i64
+}
+
+priv fn conversation(id: i64) -> Option<Conversation> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT kind, name, last FROM conversations WHERE id = $id".query_opt<Conversation>()?
+}
+
+priv fn member(id: i64, user_id: i64) -> Option<Member> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, conversation_id, user_id, peer_id, role, from_n, until_n, wrote, unanswered, read_n, hides FROM members INDEXED BY members_by_conversation WHERE conversation_id = $id AND user_id = $user_id".query_opt<Member>()?
+}
+
+/// Everyone who was ever in it, in the order they came.
+priv fn all_members(id: i64) -> Vec<Member> needs { sql.Db } fails { sql.Error } {
+    let all = sql"SELECT id, conversation_id, user_id, peer_id, role, from_n, until_n, wrote, unanswered, read_n, hides FROM members INDEXED BY members_by_conversation WHERE conversation_id = $id".query_as<Member>()?
+    all.sort_by { a, b => a.id.cmp(b.id) }
+    all
+}
+
+/// Everyone who is in this conversation now.
+pub fn members_of(id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<i64> = []
+    for m in all_members(id)? { if m.until_n == 0 { out.push(m.user_id) } }
+    out
+}
+
+/// Everyone the user has written to in a conversation of two.
+pub fn written_to(user_id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<i64> = []
+    for m in sql"SELECT id, conversation_id, user_id, peer_id, role, from_n, until_n, wrote, unanswered, read_n, hides FROM members INDEXED BY members_by_user WHERE user_id = $user_id".query_as<Member>()? {
+        if m.wrote && m.peer_id > 0 && m.peer_id != user_id { out.push(m.peer_id) }
+    }
+    out
+}
+
+/// Stores a whole turn in one transaction, so a busy one waits for the disk once. Either all of it is
+/// stored when this returns, or it fails and none is. `new_ids` holds one random id for each order, for a
+/// conversation that begins with it.
+pub fn save(orders: Vec<Order>, readings: Vec<Reading>, now_ms: i64, room: Room, new_ids: Vec<i64>) -> Batch needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    // An ack promises the message is stored, so the commit has to reach the disk itself. Set each
+    // time, because Blood silently replaces a damaged connection with one that has the default.
+    sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
+    // Only messages are refused, and reads and logins take little, so they go on.
+    let full = orders.len() > 0 && size()? >= room.database
+    sql.tx_write({ mut t =>
+        provide { sql.InTx(t.id()) } {
+            let batch = Batch { done: Vec.with_capacity(orders.len()), read: Vec.with_capacity(readings.len()) }
+            for i in 0..orders.len() { batch.done.push(save_order(orders[i], now_ms, room.person, full, new_ids[i])?) }
+            for r in readings { batch.read.push(save_reading(r)?) }
+            batch
+        }
+    })?
+}
+
+/// The bytes the database takes, without the pages that are free to be used again.
+priv fn size() -> i64 needs { sql.sqlite.Sqlite } fails { sql.Error } {
+    let used = sql.sqlite.Sqlite.pragma_i64("page_count")? - sql.sqlite.Sqlite.pragma_i64("freelist_count")?
+    used * sql.sqlite.Sqlite.pragma_i64("page_size")?
+}
+
+priv fn refuse(code: str) -> Done { .Refused(code.clone()) }
+
+/// What `o` did the first time it came, or that it is refused for this reason. Whatever is stored gets its
+/// ack again, also when it couldn't be stored any more.
+priv fn first_or(o: Order, code: str) -> Done needs { sql.Db } fails { sql.Error } { first_sent(o)? ?? refuse(code) }
+
+priv fn first_sent(o: Order) -> Option<Done> needs { sql.Db } fails { sql.Error } {
+    let user_id = o.user_id
+    let client_id = o.client_id
+    let found = sql"SELECT conversation_id, n FROM events INDEXED BY events_by_client WHERE sender_id = $user_id AND client_id = $client_id".query_opt<FirstSent>()?
+    let .Some(f) = found else { return .None }
+    let .Some(event) = event_at(f.conversation_id, f.n)? else { return .None }
+    .Some(.Stored { conversation: f.conversation_id, event, fresh: false, met: .None })
+}
+
+priv fn save_order(o: Order, now_ms: i64, most: i64, full: bool, new_id: i64) -> Done needs { sql.Db } fails { sql.Error } {
+    match o.act {
+        .Send { to, body } => save_message(o, to, body, now_ms, most, full, new_id)?
+    }
+}
+
+/// The two ids in order, which is the same whoever begins.
+priv fn pair_of(a: i64, b: i64) -> str { "${std.num.min(a, b)}:${std.num.max(a, b)}" }
+
+priv fn save_message(o: Order, to: Where, body: str, now_ms: i64, most: i64, full: bool, new_id: i64) -> Done needs { sql.Db } fails { sql.Error } {
+    let user_id = o.user_id
+    // It was on its way when they deleted their account.
+    if blood_chat.store.has_left(blood_chat.store.username(user_id)?) { return first_or(o, NO_SUCH_USER)? }
+    let peer_id: i64 = 0
+    let id: i64 = 0
+    match to {
+        .Id(given) => id = given
+        .Person(name) => {
+            let .Some(p) = blood_chat.store.id_of(name)? else { return first_or(o, NO_SUCH_USER)? }
+            peer_id = p
+            let pair = pair_of(user_id, p)
+            id = sql"SELECT id FROM conversations WHERE pair = $pair".scalar_opt<i64>()? ?? 0
+        }
+    }
+    let begins = id == 0
+    let mine: Option<Member> = if begins { .None } else { member(id, user_id)? }
+    if !begins {
+        let .Some(m) = mine else { return first_or(o, NO_SUCH_CONVERSATION)? }
+        let .Some(c) = conversation(id)? else { return first_or(o, NO_SUCH_CONVERSATION)? }
+        if !blood_chat.rules.may(.Write, c.kind, m.role_now()) { return first_or(o, NO_SUCH_CONVERSATION)? }
+        peer_id = m.peer_id
+        if peer_id > 0 && blood_chat.store.has_left(blood_chat.store.username(peer_id)?) { return first_or(o, NO_SUCH_USER)? }
+    } else if first_sent(o)? is .Some(first) {
+        return first
+    }
+    if waits(id, user_id, peer_id, mine)? { return first_or(o, NO_REPLY_YET)? }
+    if full { return first_or(o, SERVER_FULL)? }
+    let used = sql"SELECT bytes FROM space WHERE user_id = $user_id".scalar_opt<i64>()?
+    let bytes = (used ?? 0) + body.len().to_i64() + EVENT_COST
+    if bytes > most { return first_or(o, STORAGE_FULL)? }
+    if begins {
+        begin_pair(new_id, user_id, peer_id)?
+        id = new_id
+    }
+    let .Some(n) = add_event(id, o, MESSAGE, body, now_ms)? else { return first_sent(o)? ?? fail .NotFound }
+    if used.is_some() {
+        let _ = sql"UPDATE space SET bytes = $bytes WHERE user_id = $user_id".exec()?
+    } else {
+        let _ = sql"INSERT INTO space(user_id, bytes) VALUES($user_id, $bytes)".exec()?
+    }
+    let met = if peer_id == 0 || peer_id == user_id { Option<i64>.None } else { note_writing(id, user_id, peer_id)? }
+    let event = Event { n, kind: MESSAGE.clone(), by: blood_chat.store.username(user_id)?, at: now_ms, body: body.clone() }
+    .Stored { conversation: id, event, fresh: true, met }
+}
+
+/// Whether this person has written all that a stranger may, and has to wait for an answer.
+priv fn waits(id: i64, user_id: i64, peer_id: i64, mine: Option<Member>) -> bool needs { sql.Db } fails { sql.Error } {
+    let .Some(m) = mine else { return false }
+    if peer_id == 0 || peer_id == user_id || m.unanswered < MAX_UNANSWERED { return false }
+    let .Some(theirs) = member(id, peer_id)? else { return true }
+    !theirs.wrote
+}
+
+priv fn begin_pair(id: i64, a: i64, b: i64) needs { sql.Db } fails { sql.Error } {
+    let pair = pair_of(a, b)
+    let kind = blood_chat.rules.PAIR
+    let role = blood_chat.rules.MEMBER
+    let _ = sql"INSERT INTO conversations(id, kind, pair, name, last) VALUES($id, $kind, $pair, '', 0)".exec()?
+    let _ = sql"INSERT INTO members(conversation_id, user_id, peer_id, role, from_n) VALUES($id, $a, $b, $role, 1)".exec()?
+    if a != b { let _ = sql"INSERT INTO members(conversation_id, user_id, peer_id, role, from_n) VALUES($id, $b, $a, $role, 1)".exec()? }
+}
+
+/// Adds the next event and answers its number, or `.None` if this person has used the `client_id` before.
+priv fn add_event(id: i64, o: Order, kind: str, body: str, now_ms: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let user_id = o.user_id
+    let client_id = o.client_id
+    let n = sql"SELECT last FROM conversations WHERE id = $id".scalar<i64>()? + 1
+    let added = sql"INSERT INTO events(conversation_id, n, sender_id, client_id, kind, body, created_at) VALUES($id, $n, $user_id, $client_id, $kind, $body, $now_ms) ON CONFLICT(sender_id, client_id) DO NOTHING RETURNING id".scalar_opt<i64>()?
+    if added is .None { return .None }
+    let _ = sql"UPDATE conversations SET last = $n WHERE id = $id".exec()?
+    .Some(n)
+}
+
+/// Remembers that one of two people has written. Answers what `Done.Stored.met` holds.
+priv fn note_writing(id: i64, user_id: i64, peer_id: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let .Some(m) = member(id, user_id)? else { return .None }
+    // Past the limit there must have been an answer. Noting that spares looking again for each message.
+    let unanswered = if m.unanswered == ANSWERED || m.unanswered >= MAX_UNANSWERED { ANSWERED } else { m.unanswered + 1 }
+    let row = m.id
+    if unanswered != m.unanswered { let _ = sql"UPDATE members SET wrote = 1, unanswered = $unanswered WHERE id = $row".exec()? }
+    if m.wrote { return .None }
+    let .Some(theirs) = member(id, peer_id)? else { return .None }
+    if theirs.wrote { .Some(m.read_n) } else { .None }
+}
+
+priv fn save_reading(r: Reading) -> Read needs { sql.Db } fails { sql.Error } {
+    let id = r.conversation
+    let up_to = r.up_to
+    let .Some(m) = member(id, r.user_id)? else { return .NoSuchMessage }
+    let .Some(c) = conversation(id)? else { return .NoSuchMessage }
+    // Only a number that is there counts, or messages could be marked as read before they are written.
+    if up_to < m.from_n || up_to > m.end(c.last) { return .NoSuchMessage }
+    let reader = blood_chat.store.username(r.user_id)?
+    // It was on its way when they deleted their account, which leaves nothing of what they read.
+    if blood_chat.store.has_left(reader) { return .NoSuchMessage }
+    let fresh = up_to > m.read_n
+    if fresh {
+        let row = m.id
+        let _ = sql"UPDATE members SET read_n = $up_to WHERE id = $row".exec()?
+    }
+    .Stored { reader, up_to: if fresh { up_to } else { m.read_n }, fresh, shared: is_shared(m)? }
+}
+
+/// Whether the others may know what this member has read.
+priv fn is_shared(m: Member) -> bool needs { sql.Db } fails { sql.Error } {
+    if m.until_n > 0 { return false }
+    if m.peer_id == 0 { return true }
+    if !m.wrote { return false }
+    if member(m.conversation_id, m.peer_id)? is .Some(theirs) { theirs.wrote } else { false }
+}
+
+/// Up to `limit` of the user's conversations, the one they joined last first, and only those that come
+/// after the conversation `after`. 0 begins at the top.
+pub fn list(user_id: i64, after: i64, limit: i64) -> Vec<Summary> needs { sql.Db } fails { sql.Error } {
+    let below = std.i64.MAX
+    if after != 0 {
+        let .Some(m) = member(after, user_id)? else { return [] }
+        below = m.id
+    }
+    let rows = sql"SELECT id, conversation_id, user_id, peer_id, role, from_n, until_n, wrote, unanswered, read_n, hides FROM members INDEXED BY members_by_user WHERE user_id = $user_id AND id < $below ORDER BY id DESC LIMIT $limit".query_as<Member>()?
+    let names: Map<i64, str> = Map.new()
+    let out: Vec<Summary> = Vec.with_capacity(rows.len())
+    for m in rows { out.push(summary(m, mut names)?) }
+    out
+}
+
+priv fn summary(m: Member, mut names: Map<i64, str>) -> Summary needs { sql.Db } fails { sql.Error } {
+    let .Some(c) = conversation(m.conversation_id)? else { fail .NotFound }
+    let end = m.end(c.last)
+    Summary {
+        id: m.conversation_id,
+        kind: c.kind.clone(),
+        name: c.name.clone(),
+        role: m.role_now(),
+        first: m.from_n,
+        last: end,
+        read: m.read_n,
+        hides: m.hides,
+        members: views(m, mut names)?,
+        unread: unread(m, end)?,
+        newest: newest(m, end, mut names)?,
+    }
+}
+
+/// Everyone in the conversation of `m`, as `m` may see them.
+priv fn views(m: Member, mut names: Map<i64, str>) -> Vec<MemberView> needs { sql.Db } fails { sql.Error } {
+    let shared = is_shared(m)?
+    let out: Vec<MemberView> = []
+    for other in all_members(m.conversation_id)? {
+        if other.until_n > 0 { continue }
+        let mutual = shared && m.peer_id > 0 && other.user_id != m.user_id
+        let known = shared || other.user_id == m.user_id
+        out.push(MemberView { user: name_of(other.user_id, mut names)?, role: other.role.clone(), read: if known { other.read_n } else { 0 }, mutual })
+    }
+    out
+}
+
+priv fn name_of(id: i64, mut names: Map<i64, str>) -> str needs { sql.Db } fails { sql.Error } {
+    if names.lookup(id) is .Some(known) { return known }
+    let name = blood_chat.store.username(id)?
+    names.insert(id, name.clone())
+    name
+}
+
+@derive(sql.Row)
+priv struct Kind {
+    n: i64
+    sender_id: i64
+    kind: str
+}
+
+/// How many messages of others came after what `m` has read. It looks at a few more events than it counts,
+/// because some are their own.
+priv fn unread(m: Member, end: i64) -> i64 needs { sql.Db } fails { sql.Error } {
+    let id = m.conversation_id
+    let after = std.num.max(m.read_n, m.from_n - 1)
+    let look_at = 2 * MAX_UNREAD
+    let count: i64 = 0
+    for e in sql"SELECT n, sender_id, kind FROM events INDEXED BY events_by_number WHERE conversation_id = $id AND n > $after AND n <= $end ORDER BY n LIMIT $look_at".query_as<Kind>()? {
+        if e.kind == MESSAGE && e.sender_id != m.user_id { count += 1 }
+    }
+    std.num.min(count, MAX_UNREAD)
+}
+
+priv fn newest(m: Member, end: i64, mut names: Map<i64, str>) -> Option<Event> needs { sql.Db } fails { sql.Error } {
+    let id = m.conversation_id
+    let from = m.from_n
+    for e in sql"SELECT n, sender_id, kind FROM events INDEXED BY events_by_number WHERE conversation_id = $id AND n >= $from AND n <= $end ORDER BY n DESC LIMIT $LOOK_BACK".query_as<Kind>()? {
+        if e.kind != MESSAGE { continue }
+        return event_named(id, e.n, mut names)?
+    }
+    .None
+}
+
+priv fn event_at(id: i64, n: i64) -> Option<Event> needs { sql.Db } fails { sql.Error } {
+    let names: Map<i64, str> = Map.new()
+    event_named(id, n, mut names)?
+}
+
+priv fn event_named(id: i64, n: i64, mut names: Map<i64, str>) -> Option<Event> needs { sql.Db } fails { sql.Error } {
+    let .Some(row) = sql"SELECT n, sender_id, kind, body, created_at FROM events INDEXED BY events_by_number WHERE conversation_id = $id AND n = $n".query_opt<EventRow>()? else { return .None }
+    .Some(event_of(row, mut names)?)
+}
+
+priv fn event_of(row: EventRow, mut names: Map<i64, str>) -> Event needs { sql.Db } fails { sql.Error } {
+    Event { n: row.n, kind: row.kind.clone(), by: name_of(row.sender_id, mut names)?, at: row.created_at, body: row.body.clone() }
+}
+
+/// Up to `limit` events that the user can see: those just before the number `before`, or just after `after`.
+/// With both 0, the newest. `.None` if they were never in this conversation.
+pub fn history(user_id: i64, id: i64, before: i64, after: i64, limit: i64) -> Option<Stretch> needs { sql.Db } fails { sql.Error } {
+    let .Some(m) = member(id, user_id)? else { return .None }
+    let .Some(c) = conversation(id)? else { return .None }
+    let forward = after > 0
+    let low = std.num.max(m.from_n, after + 1)
+    let high = if before > 0 { std.num.min(m.end(c.last), before - 1) } else { m.end(c.last) }
+    if low > high { return .Some(Stretch { first: 0, last: 0, events: [] }) }
+    let rows = if forward {
+        sql"SELECT n, sender_id, kind, body, created_at FROM events INDEXED BY events_by_number WHERE conversation_id = $id AND n >= $low AND n <= $high ORDER BY n LIMIT $limit".query_as<EventRow>()?
+    } else {
+        sql"SELECT n, sender_id, kind, body, created_at FROM events INDEXED BY events_by_number WHERE conversation_id = $id AND n >= $low AND n <= $high ORDER BY n DESC LIMIT $limit".query_as<EventRow>()?
+    }
+    let names: Map<i64, str> = Map.new()
+    let events: Vec<Event> = []
+    let text: u64 = 0
+    for row in rows {
+        if text >= PAGE_TEXT { break }
+        text += row.body.len()
+        events.push(event_of(row, mut names)?)
+    }
+    if !forward { events.reverse() }
+    let n = events.len()
+    if n == 0 { return .Some(Stretch { first: 0, last: 0, events }) }
+    .Some(Stretch { first: events[0].n, last: events[n - 1].n, events })
+}

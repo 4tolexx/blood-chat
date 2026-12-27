@@ -1,0 +1,26 @@
+namespace blood_chat.rules
+
+const RIGHTS: [Right; 7] = [.Read, .Write, .Invite, .Rename, .Remove, .Promote, .DeleteOthers]
+
+/// What someone may, as one letter for each right in the order above, or a dot.
+priv fn all_of(kind: str, role: str) -> str {
+    let out: Vec<str> = []
+    for r in RIGHTS { out.push(if may(r, kind, role) { "y" } else { "." }) }
+    std.text.join(out, "")
+}
+
+test "who may do what" {
+    assert all_of(PAIR, MEMBER) == "yy....."
+    assert all_of(GROUP, MEMBER) == "yy....."
+    assert all_of(GROUP, ADMIN) == "yyyyyyy"
+    // Two people have no admin, whatever a table says.
+    assert all_of(PAIR, ADMIN) == "yy....."
+    // Whoever has left still reads their part, and that is all.
+    assert all_of(GROUP, LEFT) == "y......"
+    for kind in [PAIR, GROUP] { assert all_of(kind, "") == "......." }
+    for role in [MEMBER, ADMIN, LEFT, ""] { assert all_of("channel", role) == "......." }
+}
+
+test "how many fit" {
+    assert most_members(PAIR) == 2 && most_members(GROUP) == 50 && most_members("channel") == 0
+}

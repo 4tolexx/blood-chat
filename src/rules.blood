@@ -1,0 +1,30 @@
+/// The kinds of conversation, and who may do what in them. Nothing else asks what someone's role is.
+namespace blood_chat.rules
+
+/// Two people, or one with notes to themselves. Nobody can join or be removed.
+pub const PAIR: str = "pair"
+pub const GROUP: str = "group"
+
+pub const MEMBER: str = "member"
+pub const ADMIN: str = "admin"
+/// No longer in the group, but still able to read what was said until then.
+pub const LEFT: str = "left"
+
+@derive(Copy, Eq, Show)
+pub enum Right { Read, Write, Invite, Rename, Remove, Promote, DeleteOthers }
+
+/// Whether someone with this role may do this. A kind or a role from a later version may nothing.
+pub fn may(right: Right, kind: str, role: str) -> bool {
+    if kind != PAIR && kind != GROUP { return false }
+    let inside = role == MEMBER || role == ADMIN
+    match right {
+        .Read => inside || role == LEFT
+        .Write => inside
+        .Invite | .Rename | .Remove | .Promote | .DeleteOthers => kind == GROUP && role == ADMIN
+    }
+}
+
+/// How many people fit in, those with an open invitation included.
+pub fn most_members(kind: str) -> u64 {
+    if kind == PAIR { 2 } else if kind == GROUP { 50 } else { 0 }
+}

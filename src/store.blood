@@ -183,6 +183,85 @@ priv const LEAVING: str = """
     CREATE INDEX old_recovery_keys_by_user ON old_recovery_keys(user_id);
     """
 
+/// Conversations between two people or in a group, with everything that happened in them numbered 1, 2, 3 in each.
+/// Its id is random, because one that counts would tell how many there are. A number that doesn't apply is 0.
+/// - `conversations`: `pair` is the ids of two people, the smaller first, as "3:17". `last` is the newest number.
+/// - `members`: `peer_id` is the other one of two people. They see the numbers `from_n` to `until_n`, which is 0 while
+///   they are in. `left_it` says that they went by themselves, and `gone_name` what the group was called then. `wrote`,
+///   `unanswered` and `read_n` are what they did there, and `hides` how many messages they took out of their view.
+/// - `events`: `edit_n` is the number of the edit that now holds the text.
+/// - `past`: what someone could see before they went and came back.
+priv const CONVERSATIONS: str = """
+    CREATE TABLE conversations (
+        id INTEGER PRIMARY KEY,
+        kind TEXT NOT NULL,
+        pair TEXT UNIQUE,
+        name TEXT NOT NULL,
+        last INTEGER NOT NULL
+    );
+    CREATE TABLE members (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+        user_id INTEGER NOT NULL REFERENCES users(id),
+        peer_id INTEGER NOT NULL,
+        role TEXT NOT NULL,
+        from_n INTEGER NOT NULL,
+        until_n INTEGER NOT NULL DEFAULT 0,
+        left_it INTEGER NOT NULL DEFAULT 0,
+        gone_name TEXT NOT NULL DEFAULT '',
+        wrote INTEGER NOT NULL DEFAULT 0,
+        unanswered INTEGER NOT NULL DEFAULT 0,
+        read_n INTEGER NOT NULL DEFAULT 0,
+        hides INTEGER NOT NULL DEFAULT 0
+    );
+    CREATE UNIQUE INDEX members_by_conversation ON members(conversation_id, user_id);
+    CREATE INDEX members_by_user ON members(user_id, id);
+    CREATE TABLE events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id INTEGER NOT NULL REFERENCES conversations(id),
+        n INTEGER NOT NULL,
+        sender_id INTEGER NOT NULL REFERENCES users(id),
+        client_id TEXT NOT NULL,
+        kind TEXT NOT NULL,
+        body TEXT NOT NULL,
+        user_id INTEGER NOT NULL DEFAULT 0,
+        target_n INTEGER NOT NULL DEFAULT 0,
+        edit_n INTEGER NOT NULL DEFAULT 0,
+        deleted_by INTEGER NOT NULL DEFAULT 0,
+        quote_n INTEGER NOT NULL DEFAULT 0,
+        quote_start INTEGER NOT NULL DEFAULT 0,
+        quote_end INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX events_by_number ON events(conversation_id, n);
+    CREATE UNIQUE INDEX events_by_client ON events(sender_id, client_id);
+    CREATE TABLE hidden (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        user_id INTEGER NOT NULL,
+        conversation_id INTEGER NOT NULL,
+        n INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX hidden_by_user ON hidden(user_id, conversation_id, n);
+    CREATE TABLE past (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        from_n INTEGER NOT NULL,
+        until_n INTEGER NOT NULL
+    );
+    CREATE INDEX past_by_user ON past(user_id, conversation_id);
+    CREATE TABLE invitations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conversation_id INTEGER NOT NULL,
+        user_id INTEGER NOT NULL,
+        by_user_id INTEGER NOT NULL,
+        declined INTEGER NOT NULL DEFAULT 0,
+        created_at INTEGER NOT NULL
+    );
+    CREATE UNIQUE INDEX invitations_by_user ON invitations(user_id, conversation_id);
+    CREATE INDEX invitations_by_conversation ON invitations(conversation_id);
+    """
+
 /// Emails with a link that does something. The rest only tell about a change that was made.
 pub const CONFIRM: str = "confirm"
 pub const RESET: str = "reset"
@@ -199,6 +278,9 @@ pub const DELETED: str = "deleted"
 
 /// The names of deleted accounts are this and a number. No username can have a hyphen.
 priv const GONE: str = "deleted-"
+
+/// Whether this is the name of an account that was deleted.
+pub fn has_left(name: str) -> bool { name.starts_with(GONE) }
 
 /// What someone may write to a person who has never written to them.
 priv const MAX_UNANSWERED: i64 = 5
@@ -269,6 +351,7 @@ priv fn migrations() -> Vec<sql.Migration> {
         sql.Migration { version: 9, name: "identities", up: IDENTITIES },
         sql.Migration { version: 10, name: "seen", up: SEEN },
         sql.Migration { version: 11, name: "leaving", up: LEAVING },
+        sql.Migration { version: 12, name: "conversations", up: CONVERSATIONS },
     ]
 }
 
@@ -1155,6 +1238,7 @@ pub fn messages_after(user_id: i64, after_id: i64, limit: i64) -> Vec<Message> n
     out
 }
 
-priv fn username(id: i64) -> str needs { sql.Db } fails { sql.Error } {
+/// What this person is called.
+pub fn username(id: i64) -> str needs { sql.Db } fails { sql.Error } {
     sql"SELECT username FROM users WHERE id = $id".scalar<str>()?
 }
