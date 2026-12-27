@@ -1,8 +1,8 @@
 // Drives the real page in Chrome, against a server and a database of its own.
 // Needs Node 22 and Chrome, and no packages.
-//   blood build && node browser/run.mjs [front|chat|email]
-// It plays three stories side by side, or the one that is named: "front" is what visitors see, "chat" is on a server
-// that sends no email, and "email" on one that does.
+//   blood build && node browser/run.mjs [front|account|chat|email]
+// It plays four stories side by side, or the one that is named: "front" is what visitors see, "account" and "chat" are
+// on a server that sends no email, and "email" on one that does.
 // CHROME names another Chrome. SHOTS=dir also saves screenshots there.
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
@@ -18,7 +18,7 @@ if (typeof WebSocket === "undefined") { console.error(`This needs Node 22 or lat
 
 const part = process.argv[2];
 if (!part) {
-  const codes = await Promise.all(["front", "chat", "email"].map((story) => new Promise((done) => spawn(process.execPath, [import.meta.filename, story], { stdio: "inherit" }).once("exit", done))));
+  const codes = await Promise.all(["front", "account", "chat", "email"].map((story) => new Promise((done) => spawn(process.execPath, [import.meta.filename, story], { stdio: "inherit" }).once("exit", done))));
   process.exit(codes.some((c) => c !== 0) ? 1 : 0);
 }
 
@@ -201,7 +201,8 @@ class Tab {
 const SIZES = [[320, 568], [390, 760], [768, 1024], [844, 390]];
 const profile = async () => (await call("Target.createBrowserContext")).browserContextId;
 
-// The checks. Each builds on the ones before it, as one story.
+// The checks. Each builds on the ones before it, as one story, except those that run together.
+const together = (...checks) => [checks];
 
 const PASSWORD = "correct horse battery", NEW_PASSWORD = "staple of another kind";
 /** Every recovery key and account key of the run, and every link, to look for in the database at the end. */
@@ -216,6 +217,7 @@ function databaseSearch() {
 }
 const wasmUrl = `data:application/wasm;base64,${readFileSync(join(root, "web/argon2id.wasm")).toString("base64")}`;
 const frontChecks = [
+  ...together(
   ["the front page leads to the form and back", async () => {
     const t = await Tab.open(await profile(), { address: "/" });
     const front = "document.getElementById('try').checkVisibility() && !document.getElementById('account').checkVisibility()";
@@ -343,6 +345,7 @@ const frontChecks = [
     assert.ok(await t.eval("(() => { const list = document.getElementById('talk0'); return list.scrollHeight - list.scrollTop - list.clientHeight < 2; })()"), "the answer is out of sight");
     await t.close();
   }],
+  ),
   ["a tab that comes back without its login says what waits in it, and a server that doesn't answer gets no front page", async () => {
     const mine = await profile(), t = await Tab.open(mine), error = "document.getElementById('account-error').textContent";
     const go = async (address) => { await t.call("Page.navigate", { url: address }); };
@@ -417,34 +420,7 @@ const frontChecks = [
   }],
   ["nothing went wrong unseen on the front page", nothingUnseen],
 ];
-const chatChecks = [
-  ["a wrong login says so, and creating an account logs in", async () => {
-    adaProfile = await profile();
-    ada = await Tab.open(adaProfile);
-    await sleep(shots ? 1800 : 0);
-    await ada.shot("door");
-    await ada.account("ada", PASSWORD);
-    await ada.until("the reason", "document.getElementById('account-error').textContent.includes('match')");
-    await ada.eval("document.getElementById('account').reset()");
-    await ada.signUp("Ada");
-    accountKeys.push(await ada.accountKey("ada"));
-    assert.match(accountKeys[0], /^[0-9a-f]{64}$/);
-    assert.equal(await ada.text("#me"), "ada");
-    assert.equal(await ada.eval("document.getElementById('password').value"), "", "the password stayed in the page");
-    assert.ok(await ada.visible("#no-talks"));
-  }],
-  ["a taken name is refused", async () => {
-    benProfile = await profile();
-    ben = await Tab.open(benProfile);
-    await ben.account("ada", PASSWORD, true);
-    await ben.until("the reason", "document.getElementById('account-error').textContent.includes('taken')");
-    await ben.eval("document.getElementById('account').reset()");
-    await ben.type("#username", "ben");
-    await ben.type("#password", PASSWORD);
-    await ben.click("#enter");
-    await ben.saveKey();
-    await ben.ready();
-  }],
+const accountChecks = [
   ["no account is made until the person shows that they have the recovery key", async () => {
     const hal = await profile(), t = await Tab.open(hal);
     await t.account("hal", "short", true);
@@ -505,15 +481,6 @@ const chatChecks = [
     await there.ready();
     assert.equal(await there.accountKey("ida"), accountKeys.at(-1), "the account key changed with the password");
     await here.close(); await there.close();
-  }],
-  ["the address of the form is no conversation, and someone may be called login", async () => {
-    const t = await Tab.open(await profile());
-    await t.signUp("login");
-    assert.deepEqual([await t.eval("location.hash"), await t.text("#peer"), await t.visible("#composer")], ["", "", false]);
-    const other = await Tab.open(adaProfile, { address: "/#login" });
-    await other.ready();
-    await other.until("the conversation", "document.getElementById('peer').textContent === 'login' && document.getElementById('composer').checkVisibility()");
-    await t.close(); await other.close();
   }],
   ["a password can be seen while it is typed, and is covered once it is sent", async () => {
     const t = await Tab.open(await profile(), { width: 390, height: 760 });
@@ -674,6 +641,47 @@ const chatChecks = [
     await t.ready();
     assert.equal(await t.accountKey("kim"), accountKeys.at(-1));
     await t.close();
+  }],
+  ["no password and no key is in the database or its log", () => nothingSecret("ida", ["ida", "I will be gone soon"], 3, 9)],
+  ["the server's log tells of failures and changes, and holds nothing secret", () => logTells("account created, ida, 10.0.0.", "wrong password, ida, 10.0.0.", "password changed, ", "account recovered, ")],
+  ["nothing went wrong unseen with the accounts", nothingUnseen],
+];
+const chatChecks = [
+  ["a wrong login says so, and creating an account logs in", async () => {
+    adaProfile = await profile();
+    ada = await Tab.open(adaProfile);
+    await sleep(shots ? 1800 : 0);
+    await ada.shot("door");
+    await ada.account("ada", PASSWORD);
+    await ada.until("the reason", "document.getElementById('account-error').textContent.includes('match')");
+    await ada.eval("document.getElementById('account').reset()");
+    await ada.signUp("Ada");
+    accountKeys.push(await ada.accountKey("ada"));
+    assert.match(accountKeys[0], /^[0-9a-f]{64}$/);
+    assert.equal(await ada.text("#me"), "ada");
+    assert.equal(await ada.eval("document.getElementById('password').value"), "", "the password stayed in the page");
+    assert.ok(await ada.visible("#no-talks"));
+  }],
+  ["a taken name is refused", async () => {
+    benProfile = await profile();
+    ben = await Tab.open(benProfile);
+    await ben.account("ada", PASSWORD, true);
+    await ben.until("the reason", "document.getElementById('account-error').textContent.includes('taken')");
+    await ben.eval("document.getElementById('account').reset()");
+    await ben.type("#username", "ben");
+    await ben.type("#password", PASSWORD);
+    await ben.click("#enter");
+    await ben.saveKey();
+    await ben.ready();
+  }],
+  ["the address of the form is no conversation, and someone may be called login", async () => {
+    const t = await Tab.open(await profile());
+    await t.signUp("login");
+    assert.deepEqual([await t.eval("location.hash"), await t.text("#peer"), await t.visible("#composer")], ["", "", false]);
+    const other = await Tab.open(adaProfile, { address: "/#login" });
+    await other.ready();
+    await other.until("the conversation", "document.getElementById('peer').textContent === 'login' && document.getElementById('composer').checkVisibility()");
+    await t.close(); await other.close();
   }],
   ["two people chat, and unread messages are counted", async () => {
     await ada.type("#find-name", "Ben");
@@ -937,29 +945,34 @@ const chatChecks = [
     assert.equal(await run("WebAssembly.instantiate(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0)).then(() => 'ran', String)"), "ran");
     assert.equal(await run("try { new Function('return 1')() } catch (e) { e.name }"), "EvalError");
   }],
-  ["no password and no key is in the database or its log", async () => {
-    const found = databaseSearch(), hexOrRaw = found.either;
-    const start = (username) => fetch(`${site}/login/start`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username }) }).then((r) => r.json());
-    await prepare(wasmUrl);
-    const settings = await start("ada");
-    // What must be there, or this would be looking in the wrong place.
-    assert.ok(found("ada") && found("I can bring cheese too.") && hexOrRaw(settings.salt));
-    for (const p of [PASSWORD, NEW_PASSWORD, "short but longer now"]) assert.ok(!found(p), "a password");
-    assert.ok(!hexOrRaw((await fromPassword(PASSWORD, settings)).secret), "a login secret");
-    assert.equal(accountKeys.length, 4);
-    for (const k of accountKeys) assert.ok(!hexOrRaw(k), "an account key");
-    assert.ok(recoveryKeys.length >= 9);
-    for (const k of recoveryKeys) assert.ok(!found(k) && !found(k.replaceAll("-", "")) && !hexOrRaw((await fromRecoveryKey(k)).secret), "a recovery key or its secret");
-  }],
+  ["no password and no key is in the database or its log", () => nothingSecret("ada", ["ada", "I can bring cheese too."], 1, 5)],
   ["the server's log tells of failures and changes, and holds nothing secret", async () => {
-    for (const what of ["account created, ada, 10.0.0.", "wrong password, an unknown name, 10.0.0.", "wrong password, ida, 10.0.0.", "password changed, ", "account recovered, "]) assert.ok(serverLog.includes(`security: ${what}`), what);
-    for (const p of [PASSWORD, NEW_PASSWORD, ...accountKeys, ...recoveryKeys]) assert.ok(!serverLog.includes(p));
+    logTells("account created, ada, 10.0.0.", "wrong password, an unknown name, 10.0.0.");
     const { cookies } = await call("Storage.getCookies", { browserContextId: adaProfile });
     assert.deepEqual(cookies.map((c) => c.name).sort(), ["device", "session"]);
     for (const c of cookies) assert.ok(c.httpOnly && c.sameSite === "Lax" && !serverLog.includes(c.value), c.name);
   }],
   ["nothing went wrong unseen", nothingUnseen],
 ];
+
+/** That no password and no key is in the database. `there` is what must be, or this would look in the wrong place. */
+async function nothingSecret(username, there, accounts, keys) {
+  const found = databaseSearch(), hexOrRaw = found.either;
+  const start = (username) => fetch(`${site}/login/start`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ username }) }).then((r) => r.json());
+  await prepare(wasmUrl);
+  const settings = await start(username);
+  assert.ok(there.every((words) => found(words)) && hexOrRaw(settings.salt));
+  for (const p of [PASSWORD, NEW_PASSWORD, "short but longer now"]) assert.ok(!found(p), "a password");
+  for (const p of [PASSWORD, NEW_PASSWORD]) assert.ok(!hexOrRaw((await fromPassword(p, settings)).secret), "a login secret");
+  assert.equal(accountKeys.length, accounts);
+  for (const k of accountKeys) assert.ok(!hexOrRaw(k), "an account key");
+  assert.ok(recoveryKeys.length >= keys, `${recoveryKeys.length} recovery keys`);
+  for (const k of recoveryKeys) assert.ok(!found(k) && !found(k.replaceAll("-", "")) && !hexOrRaw((await fromRecoveryKey(k)).secret), "a recovery key or its secret");
+}
+function logTells(...events) {
+  for (const what of events) assert.ok(serverLog.includes(`security: ${what}`), what);
+  for (const p of [PASSWORD, NEW_PASSWORD, ...accountKeys, ...recoveryKeys]) assert.ok(!serverLog.includes(p));
+}
 
 async function nothingUnseen() {
     assert.deepEqual(serverLog.split("\n").filter((line) => line && !line.startsWith("security: ")), []);
@@ -1197,6 +1210,7 @@ const emailChecks = [
     await t.error("account-error", "match");
     await t.close();
   }],
+  ...together(
   ["someone new comes from Google, chooses a name and chats, with no password and no link", async () => {
     const t = await Tab.open(await profile(), { width: 390, height: 760 });
     await t.shot("google-door");
@@ -1348,6 +1362,7 @@ const emailChecks = [
     await t.ready();
     await t.close();
   }],
+  ),
   ["an account from before addresses were needed is asked for one, and loses nothing it was writing", async () => {
     await stopServer("SIGTERM");
     await startServer(false);
@@ -1439,25 +1454,26 @@ const emailChecks = [
   ["nothing went wrong unseen here either", nothingUnseen],
 ];
 
-const checks = { front: frontChecks, chat: chatChecks, email: emailChecks }[part];
-let failed = null;
+const checks = { front: frontChecks, account: accountChecks, chat: chatChecks, email: emailChecks }[part];
+let failed = null, done = 0;
 try {
   await startServer();
-  for (const [name, check] of checks) {
+  for (const next of checks) await Promise.all((Array.isArray(next[0]) ? next : [next]).map(async ([name, check]) => {
     const from = Date.now();
-    try { await check(); console.log(`ok    ${name} (${Date.now() - from} ms)`); }
-    catch (e) {
-      failed = e;
-      console.log(`FAIL  ${name}\n${e.stack}`);
-      let n = 0;
-      for (const t of tabs.values()) {
-        const said = await t.eval("['account-error', 'account-done', 'settings-error', 'settings-done', 'sessions-error', 'delete-error', 'recovery-error', 'link-title', 'link-text', 'link-error', 'inbox-title', 'inbox-text', 'inbox-error', 'inbox-done', 'status'].map((id) => document.getElementById(id).textContent).filter(Boolean).join(' / ')").catch(() => null);
-        if (said === null) continue; // Closed.
-        console.log(`      tab ${++n} said: ${said}`);
-        await t.shot(`failed-${n}`);
-      }
-      break;
-    }
+    try { await check(); }
+    catch (e) { e.message = `${name}: ${e.message}`; throw e; }
+    done++;
+    console.log(`ok    ${name} (${Date.now() - from} ms)`);
+  }));
+} catch (e) {
+  failed = e;
+  console.log(`FAIL  ${e.message}\n${e.stack}`);
+  let n = 0;
+  for (const t of tabs.values()) {
+    const said = await t.eval("['account-error', 'account-done', 'settings-error', 'settings-done', 'sessions-error', 'delete-error', 'recovery-error', 'link-title', 'link-text', 'link-error', 'inbox-title', 'inbox-text', 'inbox-error', 'inbox-done', 'status'].map((id) => document.getElementById(id).textContent).filter(Boolean).join(' / ')").catch(() => null);
+    if (said === null) continue; // Closed.
+    console.log(`      tab ${++n} said: ${said}`);
+    await t.shot(`failed-${n}`);
   }
 } finally {
   if (server?.exitCode === null) await stopServer("SIGTERM");
@@ -1468,5 +1484,5 @@ try {
   await closed;
   rmSync(work, { recursive: true, force: true, maxRetries: 5 });
 }
-console.log(failed ? "stopped at the first failure" : `all ${checks.length} passed`);
+console.log(failed ? "stopped at the first failure" : `all ${done} passed`);
 process.exit(failed ? 1 : 0);
