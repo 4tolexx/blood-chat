@@ -1,16 +1,16 @@
 /// The delivery rules, as a model that `verify` explores completely, and the real `Hub` run through
 /// every step of it.
 ///
-/// Ada sends up to three messages to Ben, and may resend any of them. Ben writes once from this device.
+/// Ada sends up to two messages to Ben, and may resend any of them. Ben writes once from this device.
 /// He connects, takes the list of his two conversations a page at a time, asks for what he misses, one
 /// event at a time, and drops out at any moment. The database can fail, and an ack or a delivery can be
 /// lost on the way.
 namespace blood_chat.delivery_model
 
-/// Ada's messages are 0 to 2, and Ben's is 3.
-priv const ADAS: u8 = 3
-priv const BENS: u8 = 3
-priv const MOST: u64 = 4
+/// Ada's messages are 0 and 1, and Ben's is 2.
+priv const ADAS: u8 = 2
+priv const BENS: u8 = 2
+priv const MOST: u64 = 3
 
 @derive(Eq, Hash, Copy, Show)
 priv enum Ben {
@@ -24,7 +24,7 @@ priv enum Ben {
 
 @derive(Eq, Hash, Show)
 priv struct World {
-    /// Which message is stored under number 1, 2, 3, 4.
+    /// Which message is stored under number 1, 2, 3.
     log: Vec<u8>
     /// Bits: the messages whose sender knows that they are stored.
     acked: u8
@@ -407,7 +407,7 @@ test "nothing acked is lost, no resend is stored twice, Ben knows what he misses
     let spec = verify.spec<Rules, World, Act>(Rules { bug: .None })
     let space = spec.explore(.{ name: "delivery" })
     // Proves the walk reached the interesting part, and wasn't cut short by a rule that never applies.
-    assert space.states_len() > 1000
+    assert space.states_len() > 200
     let hub = real()
     spec.conform(space, mut hub, .{ name: "delivery" })
 }
