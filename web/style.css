@@ -194,8 +194,9 @@ details > div > button { justify-self: start; }
 #sessions { margin: -.7rem 0 .8rem; }
 
 /* The recovery key, and links from emails */
-#recovery-ways { display: flex; flex-wrap: wrap; gap: .25rem 1.25rem; margin-bottom: .75rem; }
-#recovery #recovery-ways button { margin: 0; }
+#recovery-ways { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: .9rem; }
+#recovery-ways button { display: inline-flex; align-items: center; gap: .5rem; padding-inline: .9rem; font-size: .925rem; text-align: left; }
+#recovery .quiet { font-size: .925rem; }
 #link-new { display: grid; }
 #link-name { background: var(--ground); }
 /* Letters of one width, in groups, so that it can be copied by hand without losing the place. */
@@ -204,10 +205,10 @@ details > div > button { justify-self: start; }
   grid-template-columns: repeat(4, auto);
   justify-content: space-between;
   gap: .4rem .75rem;
-  padding: .9rem 1rem;
-  margin-bottom: .5rem;
+  padding: 1rem 1.2rem;
+  margin-bottom: .6rem;
   background: var(--ground);
-  border-radius: 6px;
+  border-radius: 1.1rem;
   font: 600 1.3rem/1.4 ui-monospace, "Ubuntu Mono", Menlo, Consolas, monospace;
 }
 

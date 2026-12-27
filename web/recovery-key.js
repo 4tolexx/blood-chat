@@ -3,6 +3,8 @@ import { tidy } from "/keys.js";
 import { el } from "/look.js";
 
 const $ = (id) => document.getElementById(id);
+/** The words of a button, beside its icon. */
+const label = (id) => $(id).querySelector("span");
 
 /** Hands a new recovery key to the person. Answers true once they have shown that they have it, false if they
     give up. It is covered at first, for whoever is looked at while they sign up. */
@@ -11,7 +13,7 @@ export function showRecoveryKey(key, username) {
   const draw = () => {
     $("recovery-text").replaceChildren(...key.split("-").map((group) => el("span", {}, seen ? group : "••••")));
     $("recovery-text").ariaHidden = String(!seen);
-    $("recovery-show").textContent = seen ? "Hide the key" : "Show the key";
+    label("recovery-show").textContent = seen ? "Hide the key" : "Show the key";
   };
   draw();
   $("recovery-show").onclick = () => { seen = !seen; draw(); };
@@ -23,8 +25,8 @@ export function showRecoveryKey(key, username) {
     setTimeout(() => URL.revokeObjectURL(url), 10_000);
   };
   $("recovery-error").textContent = "";
-  $("copy").textContent = "Copy the key";
-  $("copy").onclick = () => navigator.clipboard.writeText(key).then(() => { $("copy").textContent = "Copied"; }, () => { $("copy").textContent = "Couldn’t copy. Write it down instead."; });
+  label("copy").textContent = "Copy the key";
+  $("copy").onclick = () => navigator.clipboard.writeText(key).then(() => { label("copy").textContent = "Copied"; }, () => { label("copy").textContent = "Couldn’t copy. Write it down instead."; });
   return new Promise((answer) => {
     let has = false;
     $("saved").onsubmit = (e) => {
