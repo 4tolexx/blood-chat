@@ -114,9 +114,35 @@ class Raw {
     return this.acked(client_id);
   }
   async acked(client_id) {
-    const m = await this.json();
+    let m = await this.json();
+    // The first message to someone begins the conversation, and that is said first.
+    if (m.type === "conversation" && m.last === 0) { this.begun = m; m = await this.json(); }
     assert.equal(m.type, "ack", JSON.stringify(m)); assert.equal(m.client_id, client_id);
     return m;
+  }
+  /** The conversation that begins with someone's first message. */
+  async begins() { const m = await this.json(); assert.deepEqual([m.type, m.last], ["conversation", 0], JSON.stringify(m)); return m; }
+  /** How a group now stands, and the event that changed it. */
+  async hears() {
+    const how = await this.json(); assert.equal(how.type, "conversation", JSON.stringify(how));
+    const m = await this.json(); assert.deepEqual([m.type, m.conversation], ["event", how.id], JSON.stringify(m));
+    return { how, event: m.event };
+  }
+  /** Asks for a change of a group: how it then stands, the event and the ack, as far as there are any, or the code of the refusal. */
+  async change(type, ask) {
+    const client_id = newId(), out = {};
+    this.say({ type, client_id, ...ask });
+    for (;;) {
+      const m = await this.json();
+      if (m.type === "conversation") { assert.ok(!out.event, "how it stands comes first"); out.how = m; }
+      else if (m.type === "event") out.event = m.event;
+      else {
+        assert.equal(m.client_id, client_id, JSON.stringify(m));
+        if (m.type === "error") return m.code;
+        assert.equal(m.type, "ack"); assert.equal(m.n, out.event?.n ?? 0);
+        return { ...out, id: m.conversation, n: m.n };
+      }
+    }
   }
   async closed(code) {
     const f = await this.frame();
@@ -212,6 +238,8 @@ async function openLive(cookie) {
 async function leave(c) { c.send(frame(CLOSE, Buffer.from([3, 232]))); await c.closed(1000); }
 const presence = (user, online) => ({ type: "presence", user: user.username, online });
 const read = (conversation, by, up_to) => ({ type: "read", conversation, by: by.username, up_to });
+/** Which conversation, and which number in it. */
+const numbered = ({ conversation, n, event }) => [conversation, n ?? event.n];
 /** What the first conversation in a list says about someone in it. */
 const person = (c, { username }) => { const { user, role, ...rest } = c.list[0].members.find((m) => m.user === username); return rest; };
 /** Someone who has read nothing, and whether they are online if that may be known. */
@@ -225,6 +253,31 @@ async function friends() {
   await leave(a); await leave(b);
   return { ada, ben, id: conversation };
 }
+
+/** Lets two people write to each other, whom nobody is connected for. */
+async function befriend(ada, ben) {
+  const a = await open("", ada.cookie), b = await open("", ben.cookie);
+  await a.deliver(ben.username, "hi"); await b.deliver(ada.username, "hello");
+  await leave(a); await leave(b);
+}
+/** Ada's group with these friends of hers, everyone connected. Answers their connections and the group. */
+async function group(ada, ...friends) {
+  for (const f of friends) await befriend(ada, f);
+  const a = await openLive(ada.cookie), all = [a];
+  for (const f of friends) { all.push(await openLive(f.cookie)); assert.deepEqual(await a.json(), presence(f, true)); }
+  const { id } = await a.change("create", { name: "Trip" });
+  for (const [i, f] of friends.entries()) {
+    assert.equal((await a.change("add", { conversation: id, user: f.username })).event.kind, "added");
+    for (const c of all.slice(1, i + 2)) await c.hears();
+  }
+  return { id, all };
+}
+const removeAccount = async ({ cookie }) => assert.equal((await post("/delete", { secret: secretOf(PASSWORD) }, { Cookie: cookie })).status, 204);
+/** What a group's events say, one line each. */
+const lines = (events, ...people) => events.map((e) => {
+  const name = (u) => "abcd"[people.findIndex((p) => p.username === u)] ?? u;
+  return [e.n, e.kind, name(e.by), ...(e.user ? [name(e.user)] : []), ...(e.target ? [`#${e.target}`] : []), ...(e.body ? [e.body] : [])].join(" ");
+});
 
 const mailbox = process.env.SMTP_PORT ? await Mailbox.open(Number(process.env.SMTP_PORT)) : null;
 const google = process.env.GOOGLE_PORT ? await Google.open(Number(process.env.GOOGLE_PORT)) : null;
@@ -530,7 +583,10 @@ const tests = {
     const { conversation, n, created_at } = await a1.deliver(ben.username.toUpperCase(), "hi \"ben\"\n👋", "c1");
     assert.equal(n, 1);
     const want = { type: "event", conversation, event: { n, kind: "message", by: ada.username, at: created_at, body: "hi \"ben\"\n👋" } };
-    for (const c of [a2, b1, b2]) assert.deepEqual(await c.json(), want);
+    const both = [ada, ben].map((u) => ({ user: u.username, role: "member", read: 0 }));
+    const begun = { type: "conversation", id: conversation, kind: "pair", name: "", role: "member", first: 1, last: 0, read: 0, hides: 0, members: both };
+    assert.deepEqual(a1.begun, begun);
+    for (const c of [a2, b1, b2]) { assert.deepEqual(await c.begins(), begun); assert.deepEqual(await c.json(), want); }
     // By the conversation, or by who is in it.
     const back = await b1.deliver(conversation, "hello ada", "c1");
     assert.deepEqual([back.conversation, back.n], [conversation, 2]);
@@ -568,6 +624,226 @@ const tests = {
     assert.deepEqual([...await b.history(id, { after: 231 }), ...await b.history(id, { before: 1 })], []);
     a.sock.destroy(); b.sock.destroy();
   },
+  async "a group from beginning to end"() {
+    const ada = await signUp(), ben = await signUp();
+    await befriend(ada, ben);
+    const a = await openLive(ada.cookie), a2 = await openLive(ada.cookie), b = await openLive(ben.cookie);
+    for (const c of [a, a2]) assert.deepEqual(await c.json(), presence(ben, true));
+    const made = await a.change("create", { name: "Trip to Róma" }), id = made.id;
+    const person = (u, role, read = 0) => ({ user: u.username, role, read });
+    const stands = { type: "conversation", id, kind: "group", name: "Trip to Róma", hides: 0, read: 0 };
+    assert.deepEqual(made.how, { ...stands, role: "admin", first: 1, last: 0, members: [person(ada, "admin")] });
+    assert.deepEqual({ ...made.event, at: 0 }, { n: 1, kind: "created", by: ada.username, at: 0, body: "Trip to Róma" });
+    assert.equal((await a2.hears()).event.n, 1);
+    const added = await a.change("add", { conversation: id, user: ben.username.toUpperCase() }), both = [person(ada, "admin"), person(ben, "member")];
+    assert.deepEqual(added.how, { ...stands, role: "admin", first: 1, last: 1, members: both });
+    await a2.hears();
+    const his = await b.hears();
+    // Being in it together doesn't say who is online: that is in the conversation of the two.
+    assert.deepEqual(his.how, { ...stands, role: "member", first: 2, last: 1, members: both });
+    assert.deepEqual({ ...his.event, at: 0 }, { n: 2, kind: "added", by: ada.username, at: 0, user: ben.username });
+    // Messages, answers, typing and read positions work as they do between two.
+    assert.equal((await b.deliver(id, "hello all")).n, 3);
+    for (const c of [a, a2]) assert.equal((await c.json()).event.body, "hello all");
+    a.say({ type: "typing", conversation: id }); assert.deepEqual(await b.json(), { type: "typing", conversation: id, by: ada.username });
+    a.say({ type: "read", conversation: id, up_to: 3 });
+    for (const c of [a, a2, b]) assert.deepEqual(await c.json(), read(id, ada, 3));
+    // An admin can delete what others wrote.
+    a.say({ type: "delete", client_id: "d", conversation: id, n: 3 }); assert.equal((await a.acked("d")).n, 4);
+    for (const c of [a2, b]) assert.deepEqual(lines([(await c.json()).event], ada, ben), ["4 delete a #3"]);
+    assert.equal((await b.history(id, { after: 2, limit: 1 }))[0].deleted, "admin");
+    const renamed = await a.change("rename", { conversation: id, name: "Róma" });
+    assert.equal(renamed.how.name, "Róma"); assert.deepEqual(lines([renamed.event], ada), ["5 renamed a Róma"]);
+    assert.equal((await b.hears()).how.name, "Róma"); await a2.hears();
+    // The same name again is nothing new.
+    assert.deepEqual(await a.change("rename", { conversation: id, name: "Róma" }), { id, n: 0 });
+    const up = await a.change("promote", { conversation: id, user: ben.username });
+    assert.deepEqual(up.how.members, [person(ada, "admin", 3), person(ben, "admin")]); await a2.hears(); assert.equal((await b.hears()).how.role, "admin");
+    const gone = await a.change("remove", { conversation: id, user: ada.username });
+    assert.deepEqual([gone.how.role, gone.how.members, gone.how.last], ["left", [], 6]); assert.deepEqual(lines([gone.event], ada), ["7 left a"]);
+    assert.equal((await a2.hears()).how.role, "left"); assert.deepEqual((await b.hears()).how.members, [person(ben, "admin")]);
+    // Whoever has left can still read their part, and does nothing else.
+    await b.deliver(id, "alone"); await a.quiet(); await a2.quiet(1);
+    a.say({ type: "send", client_id: "x", conversation: id, body: "me too" });
+    assert.deepEqual(await a.json(), { type: "error", code: "no_such_conversation", client_id: "x" });
+    assert.deepEqual(lines(await a.history(id), ada, ben), ["1 created a Trip to Róma", "2 added a b", "3 message b", "4 delete a #3", "5 renamed a Róma", "6 promoted a b", "7 left a"]);
+    const list = (await openLive(ada.cookie)).list.find((c) => c.id === id);
+    assert.deepEqual([list.role, list.last, list.newest.n, list.members, list.name], ["left", 7, 3, [], "Róma"]);
+    for (const c of [a, a2, b]) c.sock.destroy();
+  },
+  async "a stranger is asked first, and sees nothing before saying yes"() {
+    const ada = await signUp(), ben = await signUp(), cy = await signUp(), { id, all: [a, b] } = await group(ada, ben), c = await openLive(cy.cookie);
+    await a.deliver(id, "a secret"); await b.json();
+    const asked = await a.change("add", { conversation: id, user: cy.username });
+    assert.deepEqual([asked.n, asked.event, asked.how.invited], [0, undefined, [cy.username]]);
+    const invitation = { type: "conversation", id, kind: "group", name: "Trip", role: "invited", first: 0, last: 0, read: 0, hides: 0, members: [], invited_by: ada.username, size: 2 };
+    assert.deepEqual(await c.json(), invitation);
+    // It is in the list as well, and only admins see who is asked.
+    const again = await openLive(cy.cookie); assert.deepEqual(again.list, [invitation]); again.sock.destroy();
+    const his = await openLive(ben.cookie); assert.equal(his.list.find((x) => x.id === id).invited, undefined); his.sock.destroy();
+    await b.quiet();
+    for (const ask of [{ type: "history" }, { type: "send", client_id: "x", body: "hi" }, { type: "read", up_to: 1 }, { type: "typing" }, { type: "hide", n: 1 }]) c.say({ ...ask, conversation: id });
+    // Typing is never answered.
+    for (let i = 0; i < 4; i++) assert.match((await c.json()).code, /^no_such_(conversation|message)$/);
+    await c.quiet(); await a.quiet(1);
+    c.say({ type: "answer", conversation: id, accept: true });
+    const joined = await c.hears();
+    assert.deepEqual([joined.how.role, joined.how.first, joined.how.members.length, joined.event.kind], ["member", 4, 3, "joined"]);
+    for (const x of [a, b]) assert.deepEqual(lines([(await x.hears()).event], ada, ben, cy), ["4 joined c"]);
+    assert.deepEqual(lines(await c.history(id), ada, ben, cy), ["4 joined c"]);
+    // Nobody learns by it that someone they never wrote to is online.
+    for (const x of [a, b, c]) await x.quiet(50);
+    await a.deliver(id, "welcome"); for (const x of [b, c]) assert.equal((await x.json()).event.body, "welcome");
+    for (const x of [a, b, c]) x.sock.destroy();
+  },
+  async "who left is asked, who declined isn't asked again"() {
+    const ada = await signUp(), ben = await signUp(), { id, all: [a, b] } = await group(ada, ben);
+    await b.change("remove", { conversation: id, user: ben.username }); await a.hears();
+    const add = () => a.change("add", { conversation: id, user: ben.username });
+    assert.equal((await add()).n, 0);
+    const how = await b.json(); assert.deepEqual([how.role, how.invited_by, how.size, how.first, how.last], ["invited", ada.username, 1, 2, 3]);
+    // While they think about it they can still read what they had.
+    assert.deepEqual(lines(await b.history(id), ada, ben), ["2 added a b", "3 left b"]);
+    b.say({ type: "answer", conversation: id, accept: false });
+    assert.equal((await b.json()).role, "left"); assert.equal((await a.json()).invited, undefined);
+    assert.equal(await add(), "declined");
+    b.say({ type: "answer", conversation: id, accept: true }); assert.deepEqual(await b.json(), { type: "error", code: "no_such_conversation" });
+    // A stranger who is no longer asked forgets the group.
+    const cy = await signUp(), c = await openLive(cy.cookie);
+    await a.change("add", { conversation: id, user: cy.username }); assert.equal((await c.json()).role, "invited");
+    const back = await a.change("remove", { conversation: id, user: cy.username });
+    assert.deepEqual([back.n, back.how.invited, (await c.json()).role], [0, undefined, "none"]);
+    for (const x of [a, b, c]) x.sock.destroy();
+  },
+  async "only admins change a group"() {
+    const ada = await signUp(), ben = await signUp(), cy = await signUp(), { id, all: [a, b, c] } = await group(ada, ben, cy), dan = await signUp();
+    const d = await openLive(dan.cookie);
+    for (const [type, ask] of [["add", { user: dan.username }], ["remove", { user: cy.username }], ["promote", { user: ben.username }], ["rename", { name: "Mine" }]]) {
+      assert.equal(await b.change(type, { conversation: id, ...ask }), "not_allowed", type);
+      assert.equal(await d.change(type, { conversation: id, ...ask }), "no_such_conversation", type);
+    }
+    await c.deliver(id, "mine"); for (const x of [a, b]) await x.json();
+    b.say({ type: "delete", client_id: "d", conversation: id, n: 4 }); assert.equal((await b.json()).code, "not_allowed");
+    // A conversation of two has nothing to change, for either of them.
+    const pair = (await openLive(ada.cookie)).list.find((x) => x.kind === "pair").id;
+    for (const [type, ask] of [["add", { user: dan.username }], ["remove", { user: ada.username }], ["promote", { user: ada.username }], ["rename", { name: "Us" }]]) assert.equal(await a.change(type, { conversation: pair, ...ask }), "not_allowed", type);
+    assert.equal(await a.change("add", { conversation: id, user: newName() }), "no_such_user");
+    assert.equal(await a.change("add", { conversation: id, user: ben.username }), "already_member");
+    assert.equal(await a.change("remove", { conversation: id, user: dan.username }), "no_such_user");
+    assert.equal(await a.change("rename", { conversation: id, name: " x" }), "bad_name");
+    await b.quiet(); await c.quiet(1);
+    for (const x of [a, b, c, d]) x.sock.destroy();
+  },
+  async "someone removed while sending"() {
+    const ada = await signUp(), ben = await signUp(), others = [];
+    for (let i = 0; i < 10; i++) { others.push(await signUp()); await befriend(ada, others[i]); }
+    const { id, all: [a, b] } = await group(ada, ben);
+    const send = (client_id) => frame(TEXT, JSON.stringify({ type: "send", client_id, conversation: id, body: client_id })), go = (client_id) => frame(TEXT, JSON.stringify({ type: "remove", client_id, conversation: id, user: ben.username }));
+    // Both in one packet, so that the server deals with them together.
+    b.send(send("before"), go("out"));
+    assert.equal((await b.acked("before")).n, 3); assert.equal((await b.hears()).event.n, 4); assert.equal((await b.acked("out")).n, 4);
+    assert.equal((await a.json()).event.body, "before"); await a.hears();
+    await a.change("add", { conversation: id, user: ben.username }); await b.json();
+    b.say({ type: "answer", conversation: id, accept: true }); await b.hears(); await a.hears();
+    b.send(go("out2"), send("after"));
+    assert.equal((await b.hears()).event.n, 6); await b.acked("out2"); assert.deepEqual(await b.json(), { type: "error", code: "no_such_conversation", client_id: "after" });
+    await a.hears();
+    // From two sides at once: whichever comes first, everyone agrees on it.
+    for (const [round, cy] of others.entries()) {
+      const c = await openLive(cy.cookie); assert.deepEqual(await a.json(), presence(cy, true));
+      await a.change("add", { conversation: id, user: cy.username }); await c.hears();
+      a.say({ type: "remove", client_id: `r${round}`, conversation: id, user: cy.username });
+      c.say({ type: "send", client_id: "race", conversation: id, body: "race" });
+      const got = [await c.json(), await c.json(), await c.json()], stored = got.find((m) => m.client_id === "race").type === "ack";
+      for (let i = 0; i < (stored ? 4 : 3); i++) await a.json();
+      assert.deepEqual((await a.history(id, { limit: 2 })).map((e) => e.kind), [stored ? "message" : "added", "removed"]);
+      await leave(c); assert.deepEqual(await a.json(), presence(cy, false));
+    }
+    for (const x of [a, b]) x.sock.destroy();
+  },
+  async "two admins at the same moment"() {
+    for (let round = 0; round < 5; round++) {
+      const ada = await signUp(), ben = await signUp(), { id, all: [a, b] } = await group(ada, ben);
+      await a.change("promote", { conversation: id, user: ben.username }); await b.hears();
+      a.say({ type: "remove", client_id: "x", conversation: id, user: ben.username }); b.say({ type: "remove", client_id: "x", conversation: id, user: ada.username });
+      const ends = [];
+      for (const c of [a, b]) { let m; do m = await c.json(); while (m.type !== "ack" && m.type !== "error"); ends.push(m.code ?? m.n); }
+      assert.deepEqual(ends.sort(), [4, "no_such_conversation"]);
+      for (const c of [a, b]) c.sock.destroy();
+    }
+  },
+  async "the last admin leaves"() {
+    const ada = await signUp(), ben = await signUp(), cy = await signUp(), { id, all: [a, b, c] } = await group(ada, ben, cy);
+    await a.change("remove", { conversation: id, user: ada.username });
+    // Whoever has been there longest follows.
+    const his = await b.hears(); assert.deepEqual([his.how.role, lines([his.event], ada, ben, cy)], ["admin", ["4 left a b"]]);
+    assert.equal((await c.hears()).how.role, "member");
+    await b.change("remove", { conversation: id, user: ben.username }); assert.equal((await c.hears()).how.role, "admin");
+    const last = await c.change("remove", { conversation: id, user: cy.username });
+    assert.deepEqual([last.how.role, lines([last.event], ada, ben, cy)], ["left", ["6 left c"]]);
+    for (const x of [a, b, c]) x.sock.destroy();
+  },
+  async "a deleted account leaves its groups"() {
+    const ada = await signUp(), ben = await signUp(), cy = await signUp(), { id, all: [a, b, c] } = await group(ada, ben, cy), dan = await signUp();
+    assert.equal((await a.change("add", { conversation: id, user: dan.username })).n, 0);
+    await removeAccount(dan);
+    assert.equal((await a.json()).invited, undefined); await b.quiet();
+    await a.deliver(id, "bye"); for (const x of [b, c]) await x.json();
+    await removeAccount(ada);
+    for (const x of [b, c]) assert.deepEqual(await x.json(), presence(ada, false));
+    const his = await b.hears();
+    assert.equal(his.how.role, "admin"); assert.deepEqual([his.event.kind, his.event.user], ["left", ben.username]); assert.notEqual(his.event.by, ada.username);
+    assert.deepEqual(his.how.members.map((m) => m.user), [ben.username, cy.username]);
+    assert.equal((await c.hears()).event.n, 5);
+    // Their messages stay, without their name.
+    const events = await b.history(id); assert.equal(events.find((e) => e.kind === "message").body, "bye"); assert.ok(!JSON.stringify(events).includes(ada.username));
+    await b.deliver(id, "on we go"); assert.equal((await c.json()).event.n, 6);
+    for (const x of [b, c]) x.sock.destroy();
+  },
+  async "the 51st person"() {
+    const ada = await signUp(), a = await openLive(ada.cookie), { id } = await a.change("create", { name: "Many" }), names = Array.from({ length: 50 }, newName);
+    const done = await Promise.all(names.map((n) => register(n))); for (const r of done) assert.equal(r.status, 201);
+    // Those who are asked count too, or more could say yes than fit in.
+    for (const n of names.slice(0, 49)) assert.equal((await a.change("add", { conversation: id, user: n })).n, 0);
+    assert.equal(await a.change("add", { conversation: id, user: names[49] }), "group_full");
+    await a.change("remove", { conversation: id, user: names[0] });
+    assert.equal((await a.change("add", { conversation: id, user: names[49] })).how.invited.length, 49);
+    a.sock.destroy();
+  },
+  async "someone who comes back sees both their times and not what was between"() {
+    const ada = await signUp(), ben = await signUp(), { id, all: [a, b] } = await group(ada, ben);
+    await a.deliver(id, "one"); await b.json();
+    await a.change("remove", { conversation: id, user: ben.username }); await b.hears();
+    await a.deliver(id, "about ben"); await a.change("rename", { conversation: id, name: "Without Ben" }); await b.quiet();
+    const away = await openLive(ben.cookie), then = away.list.find((c) => c.id === id); assert.deepEqual([then.name, then.role, then.last], ["Trip", "left", 4]); away.sock.destroy();
+    await a.change("add", { conversation: id, user: ben.username });
+    const back = await b.hears(); assert.deepEqual([back.how.first, back.how.last, back.how.name], [2, 6, "Without Ben"]);
+    await a.deliver(id, "two"); await b.json();
+    const later = await b.history(id); assert.deepEqual(lines(later, ada, ben), ["7 added a b", "8 message a two"]);
+    const earlier = ["2 added a b", "3 message a one", "4 removed a b"];
+    assert.deepEqual(lines(await b.history(id, { before: 7 }), ada, ben), earlier); assert.deepEqual(lines(await b.history(id, { before: 6 }), ada, ben), earlier);
+    assert.deepEqual(lines(await b.history(id, { after: 4 }), ada, ben), ["7 added a b", "8 message a two"]);
+    b.say({ type: "send", client_id: "q", conversation: id, body: "what?", quote: { n: 5, from: 0, to: 0 } }); assert.equal((await b.json()).code, "no_such_message");
+    for (const x of [a, b]) x.sock.destroy();
+  },
+  async "an edit doesn't show a newcomer what was before them"() {
+    const ada = await signUp(), ben = await signUp(), cy = await signUp();
+    await befriend(ada, cy);
+    const { id, all: [a, b] } = await group(ada, ben), c = await openLive(cy.cookie); assert.deepEqual(await a.json(), presence(cy, true));
+    await a.deliver(id, "before cy"); await b.json();
+    a.say({ type: "read", conversation: id, up_to: 3 }); await a.json(); await b.json();
+    await a.change("add", { conversation: id, user: cy.username }); await b.hears();
+    // Nor how far the others had read by then.
+    assert.deepEqual((await c.hears()).how.members.map((m) => m.read), [0, 0, 0]);
+    a.say({ type: "edit", client_id: "e", conversation: id, n: 3, body: "still before cy" }); await a.acked("e");
+    assert.equal((await b.json()).event.body, "still before cy");
+    assert.deepEqual(lines([(await c.json()).event], ada, ben, cy), ["5 edit a #3"]);
+    assert.deepEqual(lines(await c.history(id), ada, ben, cy), ["4 added a c", "5 edit a #3"]);
+    a.say({ type: "delete", client_id: "d", conversation: id, n: 3 }); await a.acked("d");
+    assert.deepEqual(lines([(await c.json()).event], ada, ben, cy), ["6 delete a #3"]);
+    const his = await openLive(cy.cookie), stands = his.list.find((x) => x.id === id); assert.ok(!JSON.stringify(stands).includes("before cy"));
+    for (const x of [a, b, c, his]) x.sock.destroy();
+  },
   async "what is stored between two pages of the list arrives"() {
     const ada = await signUp(), others = [];
     for (let i = 0; i < 120; i++) others.push(newName());
@@ -579,7 +855,7 @@ const tests = {
     assert.ok(first.more); assert.equal(first.list.length, 100);
     // One in a conversation that isn't listed yet, and one that begins now.
     const old = await w.deliver(others[0], "again"), begun = await w.deliver(ada.username, "a note");
-    for (const { conversation, n } of [old, begun]) { const m = await c.json(); assert.deepEqual([m.type, m.conversation, m.event.n], ["event", conversation, n]); }
+    assert.deepEqual(numbered(await c.json()), numbered(old)); assert.equal((await c.begins()).id, begun.conversation); assert.deepEqual(numbered(await c.json()), numbered(begun));
     const rest = await c.sync(first.last);
     assert.equal(rest.more, false); assert.equal(rest.list.length, 20);
     assert.equal(rest.list.find((x) => x.id === old.conversation).last, 2);
@@ -675,7 +951,7 @@ const tests = {
     const ada = await signUp(), ben = await signUp();
     const a = await openLive(ada.cookie), b1 = await openLive(ben.cookie), b2 = await openLive(ben.cookie);
     const { conversation: id } = await a.deliver(ben.username, "are you there?");
-    for (const c of [b1, b2]) assert.equal((await c.json()).event.n, 1);
+    for (const c of [b1, b2]) { await c.begins(); assert.equal((await c.json()).event.n, 1); }
     a.say({ type: "typing", conversation: id }); b1.say({ type: "typing", conversation: id });
     b1.say({ type: "read", conversation: id, up_to: 1 });
     for (const c of [b1, b2]) assert.deepEqual(await c.json(), read(id, ben, 1));
@@ -704,6 +980,7 @@ const tests = {
     assert.equal((await a.deliver(ben.username, "n0", "n0")).n, 1, "a resend of a stored message still gets its ack");
     await a.deliver(cy.username, "hello");
     for (let i = 0; i < 7; i++) await a.deliver(ada.username, "a note to myself");
+    await b.begins();
     for (let i = 0; i < 5; i++) assert.equal((await b.json()).event.body, `n${i}`);
     await b.quiet();
     await b.deliver(ada.username, "yes?");
@@ -1021,7 +1298,7 @@ const tests = {
       () => randomBytes(1 + Math.random() * 300),
       () => frame(Math.random() * 16, randomBytes(Math.random() * 200), { fin: Math.random() < 0.8 }),
       () => frame(TEXT, "[".repeat(16000)), () => frame(TEXT, '{"type":'.repeat(1500)),
-      () => frame(TEXT, JSON.stringify({ type: ["send", "sync", "read", "typing", "history", "ping", "edit", "delete", "hide", null, 7][Math.trunc(Math.random() * 11)], client_id: "\0", to: [myself, "", "é", {}][Math.trunc(Math.random() * 4)], conversation: [2 ** 53, -1, null, "1"][Math.trunc(Math.random() * 4)], body: "\ud800", n: [2 ** 63, 1, null][Math.trunc(Math.random() * 3)], quote: [{ n: 1, from: -1, to: 2 ** 63 }, 7][Math.trunc(Math.random() * 2)], after: [2 ** 63, -(2 ** 63), 1e400, 0.5, "0"][Math.trunc(Math.random() * 5)], up_to: [2 ** 63 - 1025, -1, 0][Math.trunc(Math.random() * 3)] })),
+      () => frame(TEXT, JSON.stringify({ type: ["send", "sync", "read", "typing", "history", "ping", "edit", "delete", "hide", "create", "add", "remove", "promote", "rename", "answer", null, 7][Math.trunc(Math.random() * 17)], client_id: "\0", user: [myself, "", "é", 7][Math.trunc(Math.random() * 4)], name: ["\ud800", " ", "x", null][Math.trunc(Math.random() * 4)], accept: [true, "yes"][Math.trunc(Math.random() * 2)], to: [myself, "", "é", {}][Math.trunc(Math.random() * 4)], conversation: [2 ** 53, -1, null, "1"][Math.trunc(Math.random() * 4)], body: "\ud800", n: [2 ** 63, 1, null][Math.trunc(Math.random() * 3)], quote: [{ n: 1, from: -1, to: 2 ** 63 }, 7][Math.trunc(Math.random() * 2)], after: [2 ** 63, -(2 ** 63), 1e400, 0.5, "0"][Math.trunc(Math.random() * 5)], up_to: [2 ** 63 - 1025, -1, 0][Math.trunc(Math.random() * 3)] })),
     ];
     for (let round = 0; round < 10; round++) {
       await Promise.all(Array.from({ length: 100 }, async (_, i) => {

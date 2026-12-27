@@ -271,7 +271,7 @@ priv fn next_conn(mut r: Real, slot: u64) -> blood_chat.hub.ConnId {
 
 priv fn save(mut r: Real, o: blood_chat.conversations.Order) -> blood_chat.conversations.Done {
     for i in 0..r.keys.len() {
-        if r.keys[i] == o.client_id { return .Stored { conversation: OURS, event: r.stored[i].clone(), fresh: false, met: .None, blind: [], circle: .None } }
+        if r.keys[i] == o.client_id { return .Stored { conversation: OURS, event: r.stored[i].clone(), fresh: false, met: .None, blind: [], circle: .None, shown: [] } }
     }
     r.keys.push(o.client_id.clone())
     let event = blood_chat.conversations.Event { n: r.keys.len().to_i64(), kind: "message", by: if o.user_id == 1 { "ada" } else { "ben" }, at: 0, body: "m" }
@@ -298,11 +298,11 @@ priv fn save(mut r: Real, o: blood_chat.conversations.Order) -> blood_chat.conve
         _ => {}
     }
     r.stored.push(event.clone())
-    .Stored { conversation: OURS, event, fresh: true, met: .None, blind: [], circle: .Some(blood_chat.conversations.Circle { pair: true, people: [1, 2] }) }
+    .Stored { conversation: OURS, event, fresh: true, met: .None, blind: [], circle: .Some(blood_chat.conversations.Circle { pair: true, people: [1, 2] }), shown: [] }
 }
 
 priv fn summary(id: i64, last: i64) -> blood_chat.conversations.Summary {
-    blood_chat.conversations.Summary { id, kind: "pair", name: "", role: "member", first: 1, last, read: 0, hides: 0, members: [], unread: 0, newest: .None }
+    blood_chat.conversations.Summary { id, kind: "pair", name: "", role: "member", first: 1, last, read: 0, hides: 0, members: [], unread: .Some(0), newest: .None }
 }
 
 /// One turn, the way `run_turn` does it.

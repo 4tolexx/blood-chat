@@ -23,6 +23,24 @@ test "requests are read, and unknown keys are ignored" {
     assert parse("{\"type\":\"hide\",\"conversation\":7,\"n\":3}") == .Ok(.Hide { conversation: 7, n: 3 })
 }
 
+test "requests about groups are read, and names are checked" {
+    let part = "\"client_id\":\"a1\",\"conversation\":7"
+    assert parse("{\"type\":\"create\",\"client_id\":\"a1\",\"name\":\"Trip é\"}") == .Ok(.Create { client_id: "a1", name: "Trip é" })
+    assert parse("{\"type\":\"add\",$part,\"user\":\"ben\"}") == .Ok(.Add { client_id: "a1", conversation: 7, user: "ben" })
+    assert parse("{\"type\":\"remove\",$part,\"user\":\"ben\"}") == .Ok(.Remove { client_id: "a1", conversation: 7, user: "ben" })
+    assert parse("{\"type\":\"promote\",$part,\"user\":\"ben\"}") == .Ok(.Promote { client_id: "a1", conversation: 7, user: "ben" })
+    assert parse("{\"type\":\"rename\",$part,\"name\":\"New\"}") == .Ok(.Rename { client_id: "a1", conversation: 7, name: "New" })
+    assert parse("{\"type\":\"answer\",\"conversation\":7,\"accept\":true}") == .Ok(.Answer { conversation: 7, accept: true })
+    for bad in ["", " ", " x", "x ", "a\\nb", "a\\tb", "a\\u0000", "a\\u007fb", "a\\u0085b", "${"x".repeat(129)}", "${"é".repeat(65)}"] {
+        assert code_of("{\"type\":\"create\",\"client_id\":\"a1\",\"name\":\"$bad\"}") == BAD_NAME
+        assert code_of("{\"type\":\"rename\",$part,\"name\":\"$bad\"}") == BAD_NAME
+    }
+    assert code_of("{\"type\":\"create\",\"client_id\":\"a1\",\"name\":\"${"é".repeat(64)}\"}") == "accepted"
+    for kind in ["create", "add", "remove", "promote", "rename"] {
+        assert code_of("{\"type\":\"$kind\",\"client_id\":\"\",\"conversation\":7,\"user\":\"ben\",\"name\":\"x\"}") == BAD_CLIENT_ID
+    }
+}
+
 test "anything else is refused with a code" {
     for bad in ["", "hi", "[]", "{}", "{\"type\":\"nope\"}", "{\"type\":\"sync\"}", "{\"type\":\"sync\",\"after\":-1}",
         "{\"type\":\"typing\"}", "{\"type\":\"read\",\"conversation\":7}", "{\"type\":\"sync\",\"after\":\"1\"}", "{\"type\":\"send\",\"client_id\":\"a\",\"to\":\"ben\"}",
@@ -56,8 +74,14 @@ test "replies have the documented shape" {
     assert Reply.History { conversation: 7, first: 2, last: 2, events: [hello(2)] }.encode() == "{\"type\":\"history\",\"conversation\":7,\"first\":2,\"last\":2,\"events\":[$event]}"
     assert Reply.Conversation {
         id: 7, kind: "pair", name: "", role: "member", first: 1, last: 2, read: 0, hides: 0,
-        members: [Person { user: "ada", role: "member", read: 0, online: .Some(false) }, Person { user: "ben", role: "member", read: 0, online: .None }], unread: 1, newest: .Some(hello(2)),
+        members: [Person { user: "ada", role: "member", read: 0, online: .Some(false) }, Person { user: "ben", role: "member", read: 0, online: .None }], invited: [], invited_by: "", size: .None, unread: .Some(1), newest: .Some(hello(2)),
     }.encode() == "{\"type\":\"conversation\",\"id\":7,\"kind\":\"pair\",\"name\":\"\",\"role\":\"member\",\"first\":1,\"last\":2,\"read\":0,\"hides\":0,\"members\":[{\"user\":\"ada\",\"role\":\"member\",\"read\":0,\"online\":false},{\"user\":\"ben\",\"role\":\"member\",\"read\":0}],\"unread\":1,\"newest\":$event}"
+    // What doesn't apply is left out: without a count when it isn't from the list, and here for someone who is asked to join.
+    assert Reply.Conversation {
+        id: 7, kind: "group", name: "Trip", role: "invited", first: 0, last: 0, read: 0, hides: 0, members: [], invited: [], invited_by: "ada", size: .Some(3), unread: .None, newest: .None,
+    }.encode() == "{\"type\":\"conversation\",\"id\":7,\"kind\":\"group\",\"name\":\"Trip\",\"role\":\"invited\",\"first\":0,\"last\":0,\"read\":0,\"hides\":0,\"members\":[],\"invited_by\":\"ada\",\"size\":3}"
+    let added = blood_chat.conversations.Event { n: 4, kind: "added", by: "ada", at: 99, body: "", user: "ben" }
+    assert Reply.Event { conversation: 7, event: added }.encode() == "{\"type\":\"event\",\"conversation\":7,\"event\":{\"n\":4,\"kind\":\"added\",\"by\":\"ada\",\"at\":99,\"user\":\"ben\"}}"
     assert Reply.SyncDone { last: 7, more: true }.encode() == "{\"type\":\"sync_done\",\"last\":7,\"more\":true}"
     assert Reply.Typing { conversation: 7, by: "ada" }.encode() == "{\"type\":\"typing\",\"conversation\":7,\"by\":\"ada\"}"
     assert Reply.Read { conversation: 7, by: "ben", up_to: 3 }.encode() == "{\"type\":\"read\",\"conversation\":7,\"by\":\"ben\",\"up_to\":3}"

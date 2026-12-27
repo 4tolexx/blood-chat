@@ -33,8 +33,19 @@ priv fn place(d: Done) -> str {
     match d {
         .Stored { conversation, event, fresh, .. } => "$conversation/${event.n}${if fresh { "" } else { "*" }}"
         .Hidden { conversation, n, fresh } => "hidden $conversation/$n${if fresh { "" } else { "*" }}"
+        .Arranged { conversation, shown, .. } => "$conversation${if shown.len() > 0 { "" } else { "*" }}"
         .Refused(code) => code.clone()
     }
+}
+
+/// How the conversation now stands for each of those concerned, as "2 member 3-7": who, their role, and what they see.
+priv fn roles(d: Done) -> Vec<str> {
+    let out: Vec<str> = []
+    match d {
+        .Stored { shown, .. } | .Arranged { shown, .. } => for s in shown { out.push("${s.user_id} ${s.how.role} ${s.how.first}-${s.how.last}") }
+        _ => {}
+    }
+    out
 }
 
 priv fn places(all: Vec<Done>) -> Vec<str> {
@@ -66,10 +77,13 @@ test "two people have one conversation, whoever begins, and numbers start again 
         three_people()?
         let done = does([to(1, "a", "ben", "hi"), to(2, "a", "ada", "yo"), to(1, "b", "cy", "hey"), into(2, "b", 1001, "how are you?"), to(3, "a", "cy", "a note"), to(3, "b", "cy", "another")])?
         assert places(done) == ["1001/1", "1001/2", "1003/1", "1001/3", "1005/1", "1005/2"]
-        assert done[0] == .Stored { conversation: 1001, event: Event { n: 1, kind: "message", by: "ada", at: 10, body: "hi" }, fresh: true, met: .None, blind: [], circle: .Some(Circle { pair: true, people: [1, 2] }) }
+        let .Stored { event, circle, shown, .. } = done[0] else { return assert false }
+        assert event == Event { n: 1, kind: "message", by: "ada", at: 10, body: "hi" } && circle == .Some(Circle { pair: true, people: [1, 2] })
+        // It began for both of them. After that they know it.
+        assert roles(done[0]) == ["1 member 1-0", "2 member 1-0"] && roles(done[1]) == [] && roles(done[4]) == ["3 member 1-0"]
         assert bodies(all_of(1, 1001)?) == ["hi", "yo", "how are you?"] && all_of(2, 1001)? == all_of(1, 1001)?
         assert bodies(all_of(3, 1005)?) == ["a note", "another"]
-        assert members_of(1001)? == [1, 2] && members_of(1005)? == [3] && members_of(7)? == []
+        assert circle_of(1001)?.map { move c => c.people.clone() } == .Some([1, 2]) && circle_of(1005)?.map { move c => c.people.clone() } == .Some([3]) && circle_of(7)? is .None
     }
 }
 
@@ -170,14 +184,14 @@ test "the list says how each conversation stands, and what is new in it" {
         assert all[0] == Summary {
             id: 1003, kind: "pair", name: "", role: "member", first: 1, last: 2, read: 0, hides: 0,
             members: [MemberView { user: "cy", role: "member", read: 0, mutual: true }, MemberView { user: "ben", role: "member", read: 0 }],
-            unread: 1, newest: .Some(Event { n: 2, kind: "message", by: "ben", at: 10, body: "hello cy" }),
+            unread: .Some(1), newest: .Some(Event { n: 2, kind: "message", by: "ben", at: 10, body: "hello cy" }),
         }
-        assert all[1].id == 1001 && all[1].unread == 2 && all[1].newest is .Some(e) && e.body == "two"
+        assert all[1].id == 1001 && all[1].unread == .Some(2) && all[1].newest is .Some(e) && e.body == "two"
         // Ada doesn't learn what Ben has read before he answers, and he always knows it himself.
         let _ = turn(1, [], [Reading { user_id: 2, conversation: 1001, up_to: 2 }])?
         assert list(1, 0, 10)?[0].members == [MemberView { user: "ada", role: "member", read: 0 }, MemberView { user: "ben", role: "member", read: 0 }]
         let own = list(2, 0, 10)?[1]
-        assert own.read == 2 && own.unread == 0
+        assert own.read == 2 && own.unread == .Some(0)
         let _ = does([to(2, "b", "ada", "three")])?
         assert list(1, 0, 10)?[0].members[1] == MemberView { user: "ben", role: "member", read: 2, mutual: true }
     }
@@ -188,9 +202,9 @@ test "unread stops at a hundred, and one's own messages don't count" {
         three_people()?
         let _ = many(1, "ben", "a", 3)?
         let _ = many(2, "ada", "b", 2)?
-        assert list(2, 0, 10)?[0].unread == 3 && list(1, 0, 10)?[0].unread == 2
+        assert list(2, 0, 10)?[0].unread == .Some(3) && list(1, 0, 10)?[0].unread == .Some(2)
         let _ = many(1, "ben", "c", 230)?
-        assert list(2, 0, 10)?[0].unread == 100
+        assert list(2, 0, 10)?[0].unread == .Some(100)
     }
 }
 
@@ -478,6 +492,277 @@ test "what was deleted before it was read isn't counted as unread" {
     provide { sql.sqlite.Memory, std.sys.Clock.Test } {
         three_people()?
         let _ = does([to(1, "a", "ben", "hi"), to(1, "b", "ben", "oops"), deletes(1, "c", 2), edits(1, "d", 1, "hi!")])?
-        assert list(2, 0, 9)?[0].unread == 1
+        assert list(2, 0, 9)?[0].unread == .Some(1)
+    }
+}
+
+priv fn does_one(user_id: i64, client_id: str, act: Act) -> Done needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    turn(2001, [Order { user_id, client_id: client_id.clone(), act: act.clone() }], [])?.done[0].clone()
+}
+
+/// A group of Ada's, 2001, in which Ben is, because they have both written.
+priv fn trip() needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    three_people()?
+    let _ = does([to(1, "hi", "ben", "hi"), to(2, "yo", "ada", "yo")])?
+    let _ = does_one(1, "make", .Create { name: "Trip" })?
+    let _ = does_one(1, "ben", .Add { conversation: 2001, user: "ben" })?
+}
+
+/// What one person can read of the group, an event a line.
+priv fn seen(user_id: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    let before: Option<i64> = .None
+    // Each stretch ends where their time there did.
+    loop {
+        let .Some(s) = history(user_id, 2001, before, .None, 100)? else { return ["nothing"] }
+        if s.events.len() == 0 { break }
+        let part: Vec<str> = []
+        for e in s.events {
+            let what = "${e.n} ${e.kind} by ${e.by}"
+            if e.user != "" { what.push(" ${e.user}") }
+            if e.body != "" { what.push(" '${e.body}'") }
+            if e.deleted != "" { what.push(" deleted by ${e.deleted}") }
+            part.push(what)
+        }
+        for x in out { part.push(x.clone()) }
+        out = part
+        before = .Some(s.first)
+    }
+    out
+}
+
+/// One person's own line about the group in their list.
+priv fn mine_of(user_id: i64) -> Option<Summary> needs { sql.Db } fails { sql.Error } {
+    for s in list(user_id, 0, 100)? { if s.id == 2001 { return .Some(s.clone()) } }
+    .None
+}
+
+test "a group begins with whoever makes it, and friends are added at once" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let _ = does([to(1, "hi", "ben", "hi"), to(2, "yo", "ada", "yo")])?
+        let made = does_one(1, "make", .Create { name: "Trip" })?
+        assert place(made) == "2001/1" && roles(made) == ["1 admin 1-0"]
+        assert place(does_one(1, "make", .Create { name: "Trip" })?) == "2001/1*"
+        let added = does_one(1, "ben", .Add { conversation: 2001, user: "ben" })?
+        // What comes with a change counts only what came before it.
+        assert place(added) == "2001/2" && roles(added) == ["1 admin 1-1", "2 member 2-1"]
+        let .Stored { circle, .. } = added else { return assert false }
+        assert circle == .Some(Circle { pair: false, people: [1, 2], since: [1, 2] })
+        assert places(does([into(2, "a", 2001, "hello"), into(1, "a", 2001, "welcome")])?) == ["2001/3", "2001/4"]
+        assert seen(1)? == ["1 created by ada 'Trip'", "2 added by ada ben", "3 message by ben 'hello'", "4 message by ada 'welcome'"]
+        assert seen(2)? == ["2 added by ada ben", "3 message by ben 'hello'", "4 message by ada 'welcome'"] && seen(3)? == ["nothing"]
+        let .Some(his) = mine_of(2)? else { return assert false }
+        assert his.name == "Trip" && his.kind == "group" && his.role == "member" && his.first == 2 && his.last == 4 && his.unread == .Some(1)
+        assert his.members == [MemberView { user: "ada", role: "admin", read: 0 }, MemberView { user: "ben", role: "member", read: 0 }]
+        assert place(does_one(1, "again", .Add { conversation: 2001, user: "ben" })?) == "already_member"
+        assert place(does_one(1, "who", .Add { conversation: 2001, user: "nobody" })?) == "no_such_user"
+    }
+}
+
+test "a stranger is asked first, and learns little before saying yes" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        trip()?
+        let asked = does_one(1, "cy", .Add { conversation: 2001, user: "cy" })?
+        assert place(asked) == "2001" && roles(asked) == ["1 admin 1-2", "3 invited 0-0"]
+        let .Arranged { shown, .. } = asked else { return assert false }
+        assert shown[0].how.invited == ["cy"]
+        assert shown[1].how == Summary { id: 2001, kind: "group", name: "Trip", role: "invited", first: 0, last: 0, read: 0, hides: 0, members: [], unread: .None, newest: .None, invited_by: "ada", size: 2 }
+        // Asking again changes nothing, and nobody is told twice.
+        assert place(does_one(1, "cy", .Add { conversation: 2001, user: "cy" })?) == "2001*"
+        assert seen(3)? == ["nothing"] && place(does([into(3, "a", 2001, "hi")])?[0]) == "no_such_conversation"
+        assert mine_of(3)?.is_some() && mine_of(2)?.is_some()
+        let .Some(his) = mine_of(2)? else { return assert false }
+        assert his.invited == [] && his.members.len() == 2
+        let joined = does_one(3, "", .Answer { conversation: 2001, accept: true })?
+        assert place(joined) == "2001/3" && roles(joined) == ["1 admin 1-2", "2 member 2-2", "3 member 3-2"]
+        assert seen(3)? == ["3 joined by cy"]
+        // Being in a group together isn't having written to each other.
+        assert written_to(3)? == [] && written_to(1)? == [2]
+        let .Some(hers) = mine_of(3)? else { return assert false }
+        for m in hers.members { assert !m.mutual }
+        // The answer came twice.
+        assert place(does_one(3, "", .Answer { conversation: 2001, accept: true })?) == "2001/3*"
+        assert place(does_one(2, "", .Answer { conversation: 1001, accept: true })?) == "no_such_conversation"
+    }
+}
+
+test "whoever left is asked, and whoever declined isn't asked again" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        trip()?
+        let left = does_one(2, "bye", .Remove { conversation: 2001, user: "ben" })?
+        assert place(left) == "2001/3" && roles(left) == ["1 admin 1-2", "2 left 2-2"]
+        assert seen(2)? == ["2 added by ada ben", "3 left by ben"]
+        assert place(does([into(2, "x", 2001, "hm")])?[0]) == "no_such_conversation"
+        assert roles(does_one(1, "back", .Add { conversation: 2001, user: "ben" })?) == ["1 admin 1-3", "2 invited 2-3"]
+        let no = does_one(2, "", .Answer { conversation: 2001, accept: false })?
+        assert roles(no) == ["1 admin 1-3", "2 left 2-3"] && place(does_one(2, "", .Answer { conversation: 2001, accept: false })?) == "no_such_conversation"
+        assert place(does_one(1, "back2", .Add { conversation: 2001, user: "ben" })?) == "declined"
+        // Someone who was never in it forgets it.
+        let _ = does_one(1, "cy", .Add { conversation: 2001, user: "cy" })?
+        assert roles(does_one(3, "", .Answer { conversation: 2001, accept: false })?) == ["1 admin 1-3", "3 none 0-0"] && mine_of(3)? is .None
+        assert place(does_one(1, "cy2", .Add { conversation: 2001, user: "cy" })?) == "declined"
+    }
+}
+
+test "an invitation can be taken back" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        trip()?
+        let _ = does_one(1, "cy", .Add { conversation: 2001, user: "cy" })?
+        assert roles(does_one(1, "no", .Remove { conversation: 2001, user: "cy" })?) == ["1 admin 1-2", "3 none 0-0"]
+        assert place(does_one(1, "no", .Remove { conversation: 2001, user: "cy" })?) == "2001*"
+        assert place(does_one(3, "", .Answer { conversation: 2001, accept: true })?) == "no_such_conversation" && mine_of(3)? is .None
+        // A stranger can't use this to ask without end. A friend can be added at any time.
+        assert place(does_one(1, "cy2", .Add { conversation: 2001, user: "cy" })?) == "declined"
+        let _ = turn(3001, [to(1, "a", "cy", "hi"), to(3, "a", "ada", "yo")], [])?
+        assert place(does_one(1, "cy3", .Add { conversation: 2001, user: "cy" })?) == "2001/3"
+    }
+}
+
+test "a stranger may ask one person into five groups" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        for i in 0..6i64 { let _ = save([Order { user_id: 1, client_id: "g$i", act: .Create { name: "Group $i" } }], [], 10, LOTS, [3000 + i], Map.new())? }
+        for i in 0..5i64 { assert place(does_one(1, "a$i", .Add { conversation: 3000 + i, user: "cy" })?) == "${3000 + i}" }
+        let _ = does_one(3, "", .Answer { conversation: 3000, accept: false })?
+        assert place(does_one(1, "a5", .Add { conversation: 3005, user: "cy" })?) == "no_reply_yet"
+        // The list goes on into the invitations, a page at a time.
+        let ids: Vec<i64> = []
+        let after: i64 = 0
+        loop {
+            let page = list(3, after, 2)?
+            if page.len() == 0 { break }
+            for s in page { ids.push(s.id) }
+            after = ids[ids.len() - 1]
+        }
+        assert ids == [3004, 3003, 3002, 3001]
+    }
+}
+
+test "only admins change a group, and nobody changes a conversation of two" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        trip()?
+        for act in [Act.Add { conversation: 2001, user: "cy" }, .Remove { conversation: 2001, user: "ada" }, .Promote { conversation: 2001, user: "ben" }, .Rename { conversation: 2001, name: "Mine" }] {
+            assert place(does_one(2, "x", act)?) == "not_allowed" && place(does_one(3, "x", act)?) == "no_such_conversation"
+        }
+        for act in [Act.Add { conversation: 1001, user: "cy" }, .Remove { conversation: 1001, user: "ben" }, .Remove { conversation: 1001, user: "ada" }, .Promote { conversation: 1001, user: "ben" }, .Rename { conversation: 1001, name: "Mine" }] {
+            assert place(does_one(1, "x", act)?) == "not_allowed"
+        }
+        assert place(does_one(1, "up", .Promote { conversation: 2001, user: "ben" })?) == "2001/3"
+        assert place(does_one(1, "up2", .Promote { conversation: 2001, user: "ben" })?) == "2001*"
+        assert roles(does_one(2, "name", .Rename { conversation: 2001, name: "Long trip" })?) == ["1 admin 1-3", "2 admin 2-3"]
+        assert place(does_one(2, "name2", .Rename { conversation: 2001, name: "Long trip" })?) == "2001*"
+        for act in [Act.Remove { conversation: 2001, user: "cy" }, .Promote { conversation: 2001, user: "cy" }] { assert place(does_one(1, "x", act)?) == "no_such_user" }
+        assert seen(1)?.slice(2, 4) == ["3 promoted by ada ben", "4 renamed by ben 'Long trip'"]
+        // An admin may take away what someone else wrote, but not change it.
+        let _ = does([into(1, "m", 2001, "hello")])?
+        assert places(does([Order { user_id: 2, client_id: "e", act: .Edit { conversation: 2001, n: 5, body: "no" } }, Order { user_id: 2, client_id: "d", act: .Delete { conversation: 2001, n: 5 } }])?) == ["not_allowed", "2001/6"]
+        assert seen(1)?[4] == "5 message by ada deleted by admin"
+    }
+}
+
+test "a group with people in it has an admin, whoever goes" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        trip()?
+        let _ = does_one(1, "cy", .Add { conversation: 2001, user: "cy" })?
+        let _ = does_one(3, "", .Answer { conversation: 2001, accept: true })?
+        let _ = does_one(1, "up", .Promote { conversation: 2001, user: "ben" })?
+        // Two admins remove each other in one turn. The first wins.
+        let both = turn(1, [Order { user_id: 2, client_id: "r", act: .Remove { conversation: 2001, user: "ada" } }, Order { user_id: 1, client_id: "r", act: .Remove { conversation: 2001, user: "ben" } }], [])?.done
+        assert places(both) == ["2001/5", "no_such_conversation"] && roles(both[0]) == ["1 left 1-4", "2 admin 2-4", "3 member 3-4"]
+        let bye = does_one(2, "bye", .Remove { conversation: 2001, user: "ben" })?
+        assert roles(bye) == ["2 left 2-5", "3 admin 3-5"] && seen(3)? == ["3 joined by cy", "4 promoted by ada ben", "5 removed by ben ada", "6 left by ben cy"]
+        // The last one takes the open invitations along.
+        let _ = does_one(3, "ada", .Add { conversation: 2001, user: "ada" })?
+        assert roles(does_one(3, "bye", .Remove { conversation: 2001, user: "cy" })?) == ["1 left 1-5", "3 left 3-6"]
+        assert place(does_one(1, "", .Answer { conversation: 2001, accept: true })?) == "no_such_conversation"
+        assert circle_of(2001)? == .Some(Circle { pair: false, people: [], since: [] })
+    }
+}
+
+test "someone who comes back sees both their times, and not what was between" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        trip()?
+        let _ = does([into(1, "m3", 2001, "three"), into(1, "m4", 2001, "four")])?
+        let _ = does_one(1, "out", .Remove { conversation: 2001, user: "ben" })?
+        let _ = does([into(1, "m6", 2001, "six"), Order { user_id: 1, client_id: "e7", act: .Edit { conversation: 2001, n: 3, body: "changed" } }])?
+        let _ = does_one(1, "new", .Rename { conversation: 2001, name: "Without Ben" })?
+        // What he had is still there, but no text and no name from after his time.
+        let old: Vec<str> = ["2 added by ada ben", "3 message by ada", "4 message by ada 'four'", "5 removed by ada ben"]
+        let .Some(his) = mine_of(2)? else { return assert false }
+        assert seen(2)? == old && his.name == "Trip" && his.members == [] && his.last == 5 && his.unread == .Some(2)
+        assert history(2, 2001, .Some(5), .None, 1)?.is_some()
+        // The turn's own answer to him never says more either.
+        assert roles(does_one(1, "in", .Add { conversation: 2001, user: "ben" })?) == ["1 admin 1-8", "2 member 2-8"]
+        let _ = does([into(1, "m10", 2001, "ten"), Order { user_id: 1, client_id: "e11", act: .Edit { conversation: 2001, n: 4, body: "four!" } }, Order { user_id: 1, client_id: "e12", act: .Edit { conversation: 2001, n: 6, body: "six!" } }])?
+        old[2] = "4 message by ada 'four!'"
+        for line in ["9 added by ada ben", "10 message by ada 'ten'", "11 edit by ada 'four!'", "12 edit by ada"] { old.push(line.clone()) }
+        assert seen(2)? == old
+        // Going forward it also steps over what was between.
+        let .Some(next) = history(2, 2001, .None, .Some(4), 100)? else { return assert false }
+        assert numbers(next.events) == [5]
+        let .Some(rest) = history(2, 2001, .None, .Some(5), 100)? else { return assert false }
+        assert (rest.first, rest.last) == (9, 12)
+        assert places(does([Order { user_id: 2, client_id: "h", act: .Hide { conversation: 2001, n: 6 } }, Order { user_id: 2, client_id: "h", act: .Hide { conversation: 2001, n: 4 } }])?) == ["no_such_message", "hidden 2001/4"]
+        assert turn(1, [], [Reading { user_id: 2, conversation: 2001, up_to: 7 }])?.read == [.NoSuchMessage]
+    }
+}
+
+test "an edit doesn't show a newcomer what was before them, nor how far others had read" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        trip()?
+        let _ = turn(1, [into(1, "m", 2001, "old")], [Reading { user_id: 2, conversation: 2001, up_to: 3 }])?
+        let _ = turn(3001, [to(1, "a", "cy", "hi"), to(3, "a", "ada", "yo")], [])?
+        let _ = does_one(1, "cy", .Add { conversation: 2001, user: "cy" })?
+        let done = does([Order { user_id: 1, client_id: "e", act: .Edit { conversation: 2001, n: 3, body: "new" } }])?
+        let .Stored { blind, .. } = done[0] else { return assert false }
+        assert blind == [3] && seen(3)? == ["4 added by ada cy", "5 edit by ada"]
+        let .Some(hers) = mine_of(3)? else { return assert false }
+        assert hers.members[1] == MemberView { user: "ben", role: "member", read: 0 }
+        let .Some(adas) = mine_of(1)? else { return assert false }
+        assert adas.members[1].read == 3
+    }
+}
+
+test "fifty people fit, those who are asked included" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        trip()?
+        for i in 4..=52i64 { let _ = sql"INSERT INTO users(username, created_at) VALUES(${"u$i"}, 0)".exec()? }
+        let _ = does_one(1, "up", .Promote { conversation: 2001, user: "ben" })?
+        for i in 4..=51i64 { assert place(does_one(1 + i % 2, "a$i", .Add { conversation: 2001, user: "u$i" })?) == "2001" }
+        assert place(does_one(1, "a52", .Add { conversation: 2001, user: "u52" })?) == "group_full"
+        let _ = does_one(4, "", .Answer { conversation: 2001, accept: false })?
+        assert place(does_one(1, "a52", .Add { conversation: 2001, user: "u52" })?) == "2001"
+        assert place(does_one(5, "", .Answer { conversation: 2001, accept: true })?) == "2001/4"
+        assert place(does_one(1, "cy", .Add { conversation: 2001, user: "cy" })?) == "group_full"
+    }
+}
+
+test "a deleted account leaves its groups, and its invitations go" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        trip()?
+        let _ = does_one(1, "cy", .Add { conversation: 2001, user: "cy" })?
+        assert blood_chat.store.delete_account(3, [3], 20)? == [Gone { conversation: 2001, n: 0 }]
+        let .Some(quiet) = news(2001, 0)? else { return assert false }
+        assert quiet.event is .None && quiet.shown[0].how.invited == [] && place(does_one(3, "", .Answer { conversation: 2001, accept: true })?) == "no_such_user"
+        assert blood_chat.store.delete_account(1, [1], 20)? == [Gone { conversation: 2001, n: 3 }]
+        let .Some(told) = news(2001, 3)? else { return assert false }
+        assert told.circle.people == [2] && told.shown.len() == 1 && told.shown[0].how.role == "admin"
+        assert seen(2)? == ["2 added by deleted-1 ben", "3 left by deleted-1 ben"]
+        // Once everyone who was ever in it has left, nothing of it stays.
+        let _ = blood_chat.store.delete_account(2, [2], 20)?
+        while blood_chat.store.clear_leftovers(100)? {}
+        for table in ["conversations", "members", "events", "past", "invitations"] { assert sql.scalar<i64>("SELECT count(*) FROM $table", [])? == 0 }
+    }
+}
+
+test "without room a group can't grow, but anyone can still leave or be removed" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        trip()?
+        let asks: Vec<Order> = [Order { user_id: 1, client_id: "a", act: .Create { name: "x" } }, Order { user_id: 1, client_id: "b", act: .Add { conversation: 2001, user: "cy" } }, Order { user_id: 1, client_id: "c", act: .Rename { conversation: 2001, name: "x" } }, Order { user_id: 1, client_id: "d", act: .Promote { conversation: 2001, user: "ben" } }]
+        assert places(turn(1, asks, [], Room { person: 1, database: 1 })?.done) == ["server_full", "server_full", "server_full", "server_full"]
+        assert places(turn(1, asks, [], Room { person: 1, database: 1_000_000_000 })?.done) == ["storage_full", "storage_full", "storage_full", "storage_full"]
+        let goes: Vec<Order> = [Order { user_id: 1, client_id: "e", act: .Remove { conversation: 2001, user: "ben" } }, Order { user_id: 1, client_id: "f", act: .Remove { conversation: 2001, user: "ada" } }]
+        assert places(turn(1, goes, [], Room { person: 1, database: 1 })?.done) == ["2001/3", "2001/4"]
     }
 }

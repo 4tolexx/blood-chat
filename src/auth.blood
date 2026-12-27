@@ -429,8 +429,8 @@ pub fn surplus_sessions(user_id: i64, but: str) -> Vec<u64> needs { sql.Db, std.
     out
 }
 
-/// Deletes an account for good. Close its connections first.
-pub fn delete_account(user: blood_chat.store.User) needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno } {
+/// Deletes an account for good. Close its connections first. Answers the conversations that it changed.
+pub fn delete_account(user: blood_chat.store.User) -> Vec<blood_chat.conversations.Gone> needs { sql.Db, std.sys.Random, std.sys.Clock } fails { sql.Error, std.os.Errno } {
     blood_chat.store.delete_account(user.id, gone_mark(user.username)?, now_ms())?
 }
 

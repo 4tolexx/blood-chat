@@ -394,11 +394,11 @@ test "conversations from before are carried over whole" {
         }
         assert of.len() == 4
         let ben = of.get("ben")?
-        assert texts(1, ben.id)? == ["1 ada hi", "2 ben yo", "3 ada é"] && ben.last == 3 && ben.read == 2 && ben.unread == 0
+        assert texts(1, ben.id)? == ["1 ada hi", "2 ben yo", "3 ada é"] && ben.last == 3 && ben.read == 2 && ben.unread == .Some(0)
         for m in ben.members { if m.user == "ben" { assert m.read == 3 && m.mutual } }
         assert (ben.newest ?? return assert false).at == 90
         assert texts(1, of.get("ada")?.id)? == ["1 ada a note"]
-        assert of.get("cy")?.read == 3 && of.get("cy")?.unread == 2
+        assert of.get("cy")?.read == 3 && of.get("cy")?.unread == .Some(2)
         assert texts(1, of.get("deleted-4")?.id)? == ["1 deleted-4 bye"]
         assert texts(3, of.get("ben")?.id)? == [] && blood_chat.conversations.list(3, 0, 9)?.len() == 2
         // Nobody can guess how many there are, and JavaScript can hold the ids.

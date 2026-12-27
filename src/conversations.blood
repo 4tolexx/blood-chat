@@ -5,6 +5,21 @@ pub const MESSAGE: str = "message"
 /// These change a message that came before.
 priv const EDIT: str = "edit"
 priv const DELETE: str = "delete"
+/// And these change a group. In `CREATED` and `RENAMED` the body is the name.
+priv const CREATED: str = "created"
+priv const ADDED: str = "added"
+priv const JOINED: str = "joined"
+priv const WENT: str = "left"
+priv const REMOVED: str = "removed"
+priv const PROMOTED: str = "promoted"
+priv const RENAMED: str = "renamed"
+
+/// Whether an event of this kind is refused when the database is full.
+pub fn needs_room(kind: str) -> bool { kind != DELETE && kind != JOINED && kind != WENT && kind != REMOVED }
+
+/// How a conversation stands for someone who is asked to join it, and for someone it is no concern of any more.
+pub const INVITED: str = "invited"
+priv const NONE: str = "none"
 
 /// Who deleted a message.
 priv const AUTHOR: str = "author"
@@ -14,6 +29,9 @@ pub const NO_SUCH_USER: str = "no_such_user"
 pub const NO_SUCH_MESSAGE: str = "no_such_message"
 pub const NO_SUCH_CONVERSATION: str = "no_such_conversation"
 pub const NOT_ALLOWED: str = "not_allowed"
+pub const GROUP_FULL: str = "group_full"
+pub const ALREADY_MEMBER: str = "already_member"
+pub const DECLINED: str = "declined"
 pub const NO_REPLY_YET: str = "no_reply_yet"
 pub const STORAGE_FULL: str = "storage_full"
 pub const SERVER_FULL: str = "server_full"
@@ -23,6 +41,13 @@ priv const EVENT_COST: i64 = 200
 /// What someone may write to a person who has never written to them.
 priv const MAX_UNANSWERED: i64 = 5
 priv const ANSWERED: i64 = -1
+/// How many groups someone may ask a person into who has never written to them.
+priv const MAX_ASKED: u64 = 5
+/// What `invitations.declined` holds: the person said no, or the group took it back.
+priv const SAID_NO: i64 = 1
+priv const TAKEN_BACK: i64 = 2
+/// The name of an event that nobody sent a `client_id` for. It is longer than those can be, so no client has used it.
+priv const OWN: str = "an event of the server itself, with a name that no client can give one: "
 /// More unread messages than this are not counted.
 priv const MAX_UNREAD: i64 = 100
 /// How far back the list looks for a message to show.
@@ -45,6 +70,8 @@ pub struct Room {
 pub struct Circle {
     pub pair: bool
     pub people: Vec<i64>
+    /// For a group, the first number that each of them can see.
+    pub since: Vec<i64> = []
 }
 
 /// Something that happened in a conversation. The first is number 1, and none is left out.
@@ -58,6 +85,9 @@ pub struct Event {
     /// Left out when nobody may read it any more, or not whoever gets this.
     @std.Json(omit_empty: true)
     pub body: str
+    /// Whom a change of the group is about, if that isn't `by`. When someone left, it is who became an admin by that.
+    @std.Json(omit_empty: true)
+    pub user: str = ""
     /// The number of the message that this edits or deletes.
     @std.Json(omit_empty: true)
     pub target: Option<i64> = .None
@@ -103,6 +133,17 @@ pub enum Act {
     Delete { conversation: i64, n: i64 }
     /// Takes a message out of one's own view. Has no `client_id`.
     Hide { conversation: i64, n: i64 }
+    /// Makes a group.
+    Create { name: str }
+    /// Adds a friend at once, and asks anyone else. Here and below, `user` is a username in lowercase.
+    Add { conversation: i64, user: str }
+    /// Takes someone out of a group, or back an invitation. With one's own name it is leaving.
+    Remove { conversation: i64, user: str }
+    /// Makes someone an admin.
+    Promote { conversation: i64, user: str }
+    Rename { conversation: i64, name: str }
+    /// To an invitation. Has no `client_id`.
+    Answer { conversation: i64, accept: bool }
 }
 
 /// What someone wants done. `client_id` is unique among everything they ever send.
@@ -118,8 +159,12 @@ pub enum Done {
     /// `fresh` is false when this person already did something under the same `client_id`. The rest then
     /// describes that. `met` is set by the message that completes two people who have both written, and
     /// holds the last number its sender had read there. `blind` are those who may not know the text,
-    /// because they can't see the message it belongs to. `circle` is left out when the caller knew it.
-    Stored { conversation: i64, event: Event, fresh: bool, met: Option<i64>, blind: Vec<i64>, circle: Option<Circle> }
+    /// because they can't see the message it belongs to. `circle` is left out when the caller knew it and it is
+    /// still so. `shown` is for everyone for whom the conversation itself begins or changes with this.
+    Stored { conversation: i64, event: Event, fresh: bool, met: Option<i64>, blind: Vec<i64>, circle: Option<Circle>, shown: Vec<Shown> }
+    /// It is so now, but nothing happened that the members of the group see as an event: someone is asked to join, or
+    /// isn't any more. `shown` is empty when it was so already.
+    Arranged { conversation: i64, at: i64, shown: Vec<Shown> }
     /// `fresh` is false when it was hidden already.
     Hidden { conversation: i64, n: i64, fresh: bool }
     Refused { code: str }
@@ -158,7 +203,30 @@ pub struct MemberView {
     pub mutual: bool = false
 }
 
-/// How a conversation stands for one of its members.
+/// How a conversation now stands for one person. `hears` says that the event which changed it is theirs to see.
+@derive(Eq, Show)
+pub struct Shown {
+    pub user_id: i64
+    pub how: Summary
+    pub hears: bool
+}
+
+/// A change that didn't come through `save`: the event, if there is one, and what the hub needs to pass it on.
+pub struct News {
+    pub event: Option<Event>
+    pub circle: Circle
+    pub shown: Vec<Shown>
+}
+
+/// Where someone was who deleted their account, and the number of the event that says so. 0 means that they were only
+/// asked to join.
+@derive(Eq, Show, Copy)
+pub struct Gone {
+    pub conversation: i64
+    pub n: i64
+}
+
+/// How a conversation stands for one of its members, or for someone who is asked to join it.
 @derive(Eq, Show)
 pub struct Summary {
     pub id: i64
@@ -172,8 +240,14 @@ pub struct Summary {
     /// How many messages they took out of their own view.
     pub hides: i64
     pub members: Vec<MemberView>
-    pub unread: i64
+    /// This and `newest` are only read for the list.
+    pub unread: Option<i64>
     pub newest: Option<Event>
+    /// Who is asked to join, for those who may ask.
+    pub invited: Vec<str> = []
+    /// For someone who is asked to join: by whom, and how many are in the group.
+    pub invited_by: str = ""
+    pub size: i64 = 0
 }
 
 /// A stretch of a conversation, oldest first. It covers every number from `first` to `last`. Both are 0
@@ -205,15 +279,45 @@ priv struct Member {
     unanswered: i64
     read_n: i64
     hides: i64
+    left_it: bool
+    gone_name: str
 }
-
-/// Whether they can see what has the number `n`, where `last` is the newest there is.
-priv fn Member.sees(m: Member, last: i64, n: i64) -> bool { n >= m.from_n && n <= m.end(last) }
 
 /// The last number they can see.
 priv fn Member.end(m: Member, last: i64) -> i64 { if m.until_n > 0 { m.until_n } else { last } }
 
 priv fn Member.role_now(m: Member) -> str { if m.until_n > 0 { blood_chat.rules.LEFT.clone() } else { m.role.clone() } }
+
+/// The numbers `from_n` to `until_n`.
+@derive(sql.Row, Copy)
+priv struct Span {
+    from_n: i64
+    until_n: i64
+}
+
+/// What a member can see: the times they were in the conversation, the first one first.
+priv struct Eye {
+    m: Member
+    times: Vec<Span>
+}
+
+/// `last` is the newest number there is.
+priv fn eye_of(m: Member, last: i64) -> Eye needs { sql.Db } fails { sql.Error } {
+    let user_id = m.user_id
+    let id = m.conversation_id
+    // Nobody leaves a conversation of two, or was in a group before it began.
+    let times: Vec<Span> = if m.peer_id > 0 || m.from_n == 1 { [] } else {
+        sql"SELECT from_n, until_n FROM past INDEXED BY past_by_user WHERE user_id = $user_id AND conversation_id = $id".query_as<Span>()?
+    }
+    times.sort_by { a, b => a.from_n.cmp(b.from_n) }
+    times.push(Span { from_n: m.from_n, until_n: m.end(last) })
+    Eye { m: m.clone(), times }
+}
+
+priv fn Eye.sees(e: Eye, n: i64) -> bool {
+    for t in e.times { if n >= t.from_n && n <= t.until_n { return true } }
+    false
+}
 
 @derive(sql.Row)
 priv struct EventRow {
@@ -222,6 +326,7 @@ priv struct EventRow {
     kind: str
     body: str
     created_at: i64
+    user_id: i64
     target_n: i64
     edit_n: i64
     deleted_by: i64
@@ -258,12 +363,12 @@ priv fn conversation(id: i64) -> Option<Conversation> needs { sql.Db } fails { s
 }
 
 priv fn member(id: i64, user_id: i64) -> Option<Member> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT id, conversation_id, user_id, peer_id, role, from_n, until_n, wrote, unanswered, read_n, hides FROM members INDEXED BY members_by_conversation WHERE conversation_id = $id AND user_id = $user_id".query_opt<Member>()?
+    sql"SELECT id, conversation_id, user_id, peer_id, role, from_n, until_n, wrote, unanswered, read_n, hides, left_it, gone_name FROM members INDEXED BY members_by_conversation WHERE conversation_id = $id AND user_id = $user_id".query_opt<Member>()?
 }
 
 /// Everyone who was ever in it, in the order they came.
 priv fn all_members(id: i64) -> Vec<Member> needs { sql.Db } fails { sql.Error } {
-    let all = sql"SELECT id, conversation_id, user_id, peer_id, role, from_n, until_n, wrote, unanswered, read_n, hides FROM members INDEXED BY members_by_conversation WHERE conversation_id = $id".query_as<Member>()?
+    let all = sql"SELECT id, conversation_id, user_id, peer_id, role, from_n, until_n, wrote, unanswered, read_n, hides, left_it, gone_name FROM members INDEXED BY members_by_conversation WHERE conversation_id = $id".query_as<Member>()?
     all.sort_by { a, b => a.id.cmp(b.id) }
     all
 }
@@ -271,24 +376,24 @@ priv fn all_members(id: i64) -> Vec<Member> needs { sql.Db } fails { sql.Error }
 /// Who is in this conversation now, or `.None` if there is no such one.
 pub fn circle_of(id: i64) -> Option<Circle> needs { sql.Db } fails { sql.Error } {
     let .Some(c) = conversation(id)? else { return .None }
-    .Some(Circle { pair: c.kind == blood_chat.rules.PAIR, people: members_of(id)? })
+    let pair = c.kind == blood_chat.rules.PAIR
+    let circle = Circle { pair, people: [] }
+    for m in all_members(id)? {
+        if m.until_n > 0 { continue }
+        circle.people.push(m.user_id)
+        if !pair { circle.since.push(m.from_n) }
+    }
+    .Some(circle)
 }
 
 priv fn circle_for(id: i64, known: Map<i64, Circle>) -> Option<Circle> needs { sql.Db } fails { sql.Error } {
     if known.contains(id) { .None } else { circle_of(id)? }
 }
 
-/// Everyone who is in this conversation now.
-pub fn members_of(id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
-    let out: Vec<i64> = []
-    for m in all_members(id)? { if m.until_n == 0 { out.push(m.user_id) } }
-    out
-}
-
 /// Everyone the user has written to in a conversation of two.
 pub fn written_to(user_id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
     let out: Vec<i64> = []
-    for m in sql"SELECT id, conversation_id, user_id, peer_id, role, from_n, until_n, wrote, unanswered, read_n, hides FROM members INDEXED BY members_by_user WHERE user_id = $user_id".query_as<Member>()? {
+    for m in sql"SELECT id, conversation_id, user_id, peer_id, role, from_n, until_n, wrote, unanswered, read_n, hides, left_it, gone_name FROM members INDEXED BY members_by_user WHERE user_id = $user_id".query_as<Member>()? {
         if m.wrote && m.peer_id > 0 && m.peer_id != user_id { out.push(m.peer_id) }
     }
     out
@@ -332,8 +437,11 @@ priv fn first_sent(o: Order) -> Option<Done> needs { sql.Db } fails { sql.Error 
     let found = sql"SELECT conversation_id, n FROM events INDEXED BY events_by_client WHERE sender_id = $user_id AND client_id = $client_id".query_opt<FirstSent>()?
     let .Some(f) = found else { return .None }
     let .Some(event) = event_at(f.conversation_id, f.n)? else { return .None }
-    .Some(.Stored { conversation: f.conversation_id, event, fresh: false, met: .None, blind: [], circle: .None })
+    .Some(again(f.conversation_id, move event))
 }
+
+/// Something that was done before.
+priv fn again(conversation: i64, move event: Event) -> Done { .Stored { conversation, event, fresh: false, met: .None, blind: [], circle: .None, shown: [] } }
 
 priv fn save_order(o: Order, now_ms: i64, most: i64, full: bool, new_id: i64, known: Map<i64, Circle>) -> Done needs { sql.Db } fails { sql.Error } {
     match o.act {
@@ -341,6 +449,12 @@ priv fn save_order(o: Order, now_ms: i64, most: i64, full: bool, new_id: i64, kn
         .Edit { conversation, n, body } => save_edit(o, conversation, n, body, now_ms, most, full, known)?
         .Delete { conversation, n } => save_deletion(o, conversation, n, now_ms, known)?
         .Hide { conversation, n } => hide(o.user_id, conversation, n)?
+        .Create { name } => create(o, name, now_ms, most, full, new_id)?
+        .Add { conversation, user } => add(o, conversation, user, now_ms, most, full)?
+        .Remove { conversation, user } => remove(o, conversation, user, now_ms)?
+        .Promote { conversation, user } => promote(o, conversation, user, now_ms, most, full)?
+        .Rename { conversation, name } => rename(o, conversation, name, now_ms, most, full)?
+        .Answer { conversation, accept } => answer(o.user_id, conversation, accept, now_ms)?
     }
 }
 
@@ -370,25 +484,24 @@ priv fn save_message(o: Order, to: Where, body: str, quote: Option<Quote>, now_m
         if !blood_chat.rules.may(.Write, c.kind, m.role_now()) { return first_or(o, NO_SUCH_CONVERSATION)? }
         peer_id = m.peer_id
         if peer_id > 0 && blood_chat.store.has_left(blood_chat.store.username(peer_id)?) { return first_or(o, NO_SUCH_USER)? }
-        if quote is .Some(q) && target(m, c.last, q.n)? is .None { return first_or(o, NO_SUCH_MESSAGE)? }
+        if quote is .Some(q) && target(eye_of(m, c.last)?, q.n)? is .None { return first_or(o, NO_SUCH_MESSAGE)? }
     } else {
         if first_sent(o)? is .Some(first) { return first }
         if quote is .Some(_) { return refuse(NO_SUCH_MESSAGE) }
     }
     if waits(id, user_id, peer_id, mine)? { return first_or(o, NO_REPLY_YET)? }
     if full { return first_or(o, SERVER_FULL)? }
-    let used = space_used(user_id)?
-    let bytes = (used ?? 0) + body.len().to_i64() + EVENT_COST
-    if bytes > most { return first_or(o, STORAGE_FULL)? }
+    let cost = body.len().to_i64() + EVENT_COST
+    if over(user_id, cost, most)? { return first_or(o, STORAGE_FULL)? }
     if begins {
         begin_pair(new_id, user_id, peer_id)?
         id = new_id
     }
-    let .Some(n) = add_event(id, o, MESSAGE, body, 0, quote, now_ms)? else { return first_sent(o)? ?? fail .NotFound }
-    set_space(user_id, used, bytes)?
+    let .Some(n) = add_event(id, user_id, o.client_id, New { kind: MESSAGE, body: body.clone(), quote }, now_ms)? else { return first_sent(o)? ?? fail .NotFound }
+    charge(user_id, cost)?
     let met = if peer_id == 0 || peer_id == user_id { Option<i64>.None } else { note_writing(id, user_id, peer_id)? }
     let event = Event { n, kind: MESSAGE.clone(), by: blood_chat.store.username(user_id)?, at: now_ms, body: body.clone(), quote }
-    .Stored { conversation: id, event, fresh: true, met, blind: [], circle: circle_for(id, known)? }
+    .Stored { conversation: id, event, fresh: true, met, blind: [], circle: circle_for(id, known)?, shown: if begins { shown(id, [], n)? } else { [] } }
 }
 
 /// The bytes that count for someone, or `.None` if they never sent anything.
@@ -396,24 +509,28 @@ priv fn space_used(user_id: i64) -> Option<i64> needs { sql.Db } fails { sql.Err
     sql"SELECT bytes FROM space WHERE user_id = $user_id".scalar_opt<i64>()?
 }
 
-priv fn set_space(user_id: i64, before: Option<i64>, bytes: i64) needs { sql.Db } fails { sql.Error } {
-    if before.is_some() {
-        let _ = sql"UPDATE space SET bytes = $bytes WHERE user_id = $user_id".exec()?
-    } else {
-        let _ = sql"INSERT INTO space(user_id, bytes) VALUES($user_id, $bytes)".exec()?
+/// Whether `cost` more would be over what one person may have.
+priv fn over(user_id: i64, cost: i64, most: i64) -> bool needs { sql.Db } fails { sql.Error } { (space_used(user_id)? ?? 0) + cost > most }
+
+/// Counts `cost` more bytes for someone, or fewer when it is below 0.
+priv fn charge(user_id: i64, cost: i64) needs { sql.Db } fails { sql.Error } {
+    if space_used(user_id)?.is_some() {
+        let _ = sql"UPDATE space SET bytes = bytes + $cost WHERE user_id = $user_id".exec()?
+    } else if cost > 0 {
+        let _ = sql"INSERT INTO space(user_id, bytes) VALUES($user_id, $cost)".exec()?
     }
 }
 
-/// The message `n`, if `m` can see it and it can still be changed or answered. `last` is the newest number.
-priv fn target(m: Member, last: i64, n: i64) -> Option<Target> needs { sql.Db } fails { sql.Error } {
-    let .Some(t) = any_message(m, last, n)? else { return .None }
-    if t.deleted_by != 0 || is_hidden(m, n)? { .None } else { .Some(t) }
+/// The message `n`, if it can be seen and still be changed or answered.
+priv fn target(e: Eye, n: i64) -> Option<Target> needs { sql.Db } fails { sql.Error } {
+    let .Some(t) = any_message(e, n)? else { return .None }
+    if t.deleted_by != 0 || is_hidden(e.m, n)? { .None } else { .Some(t) }
 }
 
 /// The same, also when it was deleted or hidden.
-priv fn any_message(m: Member, last: i64, n: i64) -> Option<Target> needs { sql.Db } fails { sql.Error } {
-    if !m.sees(last, n) { return .None }
-    let id = m.conversation_id
+priv fn any_message(e: Eye, n: i64) -> Option<Target> needs { sql.Db } fails { sql.Error } {
+    if !e.sees(n) { return .None }
+    let id = e.m.conversation_id
     let found = sql"SELECT id, sender_id, edit_n, deleted_by, length(CAST(body AS BLOB)) AS bytes FROM events INDEXED BY events_by_number WHERE conversation_id = $id AND n = $n AND kind = $MESSAGE".query_opt<Target>()?
     let .Some(t) = found else { return .None }
     if t.edit_n == 0 { return found }
@@ -461,19 +578,18 @@ priv fn save_edit(o: Order, id: i64, n: i64, body: str, now_ms: i64, most: i64, 
             let user_id = o.user_id
             if !blood_chat.rules.may(.Write, kind, mine.role_now()) { return refuse(NO_SUCH_CONVERSATION) }
             if mine.peer_id > 0 && blood_chat.store.has_left(blood_chat.store.username(mine.peer_id)?) { return refuse(NO_SUCH_USER) }
-            let .Some(t) = target(mine, last, n)? else { return refuse(NO_SUCH_MESSAGE) }
+            let .Some(t) = target(eye_of(mine, last)?, n)? else { return refuse(NO_SUCH_MESSAGE) }
             if t.sender_id != user_id { return refuse(NOT_ALLOWED) }
             if waits(id, user_id, mine.peer_id, .Some(mine.clone()))? { return refuse(NO_REPLY_YET) }
             if full { return refuse(SERVER_FULL) }
-            let used = space_used(user_id)?
-            let bytes = (used ?? 0) + body.len().to_i64() - t.bytes + EVENT_COST
-            if bytes > most { return refuse(STORAGE_FULL) }
-            let .Some(edit_n) = add_event(id, o, EDIT, body, n, .None, now_ms)? else { fail .NotFound }
+            let cost = body.len().to_i64() - t.bytes + EVENT_COST
+            if over(user_id, cost, most)? { return refuse(STORAGE_FULL) }
+            let .Some(edit_n) = add_event(id, user_id, o.client_id, New { kind: EDIT, body: body.clone(), target_n: n }, now_ms)? else { fail .NotFound }
             clear_text(id, t, edit_n)?
-            set_space(user_id, used, bytes)?
+            charge(user_id, cost)?
             if mine.peer_id > 0 && mine.peer_id != user_id { let _ = note_writing(id, user_id, mine.peer_id)? }
             let event = Event { n: edit_n, kind: EDIT.clone(), by: blood_chat.store.username(user_id)?, at: now_ms, body: body.clone(), target: .Some(n) }
-            .Stored { conversation: id, event, fresh: true, met: .None, blind: blind(id, last, n)?, circle: circle_for(id, known)? }
+            .Stored { conversation: id, event, fresh: true, met: .None, blind: blind(id, last, n)?, circle: circle_for(id, known)?, shown: [] }
         }
     }
 }
@@ -481,7 +597,7 @@ priv fn save_edit(o: Order, id: i64, n: i64, body: str, now_ms: i64, most: i64, 
 /// Who is in the conversation and can't see the message `n`.
 priv fn blind(id: i64, last: i64, n: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
     let out: Vec<i64> = []
-    for m in all_members(id)? { if m.until_n == 0 && (!m.sees(last, n) || is_hidden(m, n)?) { out.push(m.user_id) } }
+    for m in all_members(id)? { if m.until_n == 0 && (!eye_of(m, last)?.sees(n) || is_hidden(m, n)?) { out.push(m.user_id) } }
     out
 }
 
@@ -492,19 +608,19 @@ priv fn save_deletion(o: Order, id: i64, n: i64, now_ms: i64, known: Map<i64, Ci
         .Open { mine, last, kind } => {
             let user_id = o.user_id
             if !blood_chat.rules.may(.Write, kind, mine.role_now()) { return refuse(NO_SUCH_CONVERSATION) }
-            let .Some(t) = any_message(mine, last, n)? else { return refuse(NO_SUCH_MESSAGE) }
+            let .Some(t) = any_message(eye_of(mine, last)?, n)? else { return refuse(NO_SUCH_MESSAGE) }
             if t.sender_id != user_id && !blood_chat.rules.may(.DeleteOthers, kind, mine.role_now()) { return refuse(NOT_ALLOWED) }
             if t.deleted_by != 0 {
                 let .Some(event) = event_at(id, t.edit_n)? else { fail .NotFound }
-                return .Stored { conversation: id, event, fresh: false, met: .None, blind: [], circle: .None }
+                return again(id, move event)
             }
-            let .Some(by_n) = add_event(id, o, DELETE, "", n, .None, now_ms)? else { fail .NotFound }
+            let .Some(by_n) = add_event(id, user_id, o.client_id, New { kind: DELETE, target_n: n }, now_ms)? else { fail .NotFound }
             clear_text(id, t, by_n)?
             let row = t.id
             let _ = sql"UPDATE events SET deleted_by = $user_id WHERE id = $row".exec()?
-            if space_used(t.sender_id)? is .Some(used) { set_space(t.sender_id, .Some(used), used - t.bytes)? }
+            charge(t.sender_id, -t.bytes)?
             let event = Event { n: by_n, kind: DELETE.clone(), by: blood_chat.store.username(user_id)?, at: now_ms, body: "", target: .Some(n) }
-            .Stored { conversation: id, event, fresh: true, met: .None, blind: [], circle: circle_for(id, known)? }
+            .Stored { conversation: id, event, fresh: true, met: .None, blind: [], circle: circle_for(id, known)?, shown: [] }
         }
     }
 }
@@ -513,7 +629,7 @@ priv fn hide(user_id: i64, id: i64, n: i64) -> Done needs { sql.Db } fails { sql
     if blood_chat.store.has_left(blood_chat.store.username(user_id)?) { return refuse(NO_SUCH_USER) }
     let .Some(m) = member(id, user_id)? else { return refuse(NO_SUCH_CONVERSATION) }
     let .Some(c) = conversation(id)? else { return refuse(NO_SUCH_CONVERSATION) }
-    if any_message(m, c.last, n)? is .None { return refuse(NO_SUCH_MESSAGE) }
+    if any_message(eye_of(m, c.last)?, n)? is .None { return refuse(NO_SUCH_MESSAGE) }
     let fresh = !is_hidden(m, n)?
     if fresh {
         let row = m.id
@@ -521,6 +637,266 @@ priv fn hide(user_id: i64, id: i64, n: i64) -> Done needs { sql.Db } fails { sql
         let _ = sql"UPDATE members SET hides = hides + 1 WHERE id = $row".exec()?
     }
     .Hidden { conversation: id, n, fresh }
+}
+
+// Groups.
+
+@derive(sql.Row, Copy)
+priv struct Invitation {
+    id: i64
+    conversation_id: i64
+    user_id: i64
+    by_user_id: i64
+    declined: i64
+    created_at: i64
+}
+
+priv fn invitation(id: i64, user_id: i64) -> Option<Invitation> needs { sql.Db } fails { sql.Error } {
+    sql"SELECT id, conversation_id, user_id, by_user_id, declined, created_at FROM invitations INDEXED BY invitations_by_user WHERE user_id = $user_id AND conversation_id = $id".query_opt<Invitation>()?
+}
+
+/// Those that wait for an answer, in the order they were made.
+priv fn open_invitations(id: i64) -> Vec<Invitation> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Invitation> = []
+    for i in sql"SELECT id, conversation_id, user_id, by_user_id, declined, created_at FROM invitations INDEXED BY invitations_by_conversation WHERE conversation_id = $id".query_as<Invitation>()? { if i.declined == 0 { out.push(i) } }
+    out.sort_by { a, b => a.id.cmp(b.id) }
+    out
+}
+
+priv fn drop_invitation(i: Invitation) needs { sql.Db } fails { sql.Error } {
+    let row = i.id
+    let _ = sql"DELETE FROM invitations WHERE id = $row".exec()?
+}
+
+/// Whether both have written to each other.
+priv fn are_friends(a: i64, b: i64) -> bool needs { sql.Db } fails { sql.Error } {
+    let pair = pair_of(a, b)
+    let .Some(id) = sql"SELECT id FROM conversations WHERE pair = $pair".scalar_opt<i64>()? else { return false }
+    let .Some(m) = member(id, a)? else { return false }
+    is_shared(m)?
+}
+
+/// Why someone has no room for one more event with this text, or an empty string.
+priv fn no_room(user_id: i64, text: str, most: i64, full: bool) -> str needs { sql.Db } fails { sql.Error } {
+    if full { SERVER_FULL.clone() } else if over(user_id, text.len().to_i64() + EVENT_COST, most)? { STORAGE_FULL.clone() } else { "" }
+}
+
+/// Stores a change of a group, and answers how it now stands for everyone in it and for `also`.
+priv fn changed(o: Order, id: i64, e: New, also: Vec<i64>, now_ms: i64) -> Done needs { sql.Db } fails { sql.Error } {
+    let .Some(n) = add_event(id, o.user_id, o.client_id, e, now_ms)? else { fail .NotFound }
+    stored_change(id, n, also)?
+}
+
+priv fn stored_change(id: i64, n: i64, also: Vec<i64>) -> Done needs { sql.Db } fails { sql.Error } {
+    let .Some(event) = event_at(id, n)? else { fail .NotFound }
+    // Whatever the caller knew, it may be others now.
+    .Stored { conversation: id, event, fresh: true, met: .None, blind: [], circle: circle_of(id)?, shown: shown(id, also, n)? }
+}
+
+priv fn create(o: Order, name: str, now_ms: i64, most: i64, full: bool, new_id: i64) -> Done needs { sql.Db } fails { sql.Error } {
+    let user_id = o.user_id
+    if first_sent(o)? is .Some(first) { return first }
+    if blood_chat.store.has_left(blood_chat.store.username(user_id)?) { return refuse(NO_SUCH_USER) }
+    let why = no_room(user_id, name, most, full)?
+    if why != "" { return refuse(why) }
+    let kind = blood_chat.rules.GROUP
+    let role = blood_chat.rules.ADMIN
+    let _ = sql"INSERT INTO conversations(id, kind, name, last) VALUES($new_id, $kind, $name, 0)".exec()?
+    let _ = sql"INSERT INTO members(conversation_id, user_id, peer_id, role, from_n) VALUES($new_id, $user_id, 0, $role, 1)".exec()?
+    charge(user_id, name.len().to_i64() + EVENT_COST)?
+    changed(o, new_id, New { kind: CREATED, body: name.clone() }, [], now_ms)?
+}
+
+/// The place of whoever wants to change a group, once it is clear that they may.
+priv fn enter_as(right: blood_chat.rules.Right, o: Order, id: i64) -> Entry needs { sql.Db } fails { sql.Error } {
+    let entry = enter(o, id)?
+    match entry {
+        .Open { mine, kind, .. } => {
+            if !blood_chat.rules.may(.Write, kind, mine.role_now()) { return .Shut(refuse(NO_SUCH_CONVERSATION)) }
+            if !blood_chat.rules.may(right, kind, mine.role_now()) { return .Shut(refuse(NOT_ALLOWED)) }
+        }
+        .Shut(_) => {}
+    }
+    entry
+}
+
+priv fn add(o: Order, id: i64, user: str, now_ms: i64, most: i64, full: bool) -> Done needs { sql.Db } fails { sql.Error } {
+    let user_id = o.user_id
+    if enter_as(.Invite, o, id)? is .Shut(done) { return done }
+    let .Some(who) = blood_chat.store.id_of(user)? else { return refuse(NO_SUCH_USER) }
+    let was = member(id, who)?
+    if was is .Some(m) && m.until_n == 0 { return refuse(ALREADY_MEMBER) }
+    let before = invitation(id, who)?
+    let friends = are_friends(user_id, who)?
+    if before is .Some(i) {
+        if i.declined == 0 { return .Arranged { conversation: id, at: i.created_at, shown: [] } }
+        if i.declined == SAID_NO || !friends { return refuse(DECLINED) }
+    }
+    let .Some(s) = scene(id)? else { fail .NotFound }
+    if s.size() + s.asked.len().to_i64() >= blood_chat.rules.most_members(s.kind).to_i64() { return refuse(GROUP_FULL) }
+    // Whoever went by themselves decides themselves whether to come back.
+    let at_once = friends && !(if was is .Some(m) { m.left_it } else { false })
+    if !friends && asked_by(user_id, who)? >= MAX_ASKED { return refuse(NO_REPLY_YET) }
+    let why = no_room(user_id, "", most, full)?
+    if why != "" { return refuse(why) }
+    charge(user_id, EVENT_COST)?
+    if at_once {
+        let .Some(n) = add_event(id, user_id, o.client_id, New { kind: ADDED, about: who }, now_ms)? else { fail .NotFound }
+        join(id, who, n)?
+        return stored_change(id, n, [])?
+    }
+    if before is .Some(i) { drop_invitation(i)? }
+    let _ = sql"INSERT INTO invitations(conversation_id, user_id, by_user_id, created_at) VALUES($id, $who, $user_id, $now_ms)".exec()?
+    .Arranged { conversation: id, at: now_ms, shown: shown_to_admins(id, [who])? }
+}
+
+/// Into how many groups `user_id` has asked `who`, not counting those they are in by it.
+priv fn asked_by(user_id: i64, who: i64) -> u64 needs { sql.Db } fails { sql.Error } {
+    let n: u64 = 0
+    for i in sql"SELECT id, conversation_id, user_id, by_user_id, declined, created_at FROM invitations INDEXED BY invitations_by_user WHERE user_id = $who".query_as<Invitation>()? { if i.by_user_id == user_id { n += 1 } }
+    n
+}
+
+/// An invitation concerns only those who may ask someone, and `who`.
+priv fn shown_to_admins(id: i64, who: Vec<i64>) -> Vec<Shown> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Shown> = []
+    for s in shown(id, who, 0)? { if who.contains(s.user_id) || blood_chat.rules.may(.Invite, s.how.kind, s.how.role) { out.push(s.clone()) } }
+    out
+}
+
+/// Lets someone see everything from the number `n` on.
+priv fn join(id: i64, who: i64, n: i64) needs { sql.Db } fails { sql.Error } {
+    let role = blood_chat.rules.MEMBER
+    if member(id, who)? is .Some(m) {
+        let row = m.id
+        let from_n = m.from_n
+        let until_n = m.until_n
+        let _ = sql"INSERT INTO past(conversation_id, user_id, from_n, until_n) VALUES($id, $who, $from_n, $until_n)".exec()?
+        let _ = sql"UPDATE members SET role = $role, from_n = $n, until_n = 0, left_it = 0, gone_name = '' WHERE id = $row".exec()?
+    } else {
+        let _ = sql"INSERT INTO members(conversation_id, user_id, peer_id, role, from_n) VALUES($id, $who, 0, $role, $n)".exec()?
+    }
+    if invitation(id, who)? is .Some(i) { drop_invitation(i)? }
+}
+
+priv fn answer(user_id: i64, id: i64, accept: bool, now_ms: i64) -> Done needs { sql.Db } fails { sql.Error } {
+    if blood_chat.store.has_left(blood_chat.store.username(user_id)?) { return refuse(NO_SUCH_USER) }
+    let open: Option<Invitation> = if invitation(id, user_id)? is .Some(i) && i.declined == 0 { .Some(i) } else { .None }
+    let .Some(i) = open else {
+        // The answer came twice, or they said yes on two devices.
+        let .Some(m) = member(id, user_id)? else { return refuse(NO_SUCH_CONVERSATION) }
+        if !accept || m.until_n > 0 || m.peer_id > 0 { return refuse(NO_SUCH_CONVERSATION) }
+        let .Some(event) = event_at(id, m.from_n)? else { fail .NotFound }
+        return again(id, move event)
+    }
+    if !accept {
+        let row = i.id
+        let _ = sql"UPDATE invitations SET declined = $SAID_NO WHERE id = $row".exec()?
+        return .Arranged { conversation: id, at: now_ms, shown: shown_to_admins(id, [user_id])? }
+    }
+    let .Some(n) = add_event(id, user_id, "", New { kind: JOINED }, now_ms)? else { fail .NotFound }
+    join(id, user_id, n)?
+    stored_change(id, n, [])?
+}
+
+priv fn remove(o: Order, id: i64, user: str, now_ms: i64) -> Done needs { sql.Db } fails { sql.Error } {
+    let own = blood_chat.store.username(o.user_id)? == user
+    match move (if own { enter(o, id)? } else { enter_as(.Remove, o, id)? }) {
+        .Shut(done) => done
+        .Open { mine, kind, .. } => {
+            if own {
+                if !blood_chat.rules.may(.Write, kind, mine.role_now()) { return refuse(NO_SUCH_CONVERSATION) }
+                if mine.peer_id > 0 { return refuse(NOT_ALLOWED) }
+                let (n, asked) = go(id, mine, o.user_id, o.client_id, now_ms)?
+                asked.push(o.user_id)
+                return stored_change(id, n, asked)?
+            }
+            let .Some(who) = blood_chat.store.id_of(user)? else { return refuse(NO_SUCH_USER) }
+            if member(id, who)? is .Some(m) && m.until_n == 0 {
+                let (n, _) = go(id, m, o.user_id, o.client_id, now_ms)?
+                return stored_change(id, n, [who])?
+            }
+            let .Some(i) = invitation(id, who)? else { return refuse(NO_SUCH_USER) }
+            if i.declined != 0 { return .Arranged { conversation: id, at: i.created_at, shown: [] } }
+            let row = i.id
+            let _ = sql"UPDATE invitations SET declined = $TAKEN_BACK WHERE id = $row".exec()?
+            .Arranged { conversation: id, at: now_ms, shown: shown_to_admins(id, [who])? }
+        }
+    }
+}
+
+/// Ends the time of `m` in a group, by themselves or by someone else. If no admin is left, whoever came first becomes
+/// one. If nobody is, there is nothing to join any more. Answers the number of the event, and who was still asked.
+priv fn go(id: i64, m: Member, by: i64, client_id: str, now_ms: i64) -> (i64, Vec<i64>) needs { sql.Db } fails { sql.Error } {
+    let .Some(s) = scene(id)? else { fail .NotFound }
+    let own = by == m.user_id
+    let heir: Option<Member> = .None
+    let led = false
+    for other in s.everyone {
+        if other.until_n > 0 || other.user_id == m.user_id { continue }
+        if other.role == blood_chat.rules.ADMIN { led = true }
+        if heir is .Some(h) && h.from_n <= other.from_n { continue }
+        heir = .Some(other.clone())
+    }
+    let new_admin: i64 = if !led && heir is .Some(h) { h.user_id } else { 0 }
+    let e = if own { New { kind: WENT, about: new_admin } } else { New { kind: REMOVED, about: m.user_id } }
+    let .Some(n) = add_event(id, by, client_id, e, now_ms)? else { fail .NotFound }
+    let row = m.id
+    let name = s.name
+    let _ = sql"UPDATE members SET until_n = $n, left_it = $own, gone_name = $name WHERE id = $row".exec()?
+    if !led && heir is .Some(h) {
+        let next = h.id
+        let role = blood_chat.rules.ADMIN
+        let _ = sql"UPDATE members SET role = $role WHERE id = $next".exec()?
+    }
+    let asked: Vec<i64> = []
+    if heir is .None {
+        for i in s.asked {
+            drop_invitation(i)?
+            asked.push(i.user_id)
+        }
+    }
+    (n, asked)
+}
+
+priv fn promote(o: Order, id: i64, user: str, now_ms: i64, most: i64, full: bool) -> Done needs { sql.Db } fails { sql.Error } {
+    if enter_as(.Promote, o, id)? is .Shut(done) { return done }
+    let .Some(who) = blood_chat.store.id_of(user)? else { return refuse(NO_SUCH_USER) }
+    let .Some(m) = member(id, who)? else { return refuse(NO_SUCH_USER) }
+    if m.until_n > 0 { return refuse(NO_SUCH_USER) }
+    if m.role == blood_chat.rules.ADMIN { return .Arranged { conversation: id, at: now_ms, shown: [] } }
+    let why = no_room(o.user_id, "", most, full)?
+    if why != "" { return refuse(why) }
+    let row = m.id
+    let role = blood_chat.rules.ADMIN
+    let _ = sql"UPDATE members SET role = $role WHERE id = $row".exec()?
+    charge(o.user_id, EVENT_COST)?
+    changed(o, id, New { kind: PROMOTED, about: who }, [], now_ms)?
+}
+
+priv fn rename(o: Order, id: i64, name: str, now_ms: i64, most: i64, full: bool) -> Done needs { sql.Db } fails { sql.Error } {
+    if enter_as(.Rename, o, id)? is .Shut(done) { return done }
+    let .Some(c) = conversation(id)? else { fail .NotFound }
+    if c.name == name { return .Arranged { conversation: id, at: now_ms, shown: [] } }
+    let why = no_room(o.user_id, name, most, full)?
+    if why != "" { return refuse(why) }
+    let _ = sql"UPDATE conversations SET name = $name WHERE id = $id".exec()?
+    charge(o.user_id, name.len().to_i64() + EVENT_COST)?
+    changed(o, id, New { kind: RENAMED, body: name.clone() }, [], now_ms)?
+}
+
+/// Takes someone who deletes their account out of all their groups. Answers where, for the others to hear of it.
+pub fn leave_all(user_id: i64, now_ms: i64) -> Vec<Gone> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Gone> = []
+    for m in sql"SELECT id, conversation_id, user_id, peer_id, role, from_n, until_n, wrote, unanswered, read_n, hides, left_it, gone_name FROM members INDEXED BY members_by_user WHERE user_id = $user_id".query_as<Member>()? {
+        if m.peer_id > 0 || m.until_n > 0 { continue }
+        let (n, _) = go(m.conversation_id, m, user_id, "", now_ms)?
+        out.push(Gone { conversation: m.conversation_id, n })
+    }
+    for i in sql"SELECT id, conversation_id, user_id, by_user_id, declined, created_at FROM invitations INDEXED BY invitations_by_user WHERE user_id = $user_id".query_as<Invitation>()? {
+        if i.declined == 0 { out.push(Gone { conversation: i.conversation_id, n: 0 }) }
+    }
+    out
 }
 
 /// Whether this person has written all that a stranger may, and has to wait for an answer.
@@ -540,16 +916,29 @@ priv fn begin_pair(id: i64, a: i64, b: i64) needs { sql.Db } fails { sql.Error }
     if a != b { let _ = sql"INSERT INTO members(conversation_id, user_id, peer_id, role, from_n) VALUES($id, $b, $a, $role, 1)".exec()? }
 }
 
+/// An event to add. What doesn't apply is left out.
+priv struct New {
+    kind: str
+    body: str = ""
+    /// Whom it is about.
+    about: i64 = 0
+    target_n: i64 = 0
+    quote: Option<Quote> = .None
+}
+
 /// Adds the next event and answers its number, or `.None` if this person has used the `client_id` before.
-priv fn add_event(id: i64, o: Order, kind: str, body: str, target_n: i64, quote: Option<Quote>, now_ms: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
-    let user_id = o.user_id
-    let client_id = o.client_id
+priv fn add_event(id: i64, user_id: i64, client_id: str, e: New, now_ms: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
     let n = sql"SELECT last FROM conversations WHERE id = $id".scalar<i64>()? + 1
-    let q = quote ?? Quote { n: 0, start: 0, end: 0 }
+    let q = e.quote ?? Quote { n: 0, start: 0, end: 0 }
     let quote_n = q.n
     let quote_start = q.start
     let quote_end = q.end
-    let added = sql"INSERT INTO events(conversation_id, n, sender_id, client_id, kind, body, target_n, quote_n, quote_start, quote_end, created_at) VALUES($id, $n, $user_id, $client_id, $kind, $body, $target_n, $quote_n, $quote_start, $quote_end, $now_ms) ON CONFLICT(sender_id, client_id) DO NOTHING RETURNING id".scalar_opt<i64>()?
+    let kind = e.kind
+    let body = e.body
+    let about = e.about
+    let target_n = e.target_n
+    let name = if client_id == "" { "$OWN$id/$n" } else { client_id.clone() }
+    let added = sql"INSERT INTO events(conversation_id, n, sender_id, client_id, kind, body, user_id, target_n, quote_n, quote_start, quote_end, created_at) VALUES($id, $n, $user_id, $name, $kind, $body, $about, $target_n, $quote_n, $quote_start, $quote_end, $now_ms) ON CONFLICT(sender_id, client_id) DO NOTHING RETURNING id".scalar_opt<i64>()?
     if added is .None { return .None }
     let _ = sql"UPDATE conversations SET last = $n WHERE id = $id".exec()?
     .Some(n)
@@ -573,7 +962,7 @@ priv fn save_reading(r: Reading, known: Map<i64, Circle>) -> Read needs { sql.Db
     let .Some(m) = member(id, r.user_id)? else { return .NoSuchMessage }
     let .Some(c) = conversation(id)? else { return .NoSuchMessage }
     // Only a number that is there counts, or messages could be marked as read before they are written.
-    if up_to < m.from_n || up_to > m.end(c.last) { return .NoSuchMessage }
+    if !eye_of(m, c.last)?.sees(up_to) { return .NoSuchMessage }
     let reader = blood_chat.store.username(r.user_id)?
     // It was on its way when they deleted their account, which leaves nothing of what they read.
     if blood_chat.store.has_left(reader) { return .NoSuchMessage }
@@ -593,47 +982,137 @@ priv fn is_shared(m: Member) -> bool needs { sql.Db } fails { sql.Error } {
     if member(m.conversation_id, m.peer_id)? is .Some(theirs) { theirs.wrote } else { false }
 }
 
-/// Up to `limit` of the user's conversations, the one they joined last first, and only those that come
-/// after the conversation `after`. 0 begins at the top.
+/// Up to `limit` of the user's conversations, the one they joined last first, then the groups they are asked to join.
+/// Only those that come after the conversation `after`. 0 begins at the top.
 pub fn list(user_id: i64, after: i64, limit: i64) -> Vec<Summary> needs { sql.Db } fails { sql.Error } {
     let below = std.i64.MAX
+    let asked_below = std.i64.MAX
     if after != 0 {
-        let .Some(m) = member(after, user_id)? else { return [] }
-        below = m.id
+        if member(after, user_id)? is .Some(m) { below = m.id } else {
+            let .Some(i) = invitation(after, user_id)? else { return [] }
+            below = 0
+            asked_below = i.id
+        }
     }
-    let rows = sql"SELECT id, conversation_id, user_id, peer_id, role, from_n, until_n, wrote, unanswered, read_n, hides FROM members INDEXED BY members_by_user WHERE user_id = $user_id AND id < $below ORDER BY id DESC LIMIT $limit".query_as<Member>()?
     let names: Map<i64, str> = Map.new()
-    let out: Vec<Summary> = Vec.with_capacity(rows.len())
-    for m in rows { out.push(summary(m, mut names)?) }
+    let out: Vec<Summary> = []
+    for m in sql"SELECT id, conversation_id, user_id, peer_id, role, from_n, until_n, wrote, unanswered, read_n, hides, left_it, gone_name FROM members INDEXED BY members_by_user WHERE user_id = $user_id AND id < $below ORDER BY id DESC LIMIT $limit".query_as<Member>()? {
+        let .Some(s) = scene(m.conversation_id)? else { fail .NotFound }
+        let eye = eye_of(m, s.last)?
+        let how = stand(s, m, eye, mut names)?
+        how.unread = .Some(unread(m, m.end(s.last))?)
+        how.newest = newest(eye, m.end(s.last), mut names)?
+        out.push(how)
+    }
+    if out.len().to_i64() == limit { return out }
+    let asked = sql"SELECT id, conversation_id, user_id, by_user_id, declined, created_at FROM invitations INDEXED BY invitations_by_user WHERE user_id = $user_id".query_as<Invitation>()?
+    asked.sort_by { a, b => b.id.cmp(a.id) }
+    for i in asked {
+        if out.len().to_i64() == limit { break }
+        // Whoever was in the group before has had it above.
+        if i.declined != 0 || i.id >= asked_below || member(i.conversation_id, user_id)? is .Some(_) { continue }
+        let .Some(s) = scene(i.conversation_id)? else { fail .NotFound }
+        out.push(outside(s, user_id, mut names)?)
+    }
     out
 }
 
-priv fn summary(m: Member, mut names: Map<i64, str>) -> Summary needs { sql.Db } fails { sql.Error } {
-    let .Some(c) = conversation(m.conversation_id)? else { fail .NotFound }
-    let end = m.end(c.last)
-    Summary {
-        id: m.conversation_id,
-        kind: c.kind.clone(),
-        name: c.name.clone(),
-        role: m.role_now(),
-        first: m.from_n,
-        last: end,
+/// A conversation with everyone in it, read once for all who are to see how it stands.
+priv struct Scene {
+    id: i64
+    kind: str
+    name: str
+    last: i64
+    /// Everyone who was ever in it.
+    everyone: Vec<Member>
+    /// Those who are asked to join, and haven't answered.
+    asked: Vec<Invitation>
+}
+
+priv fn scene(id: i64) -> Option<Scene> needs { sql.Db } fails { sql.Error } {
+    let .Some(c) = conversation(id)? else { return .None }
+    let asked = if c.kind == blood_chat.rules.PAIR { Vec<Invitation>.new() } else { open_invitations(id)? }
+    .Some(Scene { id, kind: c.kind.clone(), name: c.name.clone(), last: c.last, everyone: all_members(id)?, asked })
+}
+
+priv fn Scene.size(s: Scene) -> i64 {
+    let n: i64 = 0
+    for m in s.everyone { if m.until_n == 0 { n += 1 } }
+    n
+}
+
+/// How it stands for `m`, without what is only read for the list.
+priv fn stand(s: Scene, m: Member, eye: Eye, mut names: Map<i64, str>) -> Summary needs { sql.Db } fails { sql.Error } {
+    let role = m.role_now()
+    let gone = m.until_n > 0
+    let how = Summary {
+        id: s.id,
+        kind: s.kind.clone(),
+        // Whoever has left isn't told what it is called since.
+        name: if gone { m.gone_name.clone() } else { s.name.clone() },
+        first: eye.times[0].from_n,
+        last: m.end(s.last),
         read: m.read_n,
         hides: m.hides,
-        members: views(m, mut names)?,
-        unread: unread(m, end)?,
-        newest: newest(m, end, mut names)?,
+        members: if gone { [] } else { views(s, m, mut names)? },
+        unread: .None,
+        newest: .None,
+        role: role.clone(),
     }
+    if blood_chat.rules.may(.Invite, s.kind, role) { for i in s.asked { how.invited.push(name_of(i.user_id, mut names)?) } }
+    if gone {
+        let now = outside(s, m.user_id, mut names)?
+        if now.role == INVITED { how = Summary { role: now.role.clone(), name: now.name.clone(), invited_by: now.invited_by.clone(), size: now.size, ..how } }
+    }
+    how
+}
+
+/// How it stands for someone who isn't in it: they are asked to join, or it is no concern of theirs.
+priv fn outside(s: Scene, user_id: i64, mut names: Map<i64, str>) -> Summary needs { sql.Db } fails { sql.Error } {
+    let how = Summary { id: s.id, kind: s.kind.clone(), name: "", role: NONE, first: 0, last: 0, read: 0, hides: 0, members: [], unread: .None, newest: .None }
+    for i in s.asked {
+        if i.user_id != user_id { continue }
+        how.role = INVITED
+        how.name = s.name.clone()
+        how.invited_by = name_of(i.by_user_id, mut names)?
+        how.size = s.size()
+    }
+    how
+}
+
+/// How the conversation stands for everyone in it, and for those of `also` who aren't, or not any more. `n` is the
+/// number of the event that changed it, which still has to reach them, so it isn't counted yet. 0 means that there is none.
+priv fn shown(id: i64, also: Vec<i64>, n: i64) -> Vec<Shown> needs { sql.Db } fails { sql.Error } {
+    let .Some(s) = scene(id)? else { fail .NotFound }
+    let names: Map<i64, str> = Map.new()
+    let out: Vec<Shown> = []
+    let done: Set<i64> = Set.new()
+    for m in s.everyone {
+        if m.until_n > 0 && !also.contains(m.user_id) { continue }
+        let _ = done.insert(m.user_id)
+        let how = stand(s, m, eye_of(m, s.last)?, mut names)?
+        if n > 0 { how.last = std.num.min(how.last, n - 1) }
+        out.push(Shown { user_id: m.user_id, how, hears: m.until_n == 0 || m.until_n == n })
+    }
+    for user_id in also { if !done.contains(user_id) { out.push(Shown { user_id, how: outside(s, user_id, mut names)?, hears: false }) } }
+    out
+}
+
+/// What the hub has to pass on about a change that was made elsewhere. `n` is its event, or 0.
+pub fn news(id: i64, n: i64) -> Option<News> needs { sql.Db } fails { sql.Error } {
+    let .Some(circle) = circle_of(id)? else { return .None }
+    .Some(News { event: if n > 0 { event_at(id, n)? } else { .None }, circle, shown: if n > 0 { shown(id, [], n)? } else { shown_to_admins(id, [])? } })
 }
 
 /// Everyone in the conversation of `m`, as `m` may see them.
-priv fn views(m: Member, mut names: Map<i64, str>) -> Vec<MemberView> needs { sql.Db } fails { sql.Error } {
+priv fn views(s: Scene, m: Member, mut names: Map<i64, str>) -> Vec<MemberView> needs { sql.Db } fails { sql.Error } {
     let shared = is_shared(m)?
     let out: Vec<MemberView> = []
-    for other in all_members(m.conversation_id)? {
+    for other in s.everyone {
         if other.until_n > 0 { continue }
         let mutual = shared && m.peer_id > 0 && other.user_id != m.user_id
-        let known = shared || other.user_id == m.user_id
+        // How far someone had read before `m` came is not for them.
+        let known = other.user_id == m.user_id || (shared && other.read_n >= m.from_n)
         out.push(MemberView { user: name_of(other.user_id, mut names)?, role: other.role.clone(), read: if known { other.read_n } else { 0 }, mutual })
     }
     out
@@ -668,38 +1147,48 @@ priv fn unread(m: Member, end: i64) -> i64 needs { sql.Db } fails { sql.Error } 
 }
 
 /// The newest message that `m` still sees. If there is none, the newest event, which says at least when it was.
-priv fn newest(m: Member, end: i64, mut names: Map<i64, str>) -> Option<Event> needs { sql.Db } fails { sql.Error } {
+priv fn newest(eye: Eye, end: i64, mut names: Map<i64, str>) -> Option<Event> needs { sql.Db } fails { sql.Error } {
+    let m = eye.m
     let id = m.conversation_id
     let from = m.from_n
     // Nearly always the first few hold one, and this runs for each conversation of a list.
     for look_at in [LOOK_BACK, LOOK_FURTHER] {
         let found = sql"SELECT n, sender_id, kind, deleted_by FROM events INDEXED BY events_by_number WHERE conversation_id = $id AND n >= $from AND n <= $end ORDER BY n DESC LIMIT $look_at".query_as<Kind>()?
-        for e in found { if e.kind == MESSAGE && !is_hidden(m, e.n)? { return event_named(m, e.n, mut names)? } }
+        for e in found { if e.kind == MESSAGE && !is_hidden(m, e.n)? { return event_named(eye, e.n, mut names)? } }
         if found.len() < look_at.to_u64() { break }
     }
-    event_named(m, end, mut names)?
+    event_named(eye, end, mut names)?
 }
 
 priv fn event_at(id: i64, n: i64) -> Option<Event> needs { sql.Db } fails { sql.Error } {
     let names: Map<i64, str> = Map.new()
     let .Some(row) = event_row(id, n)? else { return .None }
-    .Some(event_of(id, row, false, mut names)?)
+    .Some(event_of(id, row, false, false, mut names)?)
 }
 
 priv fn event_row(id: i64, n: i64) -> Option<EventRow> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT n, sender_id, kind, body, created_at, target_n, edit_n, deleted_by, quote_n, quote_start, quote_end FROM events INDEXED BY events_by_number WHERE conversation_id = $id AND n = $n".query_opt<EventRow>()?
+    sql"SELECT n, sender_id, kind, body, created_at, user_id, target_n, edit_n, deleted_by, quote_n, quote_start, quote_end FROM events INDEXED BY events_by_number WHERE conversation_id = $id AND n = $n".query_opt<EventRow>()?
 }
 
-/// The event `n` as `m` sees it.
-priv fn event_named(m: Member, n: i64, mut names: Map<i64, str>) -> Option<Event> needs { sql.Db } fails { sql.Error } {
-    let .Some(row) = event_row(m.conversation_id, n)? else { return .None }
-    .Some(event_of(m.conversation_id, row, is_hidden(m, n)?, mut names)?)
+/// The event `n` as `eye` sees it.
+priv fn event_named(eye: Eye, n: i64, mut names: Map<i64, str>) -> Option<Event> needs { sql.Db } fails { sql.Error } {
+    let id = eye.m.conversation_id
+    let .Some(row) = event_row(id, n)? else { return .None }
+    .Some(seen_by(eye, row, mut names)?)
 }
 
-/// `hidden` says that whoever gets it took this message out of their view, or can't see the one that this changes.
-priv fn event_of(id: i64, row: EventRow, hidden: bool, mut names: Map<i64, str>) -> Event needs { sql.Db } fails { sql.Error } {
+/// What a row says to `eye`.
+priv fn seen_by(eye: Eye, row: EventRow, mut names: Map<i64, str>) -> Event needs { sql.Db } fails { sql.Error } {
+    // What an edit changes may be from before their time, or hidden.
+    let about = if row.target_n > 0 { row.target_n } else { row.n }
+    event_of(eye.m.conversation_id, row, !eye.sees(about) || is_hidden(eye.m, about)?, row.edit_n > 0 && !eye.sees(row.edit_n), mut names)?
+}
+
+/// `lost` says that a message got its present text when they weren't there.
+priv fn event_of(id: i64, row: EventRow, hidden: bool, lost: bool, mut names: Map<i64, str>) -> Event needs { sql.Db } fails { sql.Error } {
     let event = Event { n: row.n, kind: row.kind.clone(), by: name_of(row.sender_id, mut names)?, at: row.created_at, body: if hidden { "" } else { row.body.clone() } }
     if row.kind != MESSAGE {
+        if row.user_id > 0 { event.user = name_of(row.user_id, mut names)? }
         if row.target_n > 0 { event.target = .Some(row.target_n) }
         return event
     }
@@ -712,6 +1201,11 @@ priv fn event_of(id: i64, row: EventRow, hidden: bool, mut names: Map<i64, str>)
     if row.quote_n > 0 { event.quote = .Some(Quote { n: row.quote_n, start: row.quote_start, end: row.quote_end }) }
     if row.edit_n > 0 {
         let edit_n = row.edit_n
+        if lost {
+            event.body = ""
+            event.edited = .Some(edit_n)
+            return event
+        }
         let change = sql"SELECT body, created_at FROM events INDEXED BY events_by_number WHERE conversation_id = $id AND n = $edit_n".query_one<Change>()?
         event.body = change.body.clone()
         event.edited = .Some(edit_n)
@@ -721,27 +1215,35 @@ priv fn event_of(id: i64, row: EventRow, hidden: bool, mut names: Map<i64, str>)
 }
 
 /// Up to `limit` events that the user can see: those just before the number `before`, or just after `after`.
-/// With neither, the newest. `.None` if they were never in this conversation.
+/// With neither, the newest. They are all from one time that the user was there, so a stretch can end before `before`
+/// or begin after `after`. `.None` if they were never in this conversation.
 pub fn history(user_id: i64, id: i64, before: Option<i64>, after: Option<i64>, limit: i64) -> Option<Stretch> needs { sql.Db } fails { sql.Error } {
     let .Some(m) = member(id, user_id)? else { return .None }
     let .Some(c) = conversation(id)? else { return .None }
+    if !blood_chat.rules.may(.Read, c.kind, m.role_now()) { return .None }
     let forward = after is .Some(_)
-    let low = if after is .Some(n) { std.num.max(m.from_n, n + 1) } else { m.from_n }
-    let high = if before is .Some(n) { std.num.min(m.end(c.last), n - 1) } else { m.end(c.last) }
+    let eye = eye_of(m, c.last)?
+    let low: i64 = 1
+    let high: i64 = 0
+    for t in eye.times {
+        let from = std.num.max(t.from_n, (after ?? 0) + 1)
+        let until = std.num.min(t.until_n, (before ?? std.i64.MAX) - 1)
+        if from > until || (forward && low <= high) { continue }
+        low = from
+        high = until
+    }
     if low > high { return .Some(Stretch { first: 0, last: 0, events: [] }) }
     let rows = if forward {
-        sql"SELECT n, sender_id, kind, body, created_at, target_n, edit_n, deleted_by, quote_n, quote_start, quote_end FROM events INDEXED BY events_by_number WHERE conversation_id = $id AND n >= $low AND n <= $high ORDER BY n LIMIT $limit".query_as<EventRow>()?
+        sql"SELECT n, sender_id, kind, body, created_at, user_id, target_n, edit_n, deleted_by, quote_n, quote_start, quote_end FROM events INDEXED BY events_by_number WHERE conversation_id = $id AND n >= $low AND n <= $high ORDER BY n LIMIT $limit".query_as<EventRow>()?
     } else {
-        sql"SELECT n, sender_id, kind, body, created_at, target_n, edit_n, deleted_by, quote_n, quote_start, quote_end FROM events INDEXED BY events_by_number WHERE conversation_id = $id AND n >= $low AND n <= $high ORDER BY n DESC LIMIT $limit".query_as<EventRow>()?
+        sql"SELECT n, sender_id, kind, body, created_at, user_id, target_n, edit_n, deleted_by, quote_n, quote_start, quote_end FROM events INDEXED BY events_by_number WHERE conversation_id = $id AND n >= $low AND n <= $high ORDER BY n DESC LIMIT $limit".query_as<EventRow>()?
     }
     let names: Map<i64, str> = Map.new()
     let events: Vec<Event> = []
     let text: u64 = 0
     for row in rows {
         if text >= PAGE_TEXT { break }
-        // What an edit changes may be from before their time, or hidden.
-        let about = if row.target_n > 0 { row.target_n } else { row.n }
-        let event = event_of(id, row, !m.sees(c.last, about) || is_hidden(m, about)?, mut names)?
+        let event = seen_by(eye, row, mut names)?
         text += event.body.len()
         events.push(event)
     }

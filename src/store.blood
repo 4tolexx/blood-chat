@@ -187,8 +187,9 @@ priv const LEAVING: str = """
 ///   they are in. `left_it` says that they went by themselves, and `gone_name` what the group was called then. `wrote`,
 ///   `unanswered` and `read_n` are what they did there, and `hides` how many messages they took out of their view.
 /// - `events`: `target_n` is the message that an edit or a deletion changes. On the message, `edit_n` is the number of
-///   the last such change. After an edit, that one holds the text, and `body` is empty everywhere else.
+///   the last such change. `user_id` is whom a change of the group is about. After an edit, that one holds the text, and `body` is empty everywhere else.
 /// - `past`: what someone could see before they went and came back.
+/// - `invitations`: `declined` is 1 when the person said no, and 2 when the group took it back.
 priv const CONVERSATIONS: str = """
     CREATE TABLE conversations (
         id INTEGER PRIMARY KEY,
@@ -806,9 +807,10 @@ pub fn is_gone(mark: Vec<u8>) -> bool needs { sql.Db } fails { sql.Error } {
 /// they went to, and `clear_leftovers` removes those that nobody has any more. `mark` stands for its name, which
 /// nobody gets again, unless nobody can have met them: no address was ever confirmed, and there is no message.
 /// The owner is told.
-pub fn delete_account(user_id: i64, mark: Vec<u8>, now_ms: i64) needs { sql.Db } fails { sql.Error } {
+pub fn delete_account(user_id: i64, mark: Vec<u8>, now_ms: i64) -> Vec<blood_chat.conversations.Gone> needs { sql.Db } fails { sql.Error } {
     sql.tx_write({ mut t =>
         provide { sql.InTx(t.id()) } {
+            let left = blood_chat.conversations.leave_all(user_id, now_ms)?
             let addresses = addresses_to_tell(user_id)?
             let met = address_of(user_id)?.is_some() || has_chatted(user_id)?
             wipe(user_id)?
@@ -818,6 +820,7 @@ pub fn delete_account(user_id: i64, mark: Vec<u8>, now_ms: i64) needs { sql.Db }
                 clear_later(user_id)?
             }
             for a in addresses { queue_mail(DELETED, user_id, a, now_ms)? }
+            left
         }
     })?
 }
@@ -887,6 +890,14 @@ priv fn wipe(user_id: i64) needs { sql.Db } fails { sql.Error } {
     for r in sql"SELECT id FROM hidden INDEXED BY hidden_by_user WHERE user_id = $user_id".query_as<RowId>()? {
         let id = r.id
         let _ = sql"DELETE FROM hidden WHERE id = $id".exec()?
+    }
+    for r in sql"SELECT id FROM past INDEXED BY past_by_user WHERE user_id = $user_id".query_as<RowId>()? {
+        let id = r.id
+        let _ = sql"DELETE FROM past WHERE id = $id".exec()?
+    }
+    for r in sql"SELECT id FROM invitations INDEXED BY invitations_by_user WHERE user_id = $user_id".query_as<RowId>()? {
+        let id = r.id
+        let _ = sql"DELETE FROM invitations WHERE id = $id".exec()?
     }
     // They stay in their conversations, for the others in them, but not what they did there.
     for r in sql"SELECT id FROM members INDEXED BY members_by_user WHERE user_id = $user_id".query_as<RowId>()? {
@@ -966,6 +977,10 @@ priv fn clear(conversation: i64, limit: i64) -> i64 needs { sql.Db } fails { sql
         for m in sql"SELECT id FROM members INDEXED BY members_by_conversation WHERE conversation_id = $conversation".query_as<RowId>()? {
             let id = m.id
             let _ = sql"DELETE FROM members WHERE id = $id".exec()?
+        }
+        for i in sql"SELECT id FROM invitations INDEXED BY invitations_by_conversation WHERE conversation_id = $conversation".query_as<RowId>()? {
+            let id = i.id
+            let _ = sql"DELETE FROM invitations WHERE id = $id".exec()?
         }
         let _ = sql"DELETE FROM conversations WHERE id = $conversation".exec()?
     }

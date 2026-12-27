@@ -159,8 +159,11 @@ Connect to `GET /ws?protocol=2` with the session cookie. Every message is one JS
 | | `hide{conversation,n}` |
 | | `read{conversation,up_to}` |
 | | `typing{conversation}` |
+| | `create{client_id,name}`, `rename{client_id,conversation,name}` |
+| | `add{client_id,conversation,user}`, `remove{…}`, `promote{…}` |
+| | `answer{conversation,accept}` |
 | | `ping` |
-| Server to client | `conversation{id,kind,name,role,first,last,read,hides,members,unread,newest?}` |
+| Server to client | `conversation{id,kind,name,role,first,last,read,hides,members,invited?,invited_by?,size?,unread?,newest?}` |
 | | `sync_done{last,more}` |
 | | `history{conversation,first,last,events}` |
 | | `event{conversation,event}` |
@@ -175,21 +178,26 @@ Connect to `GET /ws?protocol=2` with the session cookie. Every message is one JS
 
 ### Conversations and events
 
-Everything happens in a conversation. `kind` is `pair` for two people, or for one person's notes to themselves. Skip a conversation of a kind you don't know, and say that your client needs an update. Two people have one conversation, which begins with the first message. Its `id` is a random number from 1 to 2^53 - 1.
+Everything happens in a conversation. `kind` is `pair` for two people, or for one person's notes to themselves, and `group` for up to 50: see "Groups". Skip a conversation of a kind you don't know, and say that your client needs an update. Two people have one conversation, which begins with the first message. An `id` is a random number from 1 to 2^53 - 1.
 
-What happens in a conversation is an event: `{"n","kind","by","at","body"}`. Its number `n` is 1 for the first, 2 for the second, and so on, without a gap. `by` is a username, or `deleted-` and a number for someone who deleted their account. `at` is Unix time in milliseconds. Count an event of a kind you don't know, but don't show it.
+What happens in a conversation is an event: `{"n","kind","by","at","body"}`. Its number `n` is 1 for the first, 2 for the second, and so on. You get every number from the time you are in the conversation. `by` is a username, or `deleted-` and a number for someone who deleted their account. `at` is Unix time in milliseconds. Count an event of a kind you don't know, but don't show it.
 
 | `kind` | What happened |
 |---|---|
 | `message` | Someone wrote `body`. With `quote`, it answers another message: see "Answering" |
 | `edit` | The message with the number `target` now says `body` |
 | `delete` | The message `target` was deleted, by `by` |
+| `created`, `renamed` | A group is now called `body` |
+| `added`, `removed`, `promoted` | `by` did this to `user` |
+| `joined` | `by` said yes to an invitation |
+| `left` | `by` left. With `user`, that person became an admin by it, because there was no other |
 
 `edit` and `delete` have numbers of their own, but they aren't shown as messages. They change the one they name. **Only the newest text of a message is ever given out,** so the history shows each message as it is now:
 
 - `edited` is the number of its last edit, and `edited_at` when that was. `body` is the text since then.
 - `deleted` says who deleted it: its `author`, or an `admin`. There is no `body`.
 - `hidden` is true when you took it out of your view. There is no `body`.
+- A message with `edited` but without `edited_at` and `body` was changed when you weren't in the group, so its text isn't yours to see.
 - An `edit` in the history has no `body` when a later one took its place, when the message was deleted, or when you can't see the message. Live, it has none when you can't see the message or have hidden it.
 
 A client that keeps events has to change them when an `edit`, a `delete` or a `hidden` arrives. For a message that it doesn't have, there is nothing to do: the history will give it as it is by then. Two edits can only arrive in the order of their numbers, but an older page of history can arrive after a newer edit, so keep the one with the higher `edited`.
@@ -201,8 +209,11 @@ After connecting, send `sync` with `after` 0. The server sends a page of `conver
 - `first` and `last` are the numbers of the first and the last event that you can see.
 - `read` is the last number you have read, and `unread` how many messages of others came after it, without the deleted ones. 100 means 100 or more.
 - `hides` is how many messages you took out of your own view. If it isn't what you counted, some were hidden while you were away: ask for the history again.
+- `role` is `member` or `admin`, and for a group also `invited` or `left`.
 - `newest` is the newest message that you haven't hidden. When there is none among the last 500 events, it is the last event, whatever that is.
 - `members` holds everyone in the conversation, you included, as `{"user","role","read","online"?}`. Their `read` is 0, and `online` is left out, when you may not know: see "Live status".
+
+**A `conversation` also comes by itself,** without `unread` and `newest`, when one begins or changes: just before the event that does it, which `last` doesn't count yet. It takes the place of what you knew of its name, your role and its members. So a client never works out from events who is in a group. When `role` is `none`, forget the conversation.
 
 **From your first `sync` on, every new event reaches you** as it is stored, in the order of its number, also for conversations that the list hasn't come to yet. So nothing is missed: what isn't sent to you is counted in `last`.
 
@@ -214,7 +225,7 @@ Compare the numbers. When `last`, or the number of an event or of an `ack`, is m
 - With `before` it gives those just before that number, and with `after` those just after it. Not both. `after` 0 begins with the first.
 - `limit` is 1 to 100, and 50 without it.
 
-The answer holds the events from `first` to `last`, oldest first and with none left out. It can be shorter than `limit` when the messages are long, so ask again from where it ends. When there is nothing, `first` and `last` are 0.
+The answer holds the events from `first` to `last`, oldest first and with none left out. If you were in a group more than once, what was between isn't there: each answer is from one of those times, and the next one steps over the gap. It can be shorter than `limit` when the messages are long, so ask again from where it ends. When there is nothing, `first` and `last` are 0.
 
 A connection may ask for one page at a time, with `sync` or `history`. Wait for the answer before you ask for the next, or it may get a `slow_down`.
 
@@ -240,6 +251,26 @@ A connection may ask for one page at a time, with `sync` or `history`. Wait for 
 
 **Hiding.** `hide` takes any message out of your own view, on all your devices, and nobody else hears of it. All your connections get `hidden{conversation,n}`. Hiding it again changes nothing. There is no way back.
 
+### Groups
+
+`create` makes a group with a name, and you as its admin. A name is 1 to 128 bytes, without spaces around it and without control characters. Two groups can have the same one.
+
+| Request | Who may | What it does |
+|---|---|---|
+| `add` | Admins | Adds `user` at once if you have both written to each other, and otherwise asks them to join. Whoever left by themselves is also asked |
+| `remove` | Admins, and everyone for themselves | Takes `user` out, or takes back that they were asked. With your own name you leave |
+| `promote` | Admins | Makes `user` an admin too. That can't be taken back, except by removing them |
+| `rename` | Admins | |
+| `delete` | Admins, for messages of others | See "Answering, editing and deleting" |
+
+Each is answered with an `ack`, and `client_id` works as it does for `send`. Everyone in the group gets a `conversation` and the event, also on the connection that asked, and then comes the `ack`. When there is no event, because someone was only asked or it was so already, `n` is 0 in the `ack`.
+
+**Invitations.** Someone who is asked to join gets the group with `role` `invited`: its name, who asked them as `invited_by`, how many are in it as `size`, and nothing else. They answer with `answer`, which has no `ack`: a `conversation` says how it stands afterwards. Admins see in `invited` who hasn't answered. Someone who said no can't be asked again by that group. Someone who has never written to you can be asked into 5 groups by you, counting those they declined. Invitations count towards the 50 people.
+
+**Everyone sees their own time in a group.** `first` is the number of the event that brought you in. You get nothing from before it: no messages, no texts through a later edit, and no read positions. After you left or were removed, `role` is `left`, `members` is empty, and what you had stays readable. If you come back you have both your times, but not what was between.
+
+**A group always has an admin.** When the last one leaves, whoever has been in it longest becomes one. When someone deletes their account, they leave all their groups.
+
 ### Live status
 
 Between two people, status passes only once they have **both written to each other**. Until then, neither is told whether the other is online, is typing or has read anything. So nobody can watch a stranger by sending them one message.
@@ -247,12 +278,14 @@ Between two people, status passes only once they have **both written to each oth
 **Read positions.** `read{conversation,up_to}` says that you have read everything up to the number `up_to`. The server stores the position, and it never moves back.
 
 - The answer is `read{conversation,by,up_to}`: `by` has read everything up to `up_to`. The connection that asked always gets the position now stored.
-- When the position moved, your other connections get the same message, and so does the other person.
+- When the position moved, your other connections get the same message, and so does the other person. In a group everyone gets it who was there when event `up_to` happened, whether you have written to each other or not.
 - If no answer comes, or the answer is `try_again`, send it again.
 
 **Presence.** `presence{user,online}` says whether `user` is online: at least one of their connections has had an answer to `sync` and is still open. A connection that is lost without closing counts for up to a minute. Someone who reloads a page is gone for a moment only, so a client should wait about 3 seconds before it shows that a person went offline.
 
-**Typing.** Send `typing{conversation}` when the person starts to write, and again every 3 seconds while they go on. It is never answered or stored. On `typing{conversation,by}`, show that `by` is writing for 5 seconds, or until a message from them arrives.
+**Typing.** Send `typing{conversation}` when the person starts to write, and again every 3 seconds while they go on. It is never answered or stored. On `typing{conversation,by}`, show that `by` is writing for 5 seconds, or until a message from them arrives. In a group it goes to everyone.
+
+Being in a group together doesn't show who is online.
 
 The list says how things stand when it is sent. After that, changes arrive as they happen. A change can come before the conversation it is about: read positions never move back, and for `online` the later of the two is right. When your connection ends, you no longer know who is online.
 
@@ -262,20 +295,24 @@ The list says how things stand when it is sent. After that, changes arrive as th
 
 ### Errors
 
-An `error` never closes the connection. `client_id` is present when the error is about one `send`, `edit` or `delete`.
+An `error` never closes the connection. `client_id` is present when the error is about a request that had one.
 
 | Code | Meaning |
 |---|---|
 | `bad_message` | Not JSON, an unknown `type`, or a missing or wrong field |
 | `bad_client_id` | `client_id` is empty or too long |
 | `bad_body` | `body` is empty or too long |
-| `no_such_user` | Nobody has the username in `to`, or the other person has deleted their account |
-| `no_reply_yet` | `to` has never written to the sender, who has sent all that a stranger may. It works once they have answered |
+| `bad_name` | The name of the group is empty or too long, or has spaces around it or control characters |
+| `no_such_user` | Nobody has the username in `to` or `user`, or they have deleted their account. For `remove` and `promote`: they aren't in the group |
+| `no_reply_yet` | They have never written to you, and you have sent all the messages or invitations that a stranger may. It works once they have written |
+| `already_member` | They are in the group |
+| `declined` | They said no to this group, or an invitation from a stranger was taken back |
+| `group_full` | The group has 50 people, counting those who are asked |
 | `storage_full` | The sender's messages take up all the space one person may have. Sending again doesn't help |
 | `server_full` | The server has no room for more messages. Only whoever runs it can change that |
 | `no_such_conversation` | You aren't in a conversation with this id |
 | `no_such_message` | `up_to` is not the number of an event that you can see. For `edit`, `delete`, `hide` and `quote`: there is no such message for you, or it is deleted |
-| `not_allowed` | You can't change this message, because someone else wrote it |
+| `not_allowed` | Someone else wrote this message, only admins may do this, or it is a conversation of two |
 | `try_again` | The server could not store or read just now. Send the same request again, with the same `client_id` if it had one |
 | `slow_down` | A second `sync` or `history` arrived before the first was answered |
 
@@ -283,7 +320,7 @@ An `error` never closes the connection. `client_id` is present when the error is
 
 - **Silence.** The server sends a WebSocket ping after 30 seconds without a word, and drops the connection after 60. WebSocket libraries answer pings by themselves. Most of them don't show pings to the client, so a client that has heard nothing for a minute should send a `ping`. The answer is a `pong`.
 - **Speed.** One connection may send 500 frames at once and 20 a second in the long run. Each piece of a message is a frame. The server reads anything beyond that later. Nothing is lost, but answers take longer.
-- **Storage.** The messages one person has sent may take 100 MB, each counted as its text and 200 bytes more. An edit counts 200 bytes too. After that a `send` or an `edit` gets `storage_full`. A resend of a stored message still gets its `ack`.
+- **Storage.** The messages one person has sent may take 100 MB, each counted as its text and 200 bytes more. An edit counts 200 bytes too, and so does what you change in a group. After that you get `storage_full`. Deleting, leaving and removing someone always work. A resend of a stored message still gets its `ack`.
 - **Connections.** One person may have 20 at a time. More are closed with 1013. One person may also open 120 at once and then one a second. Beyond that the upgrade gets a 429.
 
 ### Closing

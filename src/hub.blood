@@ -55,6 +55,7 @@ pub struct Work {
     pub syncs: Vec<Sync>
     pub stretches: Vec<Asked>
     pub typing: Vec<Typing>
+    pub news: Vec<News>
     pub out: Vec<blood_chat.hub.Send>
 }
 
@@ -83,6 +84,13 @@ pub struct Typing {
     pub conversation: i64
 }
 
+/// Something changed in this conversation without a request: the event `n`, or 0 if only who is asked to join.
+@derive(Copy)
+pub struct News {
+    pub conversation: i64
+    pub n: i64
+}
+
 /// One page of a user's list, with everyone they have ever written to.
 pub struct Page {
     pub username: str
@@ -104,11 +112,12 @@ pub fn Hub.is_live(h: Hub, conn: blood_chat.hub.ConnId) -> bool {
 pub fn Hub.take(mut h: Hub, events: Vec<blood_chat.hub.Event>) -> Work {
     // Only here, because what the turn stores leaves out the people of a conversation that is known.
     if h.rooms.len() > MAX_ROOMS { h.rooms = Map.new() }
-    let work = Work { orders: [], asked: [], readings: [], readers: [], syncs: [], stretches: [], typing: [], out: [] }
+    let work = Work { orders: [], asked: [], readings: [], readers: [], syncs: [], stretches: [], typing: [], news: [], out: [] }
     for ev in events {
         match ev {
             .Opened { conn, owner } => h.join(conn, owner)
             .Closed { conn } => h.leave(conn, mut work.out)
+            .News { about, n } => work.news.push(News { conversation: about, n })
             .Text { conn, body } => if h.seats.lookup(conn) is .Some(seat) {
                 h.request(mut work, conn, seat.user_id, body)
             }
@@ -121,12 +130,18 @@ priv fn Hub.request(h: Hub, mut work: Work, conn: blood_chat.hub.ConnId, user_id
     match move blood_chat.protocol.parse(text) {
         .Err(refusal) => work.out.push(only(conn, refusal))
         .Ok(.Send { client_id, to, conversation, body, quote }) => {
-            let place: blood_chat.conversations.Where = if conversation is .Some(id) { .Id(id) } else { .Person(blood_chat.auth.clean_username(to ?? "") ?? "") }
+            let place: blood_chat.conversations.Where = if conversation is .Some(id) { .Id(id) } else { .Person(name_in(to ?? "")) }
             work.order(conn, user_id, client_id, .Send { to: place, body, quote })
         }
         .Ok(.Edit { client_id, conversation, n, body }) => work.order(conn, user_id, client_id, .Edit { conversation, n, body })
         .Ok(.Delete { client_id, conversation, n }) => work.order(conn, user_id, client_id, .Delete { conversation, n })
         .Ok(.Hide { conversation, n }) => work.order(conn, user_id, "", .Hide { conversation, n })
+        .Ok(.Create { client_id, name }) => work.order(conn, user_id, client_id, .Create { name })
+        .Ok(.Add { client_id, conversation, user }) => work.order(conn, user_id, client_id, .Add { conversation, user: name_in(user) })
+        .Ok(.Remove { client_id, conversation, user }) => work.order(conn, user_id, client_id, .Remove { conversation, user: name_in(user) })
+        .Ok(.Promote { client_id, conversation, user }) => work.order(conn, user_id, client_id, .Promote { conversation, user: name_in(user) })
+        .Ok(.Rename { client_id, conversation, name }) => work.order(conn, user_id, client_id, .Rename { conversation, name })
+        .Ok(.Answer { conversation, accept }) => work.order(conn, user_id, "", .Answer { conversation, accept })
         .Ok(.Sync { after }) => if work.may_read(conn) { work.syncs.push(Sync { conn, user_id, after }) }
         .Ok(.History { conversation, before, after, limit }) => if work.may_read(conn) {
             work.stretches.push(Asked { conn, user_id, conversation, before, after, limit: limit ?? blood_chat.protocol.USUAL_HISTORY })
@@ -142,6 +157,9 @@ priv fn Hub.request(h: Hub, mut work: Work, conn: blood_chat.hub.ConnId, user_id
         .Ok(.Ping) => work.out.push(only(conn, .Pong))
     }
 }
+
+/// A username as the database has it, or an empty string if it can't be one.
+priv fn name_in(user: str) -> str { blood_chat.auth.clean_username(user) ?? "" }
 
 priv fn Work.order(mut w: Work, conn: blood_chat.hub.ConnId, user_id: i64, move client_id: str, move act: blood_chat.conversations.Act) {
     w.asked.push(conn)
@@ -174,8 +192,19 @@ pub fn Hub.saved(mut h: Hub, work: Work, saved: Option<blood_chat.conversations.
                 if fresh { h.add_live(mut to, o.user_id, .Some(conn)) }
                 out.push(blood_chat.hub.Send { to, text: blood_chat.protocol.Reply.Hidden { conversation, n }.encode() })
             }
-            .Stored { conversation, event, fresh, met, blind, circle } => {
+            .Arranged { conversation, at, shown } => {
+                h.show(shown, mut out)
+                if o.client_id != "" { out.push(only(conn, .Ack { client_id: o.client_id.clone(), conversation, n: 0, created_at: at })) }
+            }
+            .Stored { conversation, event, fresh, met, blind, circle, shown } => {
                 h.learn(conversation, circle)
+                h.show(shown, mut out)
+                if changes_group(o.act) {
+                    // Whoever asked hears of it like everyone else, because a client doesn't know all that follows from it.
+                    if fresh { h.tell(h.hearing(conversation, shown), .None, .Event { conversation, event: event.clone() }, mut out) }
+                    if o.client_id != "" { out.push(only(conn, .Ack { client_id: o.client_id.clone(), conversation, n: event.n, created_at: event.at })) }
+                    continue
+                }
                 out.push(only(conn, .Ack { client_id: o.client_id.clone(), conversation, n: event.n, created_at: event.at }))
                 if !fresh { continue }
                 let seeing: Vec<i64> = []
@@ -204,7 +233,7 @@ pub fn Hub.saved(mut h: Hub, work: Work, saved: Option<blood_chat.conversations.
                 let to: Vec<blood_chat.hub.ConnId> = [conn]
                 if fresh {
                     h.add_live(mut to, r.user_id, .Some(conn))
-                    if shared { for id in h.people(r.conversation) { if id != r.user_id { h.add_live(mut to, id, .None) } } }
+                    if shared { for id in h.present(r.conversation, up_to) { if id != r.user_id { h.add_live(mut to, id, .None) } } }
                 }
                 let news = blood_chat.protocol.Reply.Read { conversation: r.conversation, by: reader.clone(), up_to }
                 out.push(blood_chat.hub.Send { to, text: news.encode() })
@@ -220,6 +249,38 @@ priv fn Hub.learn(mut h: Hub, conversation: i64, circle: Option<blood_chat.conve
 /// Who is in a conversation that is known.
 priv fn Hub.people(h: Hub, conversation: i64) -> Vec<i64> {
     if h.rooms.get_view(conversation) is .Some(c) { c.people.clone() } else { [] }
+}
+
+/// Those of them who can see the number `n`. For anyone who came later it isn't theirs to know who has read that far.
+priv fn Hub.present(h: Hub, conversation: i64, n: i64) -> Vec<i64> {
+    let .Some(c) = h.rooms.get_view(conversation) else { return [] }
+    let out: Vec<i64> = []
+    for i in 0..c.people.len() { if c.pair || c.since[i] <= n { out.push(c.people[i]) } }
+    out
+}
+
+/// Everyone who is to see a change of a group: those in it now, and whoever has just gone.
+priv fn Hub.hearing(h: Hub, conversation: i64, shown: Vec<blood_chat.conversations.Shown>) -> Vec<i64> {
+    let out = h.people(conversation)
+    for s in shown { if s.hears && !out.contains(s.user_id) { out.push(s.user_id) } }
+    out
+}
+
+/// Tells each of these people how the conversation now stands for them.
+priv fn Hub.show(h: Hub, shown: Vec<blood_chat.conversations.Shown>, mut out: Vec<blood_chat.hub.Send>) {
+    for s in shown { if h.online.contains(s.user_id) { h.tell([s.user_id], .None, h.describe(s.how), mut out) } }
+}
+
+/// Passes on what changed without a request. `.None` means that it couldn't be read.
+pub fn Hub.heard(mut h: Hub, conversation: i64, found: Option<blood_chat.conversations.News>, mut out: Vec<blood_chat.hub.Send>) {
+    let .Some(news) = found else {
+        // Whoever is in it is read again when it is next needed.
+        h.rooms.remove(conversation)
+        return
+    }
+    h.rooms.insert(conversation, news.circle.clone())
+    h.show(news.shown, mut out)
+    if news.event is .Some(event) { h.tell(h.people(conversation), .None, .Event { conversation, event: event.clone() }, mut out) }
 }
 
 /// Two people have now both written, so each learns how things stand with the other. `a` has just written, and
@@ -324,7 +385,8 @@ priv fn Hub.describe(h: Hub, c: blood_chat.conversations.Summary) -> blood_chat.
     }
     .Conversation {
         id: c.id, kind: c.kind.clone(), name: c.name.clone(), role: c.role.clone(), first: c.first, last: c.last,
-        read: c.read, hides: c.hides, members, unread: c.unread, newest: c.newest.clone(),
+        read: c.read, hides: c.hides, members, invited: c.invited.clone(), invited_by: c.invited_by.clone(), size: if c.size > 0 { .Some(c.size) } else { .None },
+        unread: c.unread, newest: c.newest.clone(),
     }
 }
 
@@ -380,6 +442,13 @@ priv fn Hub.leave(mut h: Hub, conn: blood_chat.hub.ConnId, mut out: Vec<blood_ch
     h.tell(friends, .None, .Presence { user: p.username, online: false }, mut out)
 }
 
+priv fn changes_group(act: blood_chat.conversations.Act) -> bool {
+    match act {
+        .Create { .. } | .Add { .. } | .Remove { .. } | .Promote { .. } | .Rename { .. } | .Answer { .. } => true
+        .Send { .. } | .Edit { .. } | .Delete { .. } | .Hide { .. } => false
+    }
+}
+
 priv fn only(conn: blood_chat.hub.ConnId, reply: blood_chat.protocol.Reply) -> blood_chat.hub.Send {
     blood_chat.hub.Send { to: [conn], text: reply.encode() }
 }
@@ -405,6 +474,10 @@ priv fn run_turn(mut h: Hub, events: Vec<blood_chat.hub.Event>, room: blood_chat
         }
         if saved is .Some(batch) && h.room_changed(batch.done) is .Some(line) { std.sys.Stdio.eprintln(line) }
         h.saved(work, saved, mut out)
+    }
+    for w in work.news {
+        let found = or_log("reading what changed in a group", try blood_chat.conversations.news(w.conversation, w.n))
+        h.heard(w.conversation, found ?? .None, mut out)
     }
     for t in work.typing {
         // Learned from another one in this turn, perhaps.
@@ -449,8 +522,8 @@ pub fn Hub.room_changed(mut h: Hub, done: Vec<blood_chat.conversations.Done>) ->
     for d in done {
         match d {
             .Refused(code) => if code == blood_chat.conversations.SERVER_FULL { h.full = true }
-            .Stored { event, fresh, .. } => if fresh && event.kind != "delete" { h.full = false }
-            .Hidden { .. } => {}
+            .Stored { event, fresh, .. } => if fresh && blood_chat.conversations.needs_room(event.kind) { h.full = false }
+            .Hidden { .. } | .Arranged { .. } => {}
         }
     }
     if h.full == was { return .None }

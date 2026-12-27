@@ -423,7 +423,8 @@ export class Chat {
     const known = talk.newest;
     // What we have can be newer, or have a newer text.
     if (newest && (!known || known.hidden || newest.n > known.n || (newest.n === known.n && !known.deleted && !(known.edited > (newest.edited ?? 0))))) talk.newest = this.mark(newest);
-    talk.unread = unread + news.filter((e) => this.counts(e)).length;
+    // When it only begins or changes, there is nothing to count.
+    if (unread !== undefined) talk.unread = unread + news.filter((e) => this.counts(e)).length;
     talk.read = Math.max(talk.read, read);
     this.recount(talk);
   }
@@ -478,14 +479,9 @@ export class Chat {
   }
 
   happened({ conversation, event }) {
-    let talk = this.byId.get(conversation);
-    if (!talk) {
-      // It began just now. Only the first message says whose it is, and only to someone else than its writer: my own
-      // from another device names nobody, so the list is asked for again.
-      if (event.by === this.me) return this.relist();
-      talk = this.talk(event.by);
-      this.begin(talk, conversation);
-    }
+    const talk = this.byId.get(conversation);
+    // The list hasn't come to it yet, and will count this.
+    if (!talk) return;
     this.stopTyping(talk, event.by);
     this.add(talk, event);
   }
@@ -576,7 +572,7 @@ export class Chat {
   /** Whether an event is one that the person may want to know of. */
   counts(event) { return event.kind === "message" && event.by !== this.me && !event.deleted; }
 
-  /** Something changed that only the server can tell, such as a conversation that I began on another device. */
+  /** Something changed that only the server can tell. */
   relist() {
     if (this.asked?.type === "sync") { this.again = true; return; }
     this.stale = true;

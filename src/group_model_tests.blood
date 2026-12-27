@@ -1,0 +1,514 @@
+/// The rules of groups, as a model that `verify` explores up to a number of events, and random walks through the
+/// same model that the real hub and database have to follow.
+///
+/// Ada makes a group with Ben. From then on she, Ben and Cy write, edit, add, remove, promote, leave and come back, and
+/// drop out of the connection. Whoever is connected holds everything from their own time in the group, and nobody ever
+/// holds anything from outside it.
+namespace blood_chat.group_model
+
+priv const ADA: u8 = 0
+priv const BEN: u8 = 1
+priv const CY: u8 = 2
+
+/// How the group stands for someone.
+@derive(Eq, Hash, Copy, Show)
+priv enum Role { Out, Asked, Member, Admin, Left }
+
+@derive(Eq, Hash, Copy, Show)
+priv enum What { Message, Edit, Created, Added, Joined, Went, Removed, Promoted }
+
+/// One event. `of` is the message that an edit changes, and otherwise whom it is about, counted from 1.
+@derive(Eq, Hash, Copy, Show)
+priv struct Entry {
+    what: What
+    by: u8
+    of: u8 = 0
+}
+
+/// Numbers of events are kept as bits.
+@derive(Eq, Hash, Copy, Show)
+priv struct Person {
+    role: Role = .Out
+    /// Left by themselves, so nobody can just add them again.
+    own: bool = false
+    /// Said no when asked, so nobody asks again.
+    no: bool = false
+    /// The number with which they last came.
+    came: u8 = 0
+    /// Everything that happened while they were in the group.
+    mine: u16 = 0
+    away: bool = false
+    /// What their device has been sent: events, and texts by the number of the event that wrote them.
+    holds: u16 = 0
+    knows: u16 = 0
+    believes: Role = .Out
+}
+
+@derive(Eq, Hash, Show)
+priv struct World {
+    log: Vec<Entry>
+    people: Vec<Person>
+}
+
+@derive(Eq, Hash, Copy, Show)
+priv enum Act {
+    Write { by: u8 }
+    /// Changes the last message of one's own.
+    Edit { by: u8 }
+    Add { by: u8, who: u8 }
+    Answer { by: u8, accept: bool }
+    Remove { by: u8, who: u8 }
+    Leave { by: u8 }
+    Promote { by: u8, who: u8 }
+    Drop { by: u8 }
+    Return { by: u8 }
+}
+
+@derive(Eq, Copy)
+priv enum Bug { None, JoinsTooEarly, EditTellsAll, OldListOfPeople, NoNewAdmin }
+
+/// `most` is how many events there may be in all.
+@derive(Copy)
+priv struct Rules {
+    bug: Bug
+    most: u64
+}
+
+priv fn bit(n: u8) -> u16 { 1 << n.to_u16() }
+
+priv fn inside(p: Person) -> bool { p.role is .Member || p.role is .Admin }
+
+/// How it stands for someone who is neither in it nor asked.
+priv fn outside(p: Person) -> Role { if p.mine == 0 { .Out } else { .Left } }
+
+/// Adds an event. Everyone in the group sees it, and so does whoever goes by it.
+priv fn happen(rules: Rules, mut w: World, e: Entry, gone: Option<u8> = .None) {
+    w.log.push(e)
+    let n = w.log.len().to_u8()
+    for i in 0..w.people.len() {
+        let p = w.people[i]
+        let sees = inside(p) || gone == .Some(i.to_u8())
+        if sees { p.mine = p.mine | bit(n) }
+        if !p.away && (sees || (rules.bug is .OldListOfPeople && p.mine != 0)) {
+            p.holds = p.holds | bit(n)
+            let told = e.what is .Message || (e.what is .Edit && ((p.mine & bit(e.of)) != 0 || rules.bug is .EditTellsAll))
+            if told { p.knows = p.knows | bit(n) }
+        }
+        w.people[i] = p
+    }
+}
+
+/// The number of the newest text of message `n`.
+priv fn newest(log: Vec<Entry>, n: u8) -> u8 {
+    let out = n
+    for i in 0..log.len() { if log[i].what is .Edit && log[i].of == n { out = i.to_u8() + 1 } }
+    out
+}
+
+/// What the history tells about texts to someone who sees the numbers `mine`. Only the newest text of a message is kept.
+priv fn texts(log: Vec<Entry>, mine: u16) -> u16 {
+    let out: u16 = 0
+    for i in 0..log.len() {
+        let n = i.to_u8() + 1
+        if (mine & bit(n)) == 0 { continue }
+        if log[i].what is .Message && (mine & bit(newest(log, n))) != 0 { out = out | bit(newest(log, n)) }
+    }
+    out
+}
+
+priv fn come(rules: Rules, mut w: World, who: u8, e: Entry) {
+    let p = w.people[who.to_u64()]
+    p.role = .Member
+    p.own = false
+    p.came = w.log.len().to_u8() + 1
+    if rules.bug is .JoinsTooEarly && !p.away { p.holds = p.holds | bit(p.came - 1) }
+    w.people[who.to_u64()] = p
+    happen(rules, mut w, e)
+}
+
+priv fn go(rules: Rules, mut w: World, by: u8, who: u8) {
+    let heir: Option<u64> = .None
+    let led = false
+    for i in 0..w.people.len() {
+        let p = w.people[i]
+        if i == who.to_u64() || !inside(p) { continue }
+        if p.role is .Admin { led = true }
+        if heir is .Some(h) && w.people[h].came < p.came { continue }
+        heir = .Some(i)
+    }
+    let e = Entry { what: if by == who { .Went } else { .Removed }, by, of: if by == who { 0 } else { who + 1 } }
+    if !led && heir is .Some(h) && !(rules.bug is .NoNewAdmin) {
+        w.people[h].role = .Admin
+        e.of = h.to_u8() + 1
+    }
+    w.people[who.to_u64()].role = .Left
+    w.people[who.to_u64()].own = by == who
+    happen(rules, mut w, e, .Some(who))
+    if heir is .None { for i in 0..w.people.len() { if w.people[i].role is .Asked { w.people[i].role = outside(w.people[i]) } } }
+}
+
+priv fn actor(a: Act) -> u8 {
+    match a { .Write { by } | .Edit { by } | .Add { by, .. } | .Answer { by, .. } | .Remove { by, .. } | .Leave { by } | .Promote { by, .. } | .Drop { by } | .Return { by } => by }
+}
+
+/// The last message of `by`, if they see it. 0 if there is none.
+priv fn last_of(w: World, by: u8) -> u8 {
+    let out: u8 = 0
+    for i in 0..w.log.len() { if w.log[i].what is .Message && w.log[i].by == by { out = i.to_u8() + 1 } }
+    if out > 0 && (w.people[by.to_u64()].mine & bit(out)) == 0 { 0 } else { out }
+}
+
+/// What follows, or `.None` if nothing may.
+priv fn step(rules: Rules, s: World, a: Act) -> Option<World> {
+    let w = s.clone()
+    let me = s.people[actor(a).to_u64()]
+    if me.away != (a is .Return { .. }) { return .None }
+    let leads = me.role is .Admin
+    match a {
+        .Write { by } => {
+            if !inside(me) { return .None }
+            happen(rules, mut w, Entry { what: .Message, by })
+        }
+        .Edit { by } => {
+            let n = last_of(s, by)
+            if !inside(me) || n == 0 { return .None }
+            happen(rules, mut w, Entry { what: .Edit, by, of: n })
+        }
+        .Add { by, who } => {
+            let other = s.people[who.to_u64()]
+            if !leads || inside(other) || other.role is .Asked || other.no { return .None }
+            if other.own { w.people[who.to_u64()].role = .Asked } else { come(rules, mut w, who, Entry { what: .Added, by, of: who + 1 }) }
+        }
+        .Answer { by, accept } => {
+            if !(me.role is .Asked) { return .None }
+            if accept { come(rules, mut w, by, Entry { what: .Joined, by }) } else {
+                w.people[by.to_u64()].role = outside(me)
+                w.people[by.to_u64()].no = true
+            }
+        }
+        .Remove { by, who } => {
+            let other = s.people[who.to_u64()]
+            if !leads || by == who { return .None }
+            if other.role is .Asked { w.people[who.to_u64()].role = outside(other) } else if inside(other) { go(rules, mut w, by, who) } else { return .None }
+        }
+        .Leave { by } => {
+            if !inside(me) { return .None }
+            go(rules, mut w, by, by)
+        }
+        .Promote { by, who } => {
+            if !leads || !(s.people[who.to_u64()].role is .Member) { return .None }
+            w.people[who.to_u64()].role = .Admin
+            happen(rules, mut w, Entry { what: .Promoted, by, of: who + 1 })
+        }
+        .Drop { by } => w.people[by.to_u64()].away = true
+        .Return { by } => {
+            let p = me
+            p.away = false
+            p.holds = p.holds | p.mine
+            p.knows = p.knows | texts(s.log, p.mine)
+            w.people[by.to_u64()] = p
+        }
+    }
+    if w.log.len() > rules.most { return .None }
+    for i in 0..w.people.len() { if !w.people[i].away { w.people[i].believes = w.people[i].role } }
+    .Some(w)
+}
+
+/// What the exploration tries: enough for every rule to matter, and no more, because the worlds add up.
+priv fn few_acts() -> Vec<Act> {
+    [
+        .Write { by: ADA }, .Write { by: BEN }, .Edit { by: ADA }, .Add { by: ADA, who: CY }, .Add { by: BEN, who: CY }, .Add { by: BEN, who: ADA },
+        .Answer { by: CY, accept: true }, .Answer { by: ADA, accept: true }, .Answer { by: CY, accept: false }, .Remove { by: ADA, who: BEN }, .Remove { by: ADA, who: CY },
+        .Remove { by: BEN, who: ADA }, .Leave { by: ADA }, .Leave { by: BEN }, .Leave { by: CY }, .Promote { by: ADA, who: BEN },
+        .Drop { by: CY }, .Return { by: CY },
+    ]
+}
+
+/// What the walks try: everything, also what isn't allowed.
+priv fn all_acts() -> Vec<Act> {
+    let out: Vec<Act> = []
+    for by in 0..3u8 {
+        // Written more often, so that there is something to miss.
+        for _ in 0..3 { out.push(.Write { by }) }
+        out.push(.Edit { by })
+        out.push(.Edit { by })
+        out.push(.Answer { by, accept: true })
+        out.push(.Answer { by, accept: true })
+        out.push(.Answer { by, accept: false })
+        out.push(.Leave { by })
+        out.push(.Drop { by })
+        out.push(.Return { by })
+        out.push(.Return { by })
+        for who in 0..3u8 {
+            if who == by { continue }
+            out.push(.Add { by, who })
+            out.push(.Add { by, who })
+            out.push(.Remove { by, who })
+            out.push(.Promote { by, who })
+        }
+    }
+    out
+}
+
+/// Ada has made the group and added Ben.
+priv fn start() -> World {
+    let rules = Rules { bug: .None, most: 2 }
+    let w = World { log: [], people: [Person { role: .Admin, came: 1 }, Person {}, Person {}] }
+    happen(rules, mut w, Entry { what: .Created, by: ADA })
+    step(rules, w, .Add { by: ADA, who: BEN }) ?? w
+}
+
+impl verify.Model<World, Act> for Rules {
+    fn init(_m: Self, mut out: Vec<World>) { out.push(start()) }
+    fn actions(m: Self, s: World, mut out: Vec<Act>) {
+        for a in few_acts() { if step(m, s, a) is .Some(_) { out.push(a) } }
+    }
+    fn step(m: Self, s: World, a: Act) -> Option<World> { step(m, s, a) }
+    fn check(_m: Self, s: World, mut broken: Vec<verify.FailureId>) {
+        let anyone = false
+        let led = false
+        for p in s.people {
+            if inside(p) { anyone = true }
+            if p.role is .Admin { led = true }
+            if (p.holds & ~p.mine) != 0 || (p.knows & ~p.mine) != 0 { broken.push(broke("time", "has something from outside it")) }
+            for i in 0..s.log.len() {
+                let of = s.log[i].of
+                if s.log[i].what is .Edit && (p.knows & bit(i.to_u8() + 1)) != 0 && (p.mine & bit(of)) == 0 { broken.push(broke("edit", "tells of a message from outside their time")) }
+            }
+            if p.away { continue }
+            if p.holds != p.mine { broken.push(broke("time", "misses something")) }
+            if (texts(s.log, p.mine) & ~p.knows) != 0 { broken.push(broke("text", "isn't the newest")) }
+        }
+        if anyone && !led { broken.push(broke("admin", "is missing")) }
+    }
+}
+
+priv fn broke(op: str, what: str) -> verify.FailureId { verify.FailureId.invariant(op, .Custom(what.clone())) }
+
+impl verify.Named<Act> for Rules {
+    fn action_name(_m: Self, a: Act) -> str {
+        match a {
+            .Write { .. } => "write"
+            .Edit { .. } => "edit"
+            .Add { .. } => "add"
+            .Answer { .. } => "answer"
+            .Remove { .. } => "remove"
+            .Leave { .. } => "leave"
+            .Promote { .. } => "promote"
+            .Drop { .. } => "drop"
+            .Return { .. } => "return"
+        }
+    }
+}
+
+test "in a group everyone has all of their own time and nothing else, and someone leads it" {
+    let spec = verify.spec<Rules, World, Act>(Rules { bug: .None, most: 6 })
+    let space = spec.explore(.{ name: "groups" })
+    assert space.states_len() > 1000
+}
+
+priv fn explore_with(bug: Bug) -> verify.Proof<Act> {
+    verify.spec<Rules, World, Act>(Rules { bug, most: 5 }).try_explore(.{ name: "groups" }).verdict
+}
+
+test "the rules for groups catch the bugs they are there for" {
+    verify.assert_all_break([
+        verify.breaks("someone sees what was just before they came", explore_with(.JoinsTooEarly), op: .Some("time")),
+        verify.breaks("an edit shows a text from before", explore_with(.EditTellsAll), op: .Some("edit")),
+        verify.breaks("whoever is removed still hears", explore_with(.OldListOfPeople), op: .Some("time")),
+        verify.breaks("the last admin goes and nobody follows", explore_with(.NoNewAdmin), op: .Some("admin")),
+    ])
+}
+
+/// Three people with a device each, on the real hub and database.
+priv struct Real {
+    /// Their ids come after this one.
+    base: i64
+    conns: Vec<blood_chat.hub.ConnId>
+    /// Of these only what a device knows is used.
+    people: Vec<Person>
+    group: i64
+    asks: u64
+    /// Something came that can't: an event twice, or a text that belongs elsewhere.
+    odd: bool
+}
+
+priv fn user(r: Real, who: u8) -> str { "user${r.base + 1 + who.to_i64()}" }
+
+/// Sends these requests in one turn, and reads all that comes of it.
+priv fn asks(mut r: Real, by: u8, body: str) needs { blood_chat.hub.App } {
+    let sends = blood_chat.hub.App.turn([.Text { conn: r.conns[by.to_u64()], body: body.clone() }])
+    for s in sends {
+        let .Ok(reply) = (try std.json.decode<blood_chat.protocol.Reply>(s.text)) else { continue }
+        for i in 0..r.conns.len() { if s.to.contains(r.conns[i]) { hear(mut r, i, reply) } }
+    }
+}
+
+priv fn hear(mut r: Real, i: u64, reply: blood_chat.protocol.Reply) {
+    match reply {
+        .Event { conversation, event } => if conversation == r.group || event.kind == "created" {
+            r.group = conversation
+            if (r.people[i].holds & bit(event.n.to_u8())) != 0 { r.odd = true }
+            learn(mut r, i, event)
+        }
+        .History { events, .. } => for e in events { learn(mut r, i, e) }
+        .Conversation { id, role, newest, .. } => if id == r.group {
+            r.people[i].believes = if role == "admin" { .Admin } else if role == "member" { .Member } else if role == "left" { .Left } else if role == "invited" { .Asked } else { .Out }
+            if newest is .Some(e) { learn(mut r, i, e) }
+        }
+        // Whoever writes isn't sent their own message again.
+        .Ack { client_id, n, .. } => if client_id.starts_with("t") {
+            r.people[i].holds = r.people[i].holds | bit(n.to_u8())
+            r.people[i].knows = r.people[i].knows | bit(n.to_u8())
+        }
+        _ => {}
+    }
+}
+
+priv fn learn(mut r: Real, i: u64, e: blood_chat.conversations.Event) {
+    r.people[i].holds = r.people[i].holds | bit(e.n.to_u8())
+    if e.body == "" || (e.kind != "message" && e.kind != "edit") { return }
+    let text = (e.edited ?? e.n).to_u8()
+    // Each text says under which number it was stored.
+    if e.body != "t$text" { r.odd = true }
+    r.people[i].knows = r.people[i].knows | bit(text)
+}
+
+priv fn connect(mut r: Real, by: u8) needs { blood_chat.hub.App } {
+    r.asks += 1
+    let conn = blood_chat.hub.ConnId { slot: r.asks, serial: r.asks }
+    r.conns[by.to_u64()] = conn
+    let _ = blood_chat.hub.App.turn([.Opened { conn, owner: r.base + 1 + by.to_i64() }])
+    r.people[by.to_u64()].believes = .Out
+    asks(mut r, by, "{\"type\":\"sync\",\"after\":0}")
+}
+
+/// Three new people who have all written to each other, connected, and the group.
+priv fn real(base: i64) -> Real needs { sql.Db, blood_chat.hub.App } fails { sql.Error } {
+    let nowhere = blood_chat.hub.ConnId { slot: 0, serial: 0 }
+    let r = Real { base, conns: [nowhere, nowhere, nowhere], people: [Person {}, Person {}, Person {}], group: 0, asks: base.to_u64() * 100, odd: false }
+    for i in 0..3u8 {
+        let name = user(r, i)
+        let _ = sql"INSERT INTO users(username, created_at) VALUES($name, 0)".exec()?
+    }
+    for i in 0..3u8 { connect(mut r, i) }
+    for i in 0..3u8 { for k in 0..3u8 { if i != k { asks(mut r, i, "{\"type\":\"send\",\"client_id\":\"hi$k\",\"to\":\"${user(r, k)}\",\"body\":\"hi\"}") } } }
+    asks(mut r, ADA, "{\"type\":\"create\",\"client_id\":\"c\",\"name\":\"Trip\"}")
+    r.people[ADA.to_u64()].believes = .Admin
+    does(mut r, start(), .Add { by: ADA, who: BEN })
+    r
+}
+
+/// Does in the real group what `a` is in the world `w`, allowed or not.
+priv fn does(mut r: Real, w: World, a: Act) needs { blood_chat.hub.App } {
+    r.asks += 1
+    let by = actor(a)
+    let group = r.group
+    let next = w.log.len() + 1
+    let head = "\"client_id\":\"x${r.asks}\",\"conversation\":$group"
+    match a {
+        .Write { .. } => asks(mut r, by, "{\"type\":\"send\",\"client_id\":\"t${r.asks}\",\"conversation\":$group,\"body\":\"t$next\"}")
+        .Edit { .. } => {
+            let n = last_of(w, by)
+            asks(mut r, by, "{\"type\":\"edit\",\"client_id\":\"t${r.asks}\",\"conversation\":$group,\"n\":$n,\"body\":\"t$next\"}")
+        }
+        .Add { who, .. } => asks(mut r, by, "{\"type\":\"add\",$head,\"user\":\"${user(r, who)}\"}")
+        .Remove { who, .. } => asks(mut r, by, "{\"type\":\"remove\",$head,\"user\":\"${user(r, who)}\"}")
+        .Leave { .. } => asks(mut r, by, "{\"type\":\"remove\",$head,\"user\":\"${user(r, by)}\"}")
+        .Promote { who, .. } => asks(mut r, by, "{\"type\":\"promote\",$head,\"user\":\"${user(r, who)}\"}")
+        .Answer { accept, .. } => asks(mut r, by, "{\"type\":\"answer\",\"conversation\":$group,\"accept\":$accept}")
+        .Drop { .. } => { let _ = blood_chat.hub.App.turn([.Closed { conn: r.conns[by.to_u64()] }]) }
+        .Return { .. } => {
+            connect(mut r, by)
+            // Two at a time, until nothing is left before them.
+            let before: i64 = 1000
+            for _ in 0..12 {
+                let sends = blood_chat.hub.App.turn([.Text { conn: r.conns[by.to_u64()], body: "{\"type\":\"history\",\"conversation\":$group,\"before\":$before,\"limit\":2}" }])
+                let first: i64 = 0
+                for s in sends {
+                    if (try std.json.decode<blood_chat.protocol.Reply>(s.text)) is .Ok(reply) && reply is .History { first: f, .. } {
+                        first = f
+                        hear(mut r, by.to_u64(), reply)
+                    }
+                }
+                if first == 0 { break }
+                before = first
+            }
+        }
+    }
+}
+
+/// The events as the database has them.
+priv fn log_of(r: Real) -> Vec<Entry> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<Entry> = []
+    let group = r.group
+    for e in sql"SELECT kind, sender_id, user_id, target_n FROM events WHERE conversation_id = $group ORDER BY n".query_as<Row>()? {
+        let what: What = match e.kind {
+            "message" => .Message
+            "edit" => .Edit
+            "created" => .Created
+            "added" => .Added
+            "joined" => .Joined
+            "left" => .Went
+            "removed" => .Removed
+            _ => .Promoted
+        }
+        out.push(Entry { what, by: (e.sender_id - r.base - 1).to_u8(), of: if e.user_id > 0 { (e.user_id - r.base).to_u8() } else { e.target_n.to_u8() } })
+    }
+    out
+}
+
+@derive(sql.Row)
+priv struct Row {
+    kind: str
+    sender_id: i64
+    user_id: i64
+    target_n: i64
+}
+
+/// Whether the devices of `r` have been told exactly what they have in `w`.
+priv fn agree(r: Real, w: World) -> bool needs { sql.Db } fails { sql.Error } {
+    if r.odd || log_of(r)? != w.log { return false }
+    for i in 0..3 {
+        let a = r.people[i]
+        let b = w.people[i]
+        if a.holds != b.holds || a.knows != b.knows || a.believes != b.believes { return false }
+    }
+    true
+}
+
+test "the real hub and database follow the rules for groups on random walks" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test, std.sys.Random.Live, std.sys.Stdio.Null, blood_chat.chat.Live(1_000_000_000) } {
+        let rules = Rules { bug: .None, most: 14 }
+        let rng = std.rand.seeded(20_261_227)
+        let acts = all_acts()
+        let _ = blood_chat.store.migrate()?
+        for walk in 0..250i64 {
+            let r = real(walk * 3)?
+            let w = start()
+            assert agree(r, w)?
+            let path: Vec<Act> = []
+            let steps: u64 = 0
+            while steps < 30 {
+                let a = acts[rng.below(acts.len())]
+                // Nobody asks for anything without a connection.
+                if w.people[actor(a).to_u64()].away != (a is .Return { .. }) { continue }
+                let next = step(rules, w, a)
+                if w.log.len() >= rules.most { break }
+                // What isn't allowed is tried too, but most steps should lead somewhere.
+                if next is .None && rng.below(5) > 0 { continue }
+                steps += 1
+                path.push(a)
+                does(mut r, w, a)
+                w = next ?? w
+                if !agree(r, w)? {
+                    let _ = dbg(path)
+                    let _ = dbg(log_of(r)?)
+                    let _ = dbg(r.people)
+                    let _ = dbg(w)
+                    assert false
+                }
+            }
+        }
+    }
+}

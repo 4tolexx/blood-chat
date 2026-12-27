@@ -48,6 +48,8 @@ pub enum Event {
     Text { conn: ConnId, body: str }
     /// Nothing sent to this connection from now on can arrive.
     Closed { conn: ConnId }
+    /// Something changed that didn't come from a connection. Both are the application's own numbers.
+    News { about: i64, n: i64 }
 }
 
 /// One text message for each of these connections. Those already gone are skipped.
@@ -102,6 +104,8 @@ pub linear enum Mail {
     CloseOwner { owner: i64, but: u64, code: u16 }
     /// Send this text to every connection of an owner, except those of the group `but`.
     Tell { owner: i64, but: u64, text: str }
+    /// Hand this to the application, as `Event.News`.
+    News { about: i64, n: i64 }
 }
 
 pub fn Mail.adopt(move c: NewConn) -> Mail { .Adopt(move c) }
@@ -112,6 +116,8 @@ pub fn Mail.close_owner(owner: i64, but: u64, code: u16) -> Mail { .CloseOwner {
 
 pub fn Mail.tell(owner: i64, but: u64, move text: str) -> Mail { .Tell { owner, but, text } }
 
+pub fn Mail.news(about: i64, n: i64) -> Mail { .News { about, n } }
+
 /// Disposes of mail nobody will read.
 pub fn Mail.discard(move m: Mail) needs { std.sys.Net } {
     match move m {
@@ -119,6 +125,7 @@ pub fn Mail.discard(move m: Mail) needs { std.sys.Net } {
         .Close { .. } => {}
         .CloseOwner { .. } => {}
         .Tell { .. } => {}
+        .News { .. } => {}
     }
 }
 
@@ -204,6 +211,7 @@ pub fn run(move poller: std.sys.Poller, inbox: std.sync.Channel<Mail>, limits: L
                     .Close { group, code } => close_group(mut t, mut poller, group, code)
                     .CloseOwner { owner, but, code } => close_owner(mut t, mut poller, owner, but, code)
                     .Tell { owner, but, text } => tell_owner(mut t, mut poller, owner, but, text)
+                    .News { about, n } => t.events.push(.News { about, n })
                 }
                 .Err(why) => {
                     if why is .Closed { open = false }

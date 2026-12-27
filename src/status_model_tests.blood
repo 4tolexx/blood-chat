@@ -4,7 +4,7 @@
 /// Ada has written to Ben. Ben has two devices, may read her message and may reply once. Everyone
 /// connects, takes the list and drops out at any moment, and reading the database can fail. Whoever has
 /// the list must believe exactly what is true from then on, but nothing about the other person before
-/// Ben's reply.
+/// Ben's reply. They also share a group, which must not tell either of them anything.
 namespace blood_chat.status_model
 
 priv const ADA: u64 = 0
@@ -214,7 +214,7 @@ priv fn turn(mut r: Real, events: Vec<blood_chat.hub.Event>, db_fails: bool) {
     for _ in work.orders {
         r.replied = true
         let event = blood_chat.conversations.Event { n: 2, kind: "message", by: "ben", at: 0, body: "hi" }
-        batch.done.push(.Stored { conversation: 7, event, fresh: true, met: .Some(if r.read { 1 } else { 0 }), blind: [], circle: .Some(circle.clone()) })
+        batch.done.push(.Stored { conversation: 7, event, fresh: true, met: .Some(if r.read { 1 } else { 0 }), blind: [], circle: .Some(circle.clone()), shown: [] })
     }
     for _ in work.readings {
         r.read = true
@@ -225,11 +225,14 @@ priv fn turn(mut r: Real, events: Vec<blood_chat.hub.Event>, db_fails: bool) {
         let ada = s.user_id == 1
         let read: i64 = if r.read && (r.replied || !ada) { 1 } else { 0 }
         let list: Vec<blood_chat.conversations.Summary> = [blood_chat.conversations.Summary {
-            id: 7, kind: "pair", name: "", role: "member", first: 1, last: 1, read: if ada { 0 } else { read }, hides: 0, unread: 0, newest: .None,
+            id: 7, kind: "pair", name: "", role: "member", first: 1, last: 1, read: if ada { 0 } else { read }, hides: 0, unread: .Some(0), newest: .None,
             members: [
                 blood_chat.conversations.MemberView { user: "ada", role: "member", read: 0, mutual: r.replied && !ada },
                 blood_chat.conversations.MemberView { user: "ben", role: "member", read, mutual: r.replied && ada },
             ],
+        }, blood_chat.conversations.Summary {
+            id: 8, kind: "group", name: "Trip", role: "member", first: 1, last: 2, read: 0, hides: 0, unread: .Some(0), newest: .None,
+            members: [blood_chat.conversations.MemberView { user: "ada", role: "admin", read: 2 }, blood_chat.conversations.MemberView { user: "ben", role: "member", read: 2 }],
         }]
         let page = blood_chat.chat.Page { username: if ada { "ada" } else { "ben" }, wrote: if ada { [2] } else if r.replied { [1] } else { [] }, list }
         r.hub.synced(s, if db_fails { .None } else { .Some(page) }, mut out)
@@ -245,7 +248,7 @@ priv fn hear(mut d: Device, ada: bool, text: str) {
     let .Ok(reply) = (try std.json.decode<blood_chat.protocol.Reply>(text)) else { return }
     match reply {
         .Presence { user, online } => if user == (if ada { "ben" } else { "ada" }) { d.peer_online = online }
-        .Read { by, up_to, .. } => if by == "ben" && up_to == 1 { d.read = true }
+        .Read { conversation, by, up_to } => if conversation == 7 && by == "ben" && up_to == 1 { d.read = true }
         .Conversation { members, .. } => for m in members {
             if m.user == "ben" && m.read == 1 { d.read = true }
             if m.user == (if ada { "ben" } else { "ada" }) && m.online is .Some(online) { d.peer_online = online }

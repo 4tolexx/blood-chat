@@ -6,6 +6,8 @@ pub const VERSION: i64 = 2
 
 pub const MAX_BODY: u64 = 4096
 pub const MAX_CLIENT_ID: u64 = 64
+/// The name of a group, in bytes.
+pub const MAX_NAME: u64 = 128
 /// Events in one page of history, at most and unless a client asks for another number.
 priv const MAX_HISTORY: i64 = 100
 pub const USUAL_HISTORY: i64 = 50
@@ -13,6 +15,7 @@ pub const USUAL_HISTORY: i64 = 50
 pub const BAD_MESSAGE: str = "bad_message"
 pub const BAD_CLIENT_ID: str = "bad_client_id"
 pub const BAD_BODY: str = "bad_body"
+pub const BAD_NAME: str = "bad_name"
 pub const TRY_AGAIN: str = "try_again"
 pub const SLOW_DOWN: str = "slow_down"
 
@@ -28,6 +31,17 @@ pub enum Request {
     Delete { client_id: str, conversation: i64, n: i64 }
     /// Take the message `n` out of your own view.
     Hide { conversation: i64, n: i64 }
+    /// Make a group with this name, and yourself as its admin.
+    Create { client_id: str, name: str }
+    /// Add this person to a group, or ask them to join.
+    Add { client_id: str, conversation: i64, user: str }
+    /// Take this person out of a group, or take back that they were asked. With your own name you leave.
+    Remove { client_id: str, conversation: i64, user: str }
+    /// Make this person an admin.
+    Promote { client_id: str, conversation: i64, user: str }
+    Rename { client_id: str, conversation: i64, name: str }
+    /// Join a group that you are asked to join, or don't.
+    Answer { conversation: i64, accept: bool }
     /// Ask for the conversations that come after the conversation `after` in the list, and for live events.
     Sync { after: i64 }
     /// Ask for events just before the number `before` or just after `after`, or else for the newest.
@@ -53,12 +67,13 @@ pub struct Person {
 @derive(std.Json, Eq, Show)
 @std.Json(tag: "type", rename_all: "snake_case")
 pub enum Reply {
-    /// It is stored under the number `n`.
+    /// It is stored under the number `n`, which is 0 when nothing happened that the others see as an event.
     Ack { client_id: str, conversation: i64, n: i64, created_at: i64 }
     Event { conversation: i64, event: blood_chat.conversations.Event }
     /// Every number from `first` to `last`. Both are 0 when there is nothing.
     History { conversation: i64, first: i64, last: i64, events: Vec<blood_chat.conversations.Event> }
-    /// How a conversation stands.
+    /// How a conversation stands. In the list it comes with `unread` and `newest`, and without them when it begins or
+    /// changes.
     Conversation {
         id: i64
         kind: str
@@ -69,7 +84,16 @@ pub enum Reply {
         read: i64
         hides: i64
         members: Vec<Person>
-        unread: i64
+        /// Who is asked to join, for those who may ask.
+        @std.Json(omit_empty: true)
+        invited: Vec<str>
+        /// By whom you are asked to join, and how many are in it.
+        @std.Json(omit_empty: true)
+        invited_by: str
+        @std.Json(omit_empty: true)
+        size: Option<i64>
+        @std.Json(omit_empty: true)
+        unread: Option<i64>
         @std.Json(omit_empty: true)
         newest: Option<blood_chat.conversations.Event>
     }
@@ -84,7 +108,7 @@ pub enum Reply {
     /// A way into the account changed: its `recovery` key or its `email` address.
     Account { changed: str }
     Pong
-    /// `client_id` names the `send`, `edit` or `delete` that failed, and is left out for anything else.
+    /// `client_id` names the request that failed, if it had one, and is left out for anything else.
     Error { code: str, @std.Json(omit_empty: true) client_id: str }
 }
 
@@ -104,7 +128,11 @@ pub fn parse(text: str) -> Result<Request, Reply> {
             if !is_client_id(client_id) { return .Err(refusal(BAD_CLIENT_ID, "")) }
             if !is_body(body) { return .Err(refusal(BAD_BODY, client_id)) }
         }
-        .Delete { client_id, .. } => if !is_client_id(client_id) { return .Err(refusal(BAD_CLIENT_ID, "")) }
+        .Create { client_id, name } | .Rename { client_id, name, .. } => {
+            if !is_client_id(client_id) { return .Err(refusal(BAD_CLIENT_ID, "")) }
+            if !is_name(name) { return .Err(refusal(BAD_NAME, client_id)) }
+        }
+        .Delete { client_id, .. } | .Add { client_id, .. } | .Remove { client_id, .. } | .Promote { client_id, .. } => if !is_client_id(client_id) { return .Err(refusal(BAD_CLIENT_ID, "")) }
         .Sync { after } => if after < 0 { return .Err(refusal(BAD_MESSAGE, "")) }
         .History { before, after, limit, .. } => {
             let many = limit ?? USUAL_HISTORY
@@ -112,7 +140,7 @@ pub fn parse(text: str) -> Result<Request, Reply> {
                 return .Err(refusal(BAD_MESSAGE, ""))
             }
         }
-        .Hide { .. } | .Typing { .. } | .Read { .. } | .Ping => {}
+        .Hide { .. } | .Answer { .. } | .Typing { .. } | .Read { .. } | .Ping => {}
     }
     .Ok(move req)
 }
@@ -120,6 +148,13 @@ pub fn parse(text: str) -> Result<Request, Reply> {
 priv fn is_client_id(id: str) -> bool { id.len() > 0 && id.len() <= MAX_CLIENT_ID }
 
 priv fn is_body(body: str) -> bool { body.len() > 0 && body.len() <= MAX_BODY }
+
+/// Whether a name can be shown as it is, on one line.
+priv fn is_name(name: str) -> bool {
+    if name.len() == 0 || name.len() > MAX_NAME || name.trim().len() != name.len() { return false }
+    for c in name.chars() { if c < 0x20 || (c >= 0x7F && c < 0xA0) { return false } }
+    true
+}
 
 /// Whether a quote names all of a message, or a part that a message can have.
 priv fn is_part(q: blood_chat.conversations.Quote) -> bool {

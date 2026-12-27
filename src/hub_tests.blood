@@ -4,7 +4,7 @@ priv fn conn(slot: u64) -> blood_chat.hub.ConnId { blood_chat.hub.ConnId { slot,
 
 priv fn pair_with(id: i64, peer: str) -> blood_chat.conversations.Summary {
     blood_chat.conversations.Summary {
-        id, kind: "pair", name: "", role: "member", first: 1, last: 1, read: 0, hides: 0, unread: 0, newest: .None,
+        id, kind: "pair", name: "", role: "member", first: 1, last: 1, read: 0, hides: 0, unread: .Some(0), newest: .None,
         members: [blood_chat.conversations.MemberView { user: peer.clone(), role: "member", read: 0, mutual: true }],
     }
 }
@@ -66,7 +66,7 @@ test "a connection gets one page a turn, whatever it asks for" {
 }
 
 priv fn stored(fresh: bool) -> blood_chat.conversations.Done {
-    .Stored { conversation: 7, event: blood_chat.conversations.Event { n: 1, kind: "message", by: "ada", at: 0, body: "x" }, fresh, met: .None, blind: [], circle: .None }
+    .Stored { conversation: 7, event: blood_chat.conversations.Event { n: 1, kind: "message", by: "ada", at: 0, body: "x" }, fresh, met: .None, blind: [], circle: .None, shown: [] }
 }
 
 test "a full database is logged once, until a message is stored again" {
@@ -120,7 +120,7 @@ test "an edit reaches whoever can't see the message without its text" {
     let h = Hub.new(PAGE_ROWS)
     for id in 1..=3u64 { let _ = arrives(mut h, id, id.to_i64(), "u$id", []) }
     let edit = blood_chat.conversations.Event { n: 5, kind: "edit", by: "u1", at: 9, body: "new", target: .Some(2) }
-    let done: blood_chat.conversations.Done = .Stored { conversation: 7, event: edit, fresh: true, met: .None, blind: [3], circle: .Some(blood_chat.conversations.Circle { pair: false, people: [1, 2, 3] }) }
+    let done: blood_chat.conversations.Done = .Stored { conversation: 7, event: edit, fresh: true, met: .None, blind: [3], circle: .Some(blood_chat.conversations.Circle { pair: false, people: [1, 2, 3] }), shown: [] }
     let out = outcome(mut h, "{\"type\":\"edit\",\"client_id\":\"e\",\"conversation\":7,\"n\":2,\"body\":\"new\"}", done)
     let start = "{\"type\":\"event\",\"conversation\":7,\"event\":{\"n\":5,\"kind\":\"edit\",\"by\":\"u1\",\"at\":9"
     assert out[1] == blood_chat.hub.Send { to: [conn(2)], text: "$start,\"body\":\"new\",\"target\":2}}" }
@@ -137,4 +137,65 @@ test "what I hide is hidden on my other devices, and nobody else hears of it" {
     let news = "{\"type\":\"hidden\",\"conversation\":7,\"n\":2}"
     assert outcome(mut h, request, .Hidden { conversation: 7, n: 2, fresh: true }) == [blood_chat.hub.Send { to: [conn(1), conn(2)], text: news.clone() }]
     assert outcome(mut h, request, .Hidden { conversation: 7, n: 2, fresh: false }) == [blood_chat.hub.Send { to: [conn(1)], text: news }]
+}
+
+priv const GROUP_FRAME: str = "{\"type\":\"conversation\",\"id\":7,\"kind\":\"group\",\"name\":\"Trip\""
+
+priv fn in_group(user_id: i64, role: str, hears: bool) -> blood_chat.conversations.Shown {
+    let how = blood_chat.conversations.Summary { id: 7, kind: "group", name: "Trip", role: role.clone(), first: 1, last: 4, read: 0, hides: 0, members: [], unread: .None, newest: .None }
+    blood_chat.conversations.Shown { user_id, how, hears }
+}
+
+test "a change of a group says first how it now stands, then what happened, and only then that it is done" {
+    let h = Hub.new(PAGE_ROWS)
+    for id in 1..=4u64 { let _ = arrives(mut h, id, id.to_i64(), "u$id", []) }
+    let gone = blood_chat.conversations.Event { n: 5, kind: "removed", by: "u1", at: 9, body: "", user: "u3" }
+    let done: blood_chat.conversations.Done = .Stored {
+        conversation: 7, event: gone, fresh: true, met: .None, blind: [], circle: .Some(blood_chat.conversations.Circle { pair: false, people: [1, 2], since: [1, 2] }),
+        shown: [in_group(1, "admin", true), in_group(2, "member", true), in_group(3, "left", true)],
+    }
+    let request = "{\"type\":\"remove\",\"client_id\":\"r\",\"conversation\":7,\"user\":\"u3x\"}"
+    let out = outcome(mut h, request, done.clone())
+    assert out.len() == 5
+    for i in 0..3u64 { assert out[i].to == [conn(i + 1)] && out[i].text.starts_with("$GROUP_FRAME") }
+    // Whoever is removed hears of it, and so does whoever asked.
+    assert out[3].to == [conn(1), conn(2), conn(3)] && out[3].text.contains("\"kind\":\"removed\"")
+    assert out[4] == blood_chat.hub.Send { to: [conn(1)], text: "{\"type\":\"ack\",\"client_id\":\"r\",\"conversation\":7,\"n\":5,\"created_at\":9}" }
+    // From now on nothing reaches them.
+    let said = h.take([.Text { conn: conn(2), body: "{\"type\":\"typing\",\"conversation\":7}" }]).out
+    assert said.len() == 1 && said[0].to == [conn(1)]
+}
+
+test "an invitation makes no event, and answering one has no ack" {
+    let h = Hub.new(PAGE_ROWS)
+    for id in 1..=3u64 { let _ = arrives(mut h, id, id.to_i64(), "u$id", []) }
+    let done: blood_chat.conversations.Done = .Arranged { conversation: 7, at: 9, shown: [in_group(1, "admin", true), in_group(3, "invited", false)] }
+    let asked = outcome(mut h, "{\"type\":\"add\",\"client_id\":\"a\",\"conversation\":7,\"user\":\"u3x\"}", done)
+    assert asked.len() == 3 && asked[1].to == [conn(3)] && asked[2].text == "{\"type\":\"ack\",\"client_id\":\"a\",\"conversation\":7,\"n\":0,\"created_at\":9}"
+    assert outcome(mut h, "{\"type\":\"answer\",\"conversation\":7,\"accept\":false}", done).len() == 2
+}
+
+test "how far someone has read isn't told to those who came later" {
+    let h = Hub.new(PAGE_ROWS)
+    for id in 1..=3u64 { let _ = arrives(mut h, id, id.to_i64(), "u$id", []) }
+    let work = h.take([.Text { conn: conn(1), body: "{\"type\":\"read\",\"conversation\":7,\"up_to\":4}" }])
+    let circle = blood_chat.conversations.Circle { pair: false, people: [1, 2, 3], since: [1, 4, 5] }
+    let out: Vec<blood_chat.hub.Send> = []
+    h.saved(work, .Some(blood_chat.conversations.Batch { done: [], read: [.Stored { reader: "u1", up_to: 4, fresh: true, shared: true, circle: .Some(circle) }] }), mut out)
+    assert out == [blood_chat.hub.Send { to: [conn(1), conn(2)], text: "{\"type\":\"read\",\"conversation\":7,\"by\":\"u1\",\"up_to\":4}" }]
+}
+
+test "someone whose account is gone gets no more, and the others hear of it without asking" {
+    let h = Hub.new(PAGE_ROWS)
+    for id in 1..=3u64 { let _ = arrives(mut h, id, id.to_i64(), "u$id", []) }
+    let work = h.take([.News { about: 7, n: 5 }])
+    assert work.news.len() == 1 && work.news[0].conversation == 7 && work.news[0].n == 5
+    let left = blood_chat.conversations.Event { n: 5, kind: "left", by: "deleted-1", at: 9, body: "", user: "u2" }
+    let news = blood_chat.conversations.News { event: .Some(left), circle: blood_chat.conversations.Circle { pair: false, people: [2, 3], since: [2, 3] }, shown: [in_group(2, "admin", true), in_group(3, "member", true)] }
+    let out: Vec<blood_chat.hub.Send> = []
+    h.heard(7, .Some(news), mut out)
+    assert out.len() == 3 && out[0].to == [conn(2)] && out[2].to == [conn(2), conn(3)] && out[2].text.contains("\"user\":\"u2\"")
+    // If it can't be read, who is in the group is looked up again when that is needed.
+    h.heard(7, .None, mut out)
+    assert out.len() == 3 && h.take([.Text { conn: conn(2), body: "{\"type\":\"typing\",\"conversation\":7}" }]).typing.len() == 1
 }
