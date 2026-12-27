@@ -5,19 +5,22 @@ pub struct File {
     pub path: str
     priv kind: str
     priv plain: Vec<u8>
+    /// Empty for what is compressed already.
     priv gzipped: Vec<u8>
 }
 
 /// Only our own files may load or run, nothing may put the page in a frame, and text that slipped
 /// through as HTML still couldn't run as a script. `wasm-unsafe-eval` allows WebAssembly and, unlike
 /// `unsafe-eval`, no text that is turned into JavaScript.
-priv const POLICY: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+priv const POLICY: str = "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self'; font-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+
+priv const FONT: str = "font/woff2"
 
 /// Abilities of the browser that the page never asks for, so nothing running in it can either.
 priv const UNUSED: str = "camera=(), microphone=(), geolocation=(), payment=(), usb=(), bluetooth=(), serial=(), hid=(), display-capture=()"
 
-/// Reads every file of the page from `dir`.
-pub fn load(dir: str) -> Vec<File> needs { std.sys.Fs } fails { std.sys.IoError } {
+/// Reads every file of the page from `dir`. `address` is the one people use, or "" if we don't know it.
+pub fn load(dir: str, address: str) -> Vec<File> needs { std.sys.Fs } fails { std.sys.IoError } {
     let read = [
         ("/", "index.html", "text/html; charset=utf-8"),
         ("/style.css", "style.css", "text/css; charset=utf-8"),
@@ -29,33 +32,44 @@ pub fn load(dir: str) -> Vec<File> needs { std.sys.Fs } fails { std.sys.IoError 
         ("/common-passwords.txt", "common-passwords.txt", "text/plain; charset=utf-8"),
         ("/argon2id.wasm", "argon2id.wasm", "application/wasm"),
         ("/icon.svg", "icon.svg", "image/svg+xml"),
+        // Browsers keep these for a year. A changed one needs a new number.
+        ("/display-1.woff2", "display-1.woff2", FONT),
+        ("/text-1.woff2", "text-1.woff2", FONT),
     ]
     let out: Vec<File> = []
     for (path, name, kind) in move read {
-        out.push(File.new(path, kind, std.sys.Fs.read(std.path.join(dir, name))?))
+        let bytes = std.sys.Fs.read(std.path.join(dir, name))?
+        // Other sites need the whole address of a picture.
+        if path == "/" { bytes = std.bytes.of_str(at_address(std.bytes.to_str(bytes) ?? "", address)) }
+        out.push(File.new(path, kind, move bytes))
     }
     out
 }
 
+/// The page with our address where it says `{origin}`.
+pub fn at_address(page: str, address: str) -> str { page.replace("{origin}", address) }
+
 pub fn File.new(path: str, kind: str, move plain: Vec<u8>) -> File {
-    let gzipped = std.compress.gzip.compress_level(plain, 9)
+    let gzipped = if kind == FONT || kind == "image/png" { [] } else { std.compress.gzip.compress_level(plain, 9) }
     File { path: path.clone(), kind: kind.clone(), plain, gzipped }
 }
 
 /// The file, compressed when `accepts`, the request's `Accept-Encoding`, allows it.
 pub fn File.response(f: File, accepts: Option<str>) -> http.Response {
-    let small = takes_gzip(accepts ?? "")
+    let packed = !f.gzipped.is_empty()
+    let small = packed && takes_gzip(accepts ?? "")
     let res = http.Response.bytes(200, if small { f.gzipped.clone() } else { f.plain.clone() })
         .with_content_type(f.kind)
-        .with_header("Vary", "Accept-Encoding")
         .with_header("Content-Security-Policy", POLICY)
         // A window of another site that opened the page can't reach into it.
         .with_header("Cross-Origin-Opener-Policy", "same-origin")
         .with_header("Permissions-Policy", UNUSED)
         .with_header("Referrer-Policy", "no-referrer")
         // Browsers ask again each time, so nobody keeps an old page after an update.
-        .with_header("Cache-Control", "no-cache")
-    if small { res.with_header("Content-Encoding", "gzip") } else { res }
+        .with_header("Cache-Control", if f.kind == FONT { "public, max-age=31536000, immutable" } else { "no-cache" })
+    if !packed { return res }
+    let varied = res.with_header("Vary", "Accept-Encoding")
+    if small { varied.with_header("Content-Encoding", "gzip") } else { varied }
 }
 
 /// Whether an `Accept-Encoding` names gzip, and not with a weight of 0, which refuses it.

@@ -21,3 +21,21 @@ test "gzip is used only when it was offered" {
     for yes in ["gzip", "gzip, deflate, br, zstd", "br;q=1.0, GZIP;q=0.5", "deflate,gzip; q=1"] { assert takes_gzip(yes) }
     for no in ["", "br", "identity", "gzip;q=0", "gzip; q=0.0, br", "xgzip"] { assert !takes_gzip(no) }
 }
+
+test "a font is sent as it is, and kept" {
+    let res = File.new("/text-1.woff2", "font/woff2", [1, 2, 3]).response(.Some("gzip"))
+    assert res.header("Content-Encoding") is .None
+    assert res.header("Vary") is .None
+    assert res.header("Cache-Control") == .Some("public, max-age=31536000, immutable")
+}
+
+test "a picture is sent as it is, and asked for again" {
+    let res = File.new("/share.png", "image/png", [1, 2, 3]).response(.Some("gzip"))
+    assert res.header("Content-Encoding") is .None
+    assert res.header("Cache-Control") == .Some("no-cache")
+}
+
+test "the page knows its own address" {
+    let page = at_address("<meta content=\"{origin}/a\"><meta content=\"{origin}/b\">", "https://chat.example.com")
+    assert page == "<meta content=\"https://chat.example.com/a\"><meta content=\"https://chat.example.com/b\">"
+}

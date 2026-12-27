@@ -1,5 +1,8 @@
 /* Arteries are red and carry blood out; veins are drawn blue and bring it back. Sent messages are
    red and received ones blue, everywhere on the page, and nothing else uses those two colours. */
+/* Wix Madefor, under the license in fonts-license.txt. It has the dotted letters of Igbo and Yoruba. */
+@font-face { font-family: Display; src: url(/display-1.woff2) format("woff2"); font-weight: 400 800; font-display: swap; }
+@font-face { font-family: Text; src: url(/text-1.woff2) format("woff2"); font-weight: 400 800; font-display: swap; }
 :root {
   color-scheme: light dark;
   --artery: #c8102e;
@@ -7,11 +10,15 @@
   --on-vessel: #fff;
   --ground: #e9ecf5;
   --surface: #fff;
+  --field: #f1f3fa;
   --ink: #17193a;
   --quiet: #575c7d;
   --line: #ccd1e3;
   --alarm: #a30d25;
-  font: 1rem/1.45 Seravek, "Gill Sans Nova", Ubuntu, Calibri, "DejaVu Sans", source-sans-pro, sans-serif;
+  --lift: 0 1px 2px rgb(23 25 58 / .06), 0 18px 48px -12px rgb(23 25 58 / .2);
+  --out: cubic-bezier(.2, .8, .3, 1);
+  --titles: Display, Text, system-ui, sans-serif;
+  font: 1rem/1.45 Text, Seravek, "Gill Sans Nova", Ubuntu, Calibri, "DejaVu Sans", source-sans-pro, sans-serif;
 }
 @media (prefers-color-scheme: dark) {
   :root {
@@ -19,10 +26,12 @@
     --vein: #4353bd;
     --ground: #12142c;
     --surface: #1c1f3d;
+    --field: #272b4d;
     --ink: #eceefa;
     --quiet: #a4a9cb;
     --line: #353a63;
     --alarm: #ff8c9b;
+    --lift: 0 1px 2px rgb(0 0 0 / .3), 0 18px 48px -12px rgb(0 0 0 / .6);
   }
 }
 
@@ -34,28 +43,35 @@ body { background: var(--ground); color: var(--ink); }
 .error { color: var(--alarm); }
 .error:empty, .note:empty, .day:empty, #status:empty { display: none; }
 
+h1, h2, h3 { font-family: var(--titles); letter-spacing: -.02em; }
 input, textarea, button { font: inherit; color: inherit; }
 input, textarea {
   width: 100%;
-  padding: .6rem .75rem;
-  background: var(--surface);
-  border: 1px solid var(--quiet);
-  border-radius: 6px;
+  min-height: 2.75rem;
+  padding: .6rem 1rem;
+  background: var(--field);
+  border: 1.5px solid transparent;
+  border-radius: .9rem;
+  transition: border-color .15s, background-color .15s;
 }
+:is(input, textarea):focus { background: var(--surface); border-color: var(--ink); outline: none; }
 ::placeholder { color: var(--quiet); opacity: 1; }
 button {
+  min-height: 2.75rem;
   padding: .6rem 1.1rem;
   background: var(--ink);
   color: var(--ground);
   border: 0;
-  border-radius: 6px;
+  border-radius: .9rem;
   font-weight: 600;
   cursor: pointer;
+  transition: transform .15s var(--out), opacity .15s;
 }
+button:not(:disabled):active { transform: scale(.97); }
+@media (hover: hover) { button:not(:disabled, .plain, .show):hover { opacity: .88; } }
 button:disabled { opacity: .55; cursor: default; }
-button.plain { padding: .25rem 0; background: none; color: inherit; text-decoration: underline; text-underline-offset: .2em; }
+button.plain { min-height: 0; padding: .25rem 0; background: none; color: inherit; text-decoration: underline; text-underline-offset: .2em; }
 :focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
-:is(input, textarea):focus-visible { outline-width: 2px; outline-offset: -1px; }
 
 /* The door */
 #door { min-height: 100%; display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(20rem, 1fr); }

@@ -115,7 +115,7 @@ pub fn main() -> u8 {
             let post = post_from_settings()?
             let logins = logins_from_settings()?
             let signups = switched_on("SIGNUPS", std.sys.Env.var("SIGNUPS"))?
-            let pages = blood_chat.page.load(std.sys.Env.var("WEB") ?? DEFAULT_WEB)?
+            let pages = blood_chat.page.load(std.sys.Env.var("WEB") ?? DEFAULT_WEB, std.sys.Env.var("ORIGIN") ?? "")?
             provide { sql.sqlite.Open(database, database_options()), http.LiteralLookup, http.ClientFetch(NEARBY) } {
                 blood_chat.store.migrate()?
                 serve(port, std.sys.Env.var("ORIGIN"), database, max_mb.to_i64() * 1_000_000, pages, post, logins, signups, blood_chat.hub.Limits { connections: most })?
