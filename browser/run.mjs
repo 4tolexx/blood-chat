@@ -65,6 +65,8 @@ async function stopServer(signal) {
 
 const chrome = spawn(process.env.CHROME ?? "google-chrome", ["--headless=new", "--remote-debugging-port=0", `--user-data-dir=${join(work, "chrome")}`, "--no-first-run", "--disable-gpu", "about:blank"], { stdio: ["ignore", "ignore", "pipe"] });
 process.on("exit", () => chrome.kill());
+// Stopped from outside, it would leave Chrome behind.
+for (const signal of ["SIGINT", "SIGTERM"]) process.on(signal, () => process.exit(1));
 const endpoint = await new Promise((done, fail) => {
   let text = "";
   chrome.stderr.on("data", (d) => { text += d; const m = /ws:\/\/\S+/.exec(text); if (m) done(m[0]); });
@@ -138,11 +140,18 @@ class Tab {
   count(selector) { return this.eval(`document.querySelectorAll(${JSON.stringify(selector)}).length`); }
   visible(selector) { return this.eval(`document.querySelector(${JSON.stringify(selector)})?.checkVisibility() ?? false`); }
   async click(selector) {
-    const e = `document.querySelector(${JSON.stringify(selector)})`;
-    await this.eval(`${e}.scrollIntoView({ block: "nearest" })`);
-    // Chrome decides what lies under the mouse from the last picture it drew, so anything that just moved has to be drawn first.
-    await this.eval("Promise.race([new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))), new Promise((r) => setTimeout(r, 200))])");
-    const at = await this.eval(`(() => { const r = ${e}.getBoundingClientRect(); return { x: r.x + r.width / 2, y: r.y + r.height / 2 }; })()`);
+    // Chrome decides what lies under the mouse from the last picture it drew. So it is scrolled to, and pressed once
+    // it has been drawn where it is: something above it may still have grown.
+    const at = await this.eval(`(async () => {
+      const e = document.querySelector(${JSON.stringify(selector)}), drawn = () => Promise.race([new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))), new Promise((r) => setTimeout(r, 200))]);
+      for (let tries = 0, before; ; tries++) {
+        e.scrollIntoView({ block: "nearest" });
+        const { x, y, width, height } = e.getBoundingClientRect(), at = { x: x + width / 2, y: y + height / 2 };
+        if (tries === 10 || (before?.x === at.x && before.y === at.y)) return at;
+        before = at;
+        await drawn();
+      }
+    })()`);
     for (const type of ["mousePressed", "mouseReleased"]) await this.call("Input.dispatchMouseEvent", { type, ...at, button: "left", clickCount: 1 });
   }
   async type(selector, text) { await this.click(selector); await this.call("Input.insertText", { text }); }
@@ -576,6 +585,34 @@ const accountChecks = [
     assert.deepEqual([await focus(), await t.eval("document.getElementById('self').ariaExpanded")], ["self", "false"]);
     await press("Tab", 9);
     assert.equal(await focus(), "find-name", "Tab goes through what is closed");
+    // Escape works wherever the focus is.
+    await t.click("#self");
+    await t.click("#me");
+    await press("Escape", 27);
+    await shut();
+    assert.equal(await focus(), "self");
+    assert.notEqual(await t.eval("document.getElementById('self').ariaLabel"), await t.text("#settings-open"), "two buttons with one name");
+    await t.eval("document.documentElement.style.fontSize = '200%'");
+    await t.click("#self");
+    await t.fits("the menu with large text");
+    await t.eval("document.documentElement.style.fontSize = ''");
+    await t.click("#people h1");
+    await shut();
+    // Back closes both: they belong to the page that was left.
+    await t.eval("location.hash = 'max'"); await t.eval("location.hash = ''");
+    await t.until("the list", "document.getElementById('people').checkVisibility()");
+    await t.click("#self");
+    await t.eval("history.back()");
+    await t.until("the conversation", "document.getElementById('app').classList.contains('in-talk')");
+    await t.eval("location.hash = ''");
+    await t.until("the list again", "document.getElementById('people').checkVisibility()");
+    assert.ok(!(await open()), "the menu survives Back");
+    await t.menu("settings-open");
+    await t.eval("history.back()");
+    await t.until("the window to close with Back", "!document.getElementById('settings').open");
+    await t.eval("location.hash = ''");
+    await t.eval("document.getElementById('self').focus()");
+    await press("Tab", 9);
     // Going on past its end closes it, too.
     await t.click("#self");
     for (let i = 0; i < 3; i++) await press("Tab", 9);
@@ -609,12 +646,41 @@ const accountChecks = [
     await t.type("#key-password", "not my password");
     await t.click("#change-recovery");
     await t.error("key-error", "isn’t your current password");
+    assert.equal(await t.eval("document.activeElement.id"), "change-recovery", "the focus is lost with the press");
     assert.deepEqual([await said(), await t.visible("#key-error")], [["key-error"], true]);
     await t.part("password");
     await t.type("#new-password", "half of a new");
     await t.click("#settings-close");
     await t.until("nothing to be left in it", "!document.getElementById('settings').open && ![...document.querySelectorAll('#settings input')].some((i) => i.value) && !document.querySelector('#settings [data-part][open]')");
     assert.deepEqual(await said(), []);
+    await t.close();
+  }],
+  ["an answer that comes after the window was closed is told to the same person, and to nobody else", async () => {
+    const t = await Tab.open(await profile());
+    await t.signUp("ona");
+    await t.eval("{ const honest = window.fetch; window.fetch = async (to, how) => { const r = await honest(to, how); if (to === '/password') await new Promise((go) => { window.answer = go; }); return r; }; }");
+    const change = async (old, fresh) => {
+      await t.eval("window.answer = null");
+      await t.menu("settings-open");
+      await t.part("password");
+      await t.type("#old-password", old);
+      await t.type("#new-password", fresh);
+      await t.click("#change-password");
+      await t.until("the answer to be on its way", "window.answer");
+      await t.click("#settings-close");
+    };
+    const said = () => t.eval("[...document.querySelectorAll('#settings :is(.error, [role=status])')].map((e) => e.textContent).join('')");
+    await change(PASSWORD, NEW_PASSWORD);
+    await t.eval("answer()");
+    await t.error("status", "Your password is changed.");
+    assert.equal(await said(), "");
+    await change(NEW_PASSWORD, PASSWORD);
+    await t.menu("logout");
+    await t.until("the door", "!document.getElementById('door').hidden");
+    await t.signUp("pia");
+    await t.eval("answer()");
+    await sleep(200);
+    assert.deepEqual([await said(), await t.text("#status")], ["", ""], "the next person is told");
     await t.close();
   }],
   ["a hint under a new password says what it still lacks, and a common one is refused", async () => {
@@ -655,6 +721,7 @@ const accountChecks = [
     await here.click("#sessions button");
     await here.shot("phone-sessions");
     await here.error("sessions-done", "It is logged out.");
+    assert.equal(await here.eval("document.activeElement.closest('#sessions li')?.querySelector('strong').textContent"), "Chrome on Linux", "the focus is lost with the row");
     const isOut = (t) => t.eval("!document.getElementById('door').hidden");
     await until("one of them out", async () => (await isOut(there)) !== (await isOut(third)));
     await here.click("#end-others");
@@ -1159,6 +1226,18 @@ const chatChecks = [
     await roy.type("#body", "One\nTwo\nThree\nFour");
     await roy.until("the end again", "(() => { const s = document.getElementById('scroll'); return s.scrollHeight - s.scrollTop - s.clientHeight < 2; })()");
     await roy.eval("document.getElementById('body').value = ''; document.getElementById('body').oninput()");
+    // It also does when a keyboard opens after more than one line, or an answer comes, while that still rises.
+    const end = "(() => { const s = document.getElementById('scroll'); return s.scrollHeight - s.scrollTop - s.clientHeight < 2 && !s.getAnimations({ subtree: true }).length; })()";
+    await sleep(100);
+    await roy.enter();
+    await sleep(100);
+    await sam.send("roy", ["An answer at once"]);
+    await roy.until("the answer in sight", `[...document.querySelectorAll('#messages .body')].at(-1).textContent === 'An answer at once' && ${end}`);
+    await roy.say("One more\nin two lines");
+    await sleep(600);
+    await roy.size([390, 440]);
+    await roy.until("the end above the keyboard", end);
+    await roy.size([390, 760]);
     // Further up, nothing moves under the eyes. The field has to have its height again first.
     await sleep(100);
     await roy.eval("document.getElementById('scroll').scrollTop = 400");
@@ -1171,6 +1250,44 @@ const chatChecks = [
     for (const size of SIZES) { await roy.size(size); await roy.fits(`a conversation at ${size}`); await roy.shot(`conversation-${size[0]}`); }
     sam.leave();
     await roy.close();
+  }],
+  ["the beginning of a long conversation stays while new messages arrive", async () => {
+    const vic = await Tab.open(await profile(), { width: 390, height: 760 });
+    await vic.signUp("vic");
+    const wes = await noBrowser("wes");
+    await greet(vic, "wes");
+    await wes.send("vic", Array.from({ length: 260 }, (_, i) => `Note ${i + 1}`));
+    await vic.eval("location.hash = 'wes'");
+    await vic.until("the newest", "[...document.querySelectorAll('#messages .body')].at(-1)?.textContent === 'Note 260'");
+    // Not every browser holds the place by itself.
+    await vic.eval("document.getElementById('scroll').style.overflowAnchor = 'none'; document.getElementById('scroll').scrollTop = 0");
+    const first = () => vic.eval("document.querySelector('#messages .body').textContent");
+    assert.equal(await first(), "Note 61");
+    await sleep(100);
+    for (const body of ["News", "More news"]) {
+      await wes.send("vic", [body]);
+      await vic.until("the news", `[...document.querySelectorAll('#messages .body')].at(-1).textContent === '${body}'`);
+    }
+    assert.deepEqual([await first(), await vic.eval("document.getElementById('scroll').scrollTop")], ["Note 61", 0]);
+    wes.leave();
+    await vic.close();
+  }],
+  ["a press on a conversation counts, also when a message arrives before the finger is lifted", async () => {
+    const xia = await Tab.open(await profile());
+    await xia.signUp("xia");
+    const yan = await noBrowser("yan");
+    await yan.send("xia", ["First"]);
+    await xia.until("the row", "document.querySelector('#talks .last')?.textContent === 'First'");
+    const at = await xia.eval("(() => { const r = document.querySelector('#talks .last').getBoundingClientRect(); return { x: r.x + 10, y: r.y + r.height / 2 }; })()");
+    await xia.eval("new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r)))");
+    const mouse = (type) => xia.call("Input.dispatchMouseEvent", { type, ...at, button: "left", clickCount: 1 });
+    await mouse("mousePressed");
+    await yan.send("xia", ["Second"]);
+    await xia.until("the second", "document.querySelector('#talks .last').textContent === 'Second'");
+    await mouse("mouseReleased");
+    await xia.until("the conversation", "document.getElementById('peer').textContent === 'yan'");
+    yan.leave();
+    await xia.close();
   }],
   ["someone whose last tab closes is shown offline", async () => {
     await ada.click("#talks a[href='#ben']");
@@ -1221,6 +1338,31 @@ const chatChecks = [
     await una.fits("a conversation with a long name");
     await una.shot("long-name");
     for (const person of [talker, wordy]) person.leave();
+    // The widest name there can be, wherever a sentence holds one.
+    const wide = "w".repeat(32), inside = (id) => una.eval(`(() => { const e = document.getElementById("${id}"); return e.scrollWidth <= e.clientWidth; })()`);
+    await una.size([320, 568]);
+    await una.eval("location.hash = ''");
+    await una.type("#find-name", wide);
+    await una.enter();
+    await una.error("find-error", "Nobody here");
+    await una.fits("a name that nobody has");
+    await una.eval("document.getElementById('find').reset()");
+    const quiet = await noBrowser(wide);
+    await una.eval(`location.hash = "${wide}"`);
+    await una.until("the conversation", `document.getElementById("peer").textContent === "${wide}"`);
+    for (let n = 1; n < 7; n++) await una.say(`${n}`);
+    await una.until("the refusal", "document.querySelector('#messages .failed')");
+    assert.ok(await inside("scroll"), "a refused message makes the conversation scroll sideways");
+    await una.shot("refused-wide");
+    quiet.leave();
+    await una.eval("location.hash = ''");
+    // These two are only said on a server with email.
+    for (const [window, id, part] of [["settings", "password-done", "password"], ["link", "link-text"]]) {
+      await una.eval(`document.getElementById("${window}").showModal(); document.getElementById("${id}").textContent = "It belongs to ${wide} now."`);
+      if (part) await una.eval(`document.querySelector("[data-part=${part}]").open = true`);
+      assert.ok(await inside(window), `a wide name makes the window ${window} scroll sideways`);
+      await una.eval(`document.getElementById("${window}").close()`);
+    }
     await una.close();
   }],
   ),
@@ -1731,6 +1873,7 @@ const emailChecks = [
     await dee.eval("location.hash = 'ada'");
     await dee.until("the conversation", "document.getElementById('peer').textContent === 'ada'");
     await dee.say("Written in between");
+    await dee.type("#body", "Half a thought");
     await startServer();
     await dee.until("the question", "document.getElementById('inbox-title').textContent === 'Add your email address'", 20_000);
     assert.ok(!(await dee.visible("#app")) && !(await dee.visible("#inbox-again")));
@@ -1747,9 +1890,40 @@ const emailChecks = [
     await dee.click("#link-close");
     await dee.ready();
     await dee.until("the message", "document.querySelector('#talks .last')?.textContent.includes('Written in between')");
+    await dee.eval("location.hash = 'ada'");
+    await dee.until("the conversation", "document.getElementById('peer').textContent === 'ada'");
+    assert.equal(await dee.eval("document.getElementById('body').value"), "Half a thought");
     await dee.close();
     await ada.ready();
     await ada.until("the message", "[...document.querySelectorAll('#talks .last')].some((e) => e.textContent === 'Written in between')", 35_000);
+  }],
+  ["whoever logs in with a link in someone else's browser sees nothing they were writing", async () => {
+    const confirmed = async (t, name) => {
+      await t.signUp(name, PASSWORD, `${name}@example.org`);
+      await t.eval(`location.hash = "confirm=${await link(`${name}@example.org`, "Confirm", "confirm")}"`);
+      await t.until("the question", `${dialog}.open`);
+      await t.click("#link-go");
+      await t.until("the answer", "document.getElementById('link-text').textContent.includes('now')");
+      await t.click("#link-close");
+      await t.ready();
+    };
+    // The end of a connection can take a while to arrive.
+    const t = await Tab.open(await profile(), { before: "window.WebSocket = class extends WebSocket { set onclose(f) { super.onclose = f && ((e) => setTimeout(f, 3000, e)); } }" }), other = await Tab.open(await profile());
+    await Promise.all([confirmed(t, "fay"), confirmed(other, "gil")]);
+    await t.eval("location.hash = 'ada'");
+    await t.until("the conversation", "document.getElementById('peer').textContent === 'ada'");
+    await t.type("#body", "Only fay may read this");
+    await post("/forgot", { username: "gil" });
+    await t.eval(`location.hash = "reset=${await link("gil@example.org", "new password", "reset")}"`);
+    await t.until("whose it is", "document.getElementById('link-name').value === 'gil' && document.getElementById('link-new').checkVisibility()");
+    await t.type("#link-password", NEW_PASSWORD);
+    await t.click("#link-go");
+    await t.saveKey();
+    await t.until("gil", "document.getElementById('me').textContent === 'gil'");
+    assert.ok(!(await t.eval("document.getElementById('body').value")), "gil reads what fay was writing");
+    await t.eval("location.hash = ''"); await sleep(100); await t.eval("location.hash = 'ada'"); await sleep(100);
+    assert.ok(!(await t.eval("document.getElementById('body').value")), "gil reads what fay was writing");
+    await t.close(); await other.close();
   }],
   ["logging out at the inbox leads back to the door", async () => {
     const t = await Tab.open(await profile());

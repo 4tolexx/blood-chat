@@ -26,8 +26,7 @@ export function begin(next, offered, then) {
 /** Leaves nothing of the account in the page. */
 export function end() {
   chat = null;
-  shut();
-  $("settings").close();
+  close();
   for (const id of ["me", "self", "email-now", "sessions", "places"]) $(id).replaceChildren();
   begun(null);
 }
@@ -45,7 +44,7 @@ $("self").onclick = () => {
 /** Whether something is neither in the menu nor the circle that opens it. */
 const beside = (e) => !$("menu").contains(e.target) && !$("self").contains(e.target);
 for (const event of ["pointerdown", "focusin"]) document.addEventListener(event, (e) => { if (beside(e)) shut(); });
-$("people").addEventListener("keydown", (e) => {
+document.addEventListener("keydown", (e) => {
   if (e.key !== "Escape" || $("menu").hidden) return;
   shut();
   $("self").focus();
@@ -65,6 +64,11 @@ export function open(name) {
   showWays();
   showSessions();
 }
+/** Closes the window and the menu, as when Back leads to another conversation. */
+export function close() {
+  shut();
+  $("settings").close();
+}
 $("settings-open").onclick = () => open();
 $("settings-close").onclick = () => $("settings").close();
 $("settings").onclose = () => {
@@ -83,22 +87,34 @@ $("settings").onclick = (e) => { if (outside && e.target === $("settings")) $("s
 // Opening one part closes another above it, which moves this one.
 for (const part of parts) part.ontoggle = () => { if (part.open) part.scrollIntoView({ block: "nearest" }); };
 
+/** Says how something went: beside its button, or at the top of the page if the window was closed meanwhile. */
+const tell = (id, words) => ($("settings").open ? say(id, words) : notify(words));
+/** For whatever takes a while, because someone else may be logged in by the time it is done. `here` says whether the
+    same person still has the window open. */
+function asking() {
+  const who = chat, here = () => chat === who && $("settings").open;
+  return { here, tell: (id, words) => { if (chat === who) tell(id, words); } };
+}
+/** A button loses the focus while it can't be pressed. */
+const refocus = (button) => { if (document.activeElement === document.body) button.focus(); };
+
 /** What each form does with the current password. Answers what to say. */
 const changes = {
   password: async (old) => {
     await changePassword(chat.me, old, $("new-password").value);
     return "Your password is changed. You are logged out everywhere else.";
   },
-  key: async (old) => ((await changeRecovery(chat.me, old, showRecoveryKey)) ? "Your new recovery key works from now on." : ""),
+  key: async (old, here) => ((await changeRecovery(chat.me, old, async (key, name) => here() && showRecoveryKey(key, name))) ? "Your new recovery key works from now on." : ""),
   email: async (old) => {
     const email = $("new-email").value.trim();
     if (!email) throw new Refused("bad_email");
     await changeEmail(chat.me, old, email);
     return `We sent a link to ${email}. It replaces your address once you open it.`;
   },
-  google: async (old) => {
+  google: async (old, here) => {
     if (!connected) {
       const way = await wayTo("google", chat.me, old);
+      if (!here()) return "";
       begun("google");
       location.assign(way);
       return "";
@@ -111,25 +127,28 @@ const changes = {
 const buttons = Object.keys(changes).map((name) => $(`${name}-form`).querySelector("button:not([type=button])"));
 for (const [name, change] of Object.entries(changes)) $(`${name}-form`).onsubmit = async (e) => {
   e.preventDefault();
+  const { here, tell } = asking();
   $(`${name}-error`).textContent = $(`${name}-done`).textContent = "";
   // One at a time: a change of password while another is under way would leave one of them with the old one.
   for (const b of buttons) b.disabled = true;
   try {
-    const done = await change($(`${name}-form`).querySelector("[autocomplete=current-password]").value);
+    const done = await change($(`${name}-form`).querySelector("[autocomplete=current-password]").value, here);
     if (!done) return;
-    $(`${name}-form`).reset();
-    say(`${name}-done`, done);
+    if (here()) $(`${name}-form`).reset();
+    tell(`${name}-done`, done);
   } catch (e) {
-    say(`${name}-error`, e.code === "wrong_login" ? "That isn’t your current password." : problem(e));
+    tell(`${name}-error`, e.code === "wrong_login" ? "That isn’t your current password." : problem(e));
   } finally {
     for (const b of buttons) b.disabled = false;
+    if (here()) refocus(e.submitter);
   }
 };
 
 $("ask-password").onclick = async () => {
+  const { tell } = asking();
   $("password-error").textContent = $("password-done").textContent = "";
-  try { await askForLink("forgot", chat.me); say("password-done", "A link is on its way to your email address. Open it in this browser."); }
-  catch (e) { say("password-error", problem(e)); }
+  try { await askForLink("forgot", chat.me); tell("password-done", "A link is on its way to your email address. Open it in this browser."); }
+  catch (e) { tell("password-error", problem(e)); }
 };
 
 /** Whether Google can log in to this account. */
@@ -168,17 +187,17 @@ export function reopen() {
 export async function back(stage) {
   await showWays();
   if (stage === "proved") askToDelete(true);
-  else say("google-done", "Google is connected. You can log in with it from now on.");
+  else tell("google-done", "Google is connected. You can log in with it from now on.");
 }
-export const failed = (words) => say(`${from}-error`, words);
+export const failed = (words) => tell(`${from}-error`, words);
 
 /** When a session was used. The server notes that once an hour, so the time of day would promise too much. */
 const dayWords = (at) => (dayOf(at) === dayOf(Date.now()) ? "today" : dayOf(at) === dayOf(Date.now() - 86_400_000) ? "yesterday" : longDate.format(at));
 
 /** Lists where the account is logged in. */
 async function showSessions() {
-  const here = chat, all = await sessions();
-  if (here !== chat) return;
+  const { here } = asking(), all = await sessions();
+  if (!here()) return;
   if (!all) { $("sessions-error").textContent = PROBLEMS.offline; return; }
   $("places").textContent = all.length === 1 ? "Only here" : `${all.length} places`;
   $("sessions").replaceChildren(...all.map((s) => {
@@ -193,12 +212,15 @@ async function showSessions() {
 
 /** Ends sessions, and shows what is left. */
 async function atSessions(work, words) {
-  const pressed = $("sessions").parentElement.querySelectorAll("button");
+  const { here, tell } = asking(), pressed = $("sessions").parentElement.querySelectorAll("button");
   $("sessions-error").textContent = $("sessions-done").textContent = "";
   for (const b of pressed) b.disabled = true;
-  try { await work(); await showSessions(); say("sessions-done", words); }
-  catch (e) { say("sessions-error", problem(e)); }
-  finally { for (const b of pressed) b.disabled = false; }
+  try { await work(); await showSessions(); tell("sessions-done", words); }
+  catch (e) { tell("sessions-error", problem(e)); }
+  finally {
+    for (const b of pressed) b.disabled = false;
+    if (here()) refocus($("sessions").querySelector("button") ?? partOf("sessions").querySelector("summary"));
+  }
 }
 $("end-others").onclick = () => atSessions(endOtherSessions, "You are logged out everywhere else.");
 
@@ -225,25 +247,24 @@ function keepAccount() {
 $("delete-cancel").onclick = () => { keepAccount(); $("delete-start").focus(); };
 $("delete-start").onclick = async () => {
   if (!$("password-form").hidden) return askToDelete(false);
+  const { here, tell } = asking();
   $("delete-start").disabled = true;
   $("delete-error").textContent = $("delete-done").textContent = "";
-  try { const way = await wayToProve("google"); begun("delete"); location.assign(way); } catch (e) { $("delete-error").textContent = problem(e); } finally { $("delete-start").disabled = false; }
+  try { const way = await wayToProve("google"); if (here()) { begun("delete"); location.assign(way); } } catch (e) { tell("delete-error", problem(e)); } finally { $("delete-start").disabled = false; }
 };
 $("delete").onsubmit = async (e) => {
   e.preventDefault();
-  const leaving = chat, proved = $("delete-password").disabled;
+  const leaving = chat, proved = $("delete-password").disabled, { here, tell } = asking();
   $("delete-now").disabled = true;
   $("delete-error").textContent = "";
   try {
     const email = await deleteAccount(leaving.me, proved ? null : $("delete-password").value);
     if (!email) return await deleted(leaving);
-    keepAccount();
-    $("delete-done").textContent = `We sent a link to ${email}. Open it within 30 minutes to delete your account. No email? Check the spam folder.`;
-    $("delete-done").scrollIntoView({ block: "nearest" });
+    if (here()) keepAccount();
+    tell("delete-done", `We sent a link to ${email}. Open it within 30 minutes to delete your account. No email? Check the spam folder.`);
   } catch (e) {
-    $("delete-error").textContent = e.code === "wrong_login" ? "That isn’t your current password." : e.code === "bad_visit" ? "That took too long. Begin again." : problem(e);
     if (e.code === "bad_visit") { $("delete").hidden = true; $("delete-start").hidden = false; }
-    $("delete-error").scrollIntoView({ block: "nearest" });
+    tell("delete-error", e.code === "wrong_login" ? "That isn’t your current password." : e.code === "bad_visit" ? "That took too long. Begin again." : problem(e));
   } finally { $("delete-now").disabled = false; }
 };
 

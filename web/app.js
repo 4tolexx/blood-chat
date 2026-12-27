@@ -88,6 +88,8 @@ function enter(user) {
   chat?.stop();
   $("password").value = $("recovery-key").value = $("email").value = "";
   $("account-error").textContent = $("account-done").textContent = "";
+  // With a link, someone else can come in where a person is still logged in.
+  if ((chat?.me ?? confirming ?? user.username) !== user.username) { talk.end(); settings.end(); }
   if (user.must_confirm) return askToConfirm(user.username);
   confirming = null;
   $("inbox").reset();
@@ -416,6 +418,7 @@ $("link-close").onclick = () => $("link").close();
 $("link").onclose = () => $("follow").reset();
 
 addEventListener("hashchange", () => {
+  settings.close();
   const link = takeLink();
   // A link stays in front of the form, also after Back.
   if ($("link").open && !chat && !location.hash) history.replaceState(null, "", FORM);

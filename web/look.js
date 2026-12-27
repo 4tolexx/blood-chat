@@ -8,6 +8,13 @@ export function el(tag, props, ...children) {
   return node;
 }
 
+/** Makes `nodes` the children of a list, and touches only what isn't in its place yet. */
+export function arrange(list, nodes) {
+  const wanted = new Set(nodes);
+  for (const old of [...list.children]) if (!wanted.has(old)) old.remove();
+  nodes.forEach((node, i) => { if (list.children[i] !== node) list.insertBefore(node, list.children[i] ?? null); });
+}
+
 const NS = "http://www.w3.org/2000/svg";
 function shape(tag, attributes, parent) {
   const node = document.createElementNS(NS, tag);

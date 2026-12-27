@@ -39,6 +39,8 @@
 [hidden] { display: none !important; }
 html, body { height: 100%; }
 body { background: var(--ground); color: var(--ink); }
+/* A name can have 32 letters, and an address many more. */
+p, .note { overflow-wrap: anywhere; }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .icon { flex: none; width: 1.25rem; height: 1.25rem; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .error { color: var(--alarm); }
@@ -223,8 +225,8 @@ details > div > button { justify-self: start; }
 #people h1 { font-size: 1.6rem; font-weight: 800; letter-spacing: -.035em; }
 #self { min-height: 0; padding: 0; background: none; border-radius: 50%; }
 #self .face { width: 2.75rem; height: 2.75rem; }
-#menu { position: absolute; right: .4rem; top: calc(100% - .4rem); z-index: 2; width: 14rem; padding: .4rem; border-radius: 1.1rem; background: var(--surface); box-shadow: var(--lift); }
-#menu p { padding: .5rem .75rem .6rem; color: var(--quiet); font-size: .9rem; overflow-wrap: anywhere; }
+#menu { position: absolute; right: .4rem; top: calc(100% - .4rem); z-index: 2; width: 14rem; max-width: calc(100% - .8rem); padding: .4rem; border-radius: 1.1rem; background: var(--surface); box-shadow: var(--lift); }
+#menu p { padding: .5rem .75rem .6rem; color: var(--quiet); font-size: .9rem; }
 #me { color: var(--ink); font-weight: 600; }
 #menu button { display: flex; align-items: center; gap: .75rem; width: 100%; padding: .6rem .75rem; border-radius: .8rem; background: none; color: inherit; text-align: left; }
 @media (hover: hover) { #menu button:hover { opacity: 1; background: var(--field); } }
@@ -242,6 +244,8 @@ details > div > button { justify-self: start; }
 #talks a { grid-template-columns: auto minmax(0, 1fr) auto; }
 #write-to { grid-template-columns: auto minmax(0, 1fr); width: 100%; margin-top: 2px; }
 #talks .face { grid-row: 1 / span 2; }
+/* What is in the link is drawn again and again, and a press has to begin and end on the same thing. */
+#talks a * { pointer-events: none; }
 @media (hover: hover) { #talks a:not([aria-current]):hover, #write-to:hover { background: color-mix(in srgb, var(--surface) 55%, transparent); } }
 #talks a[aria-current] { --behind: var(--surface); background: var(--surface); }
 #talks strong, #write-to .name, .last { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -269,10 +273,11 @@ details > div > button { justify-self: start; }
 #scroll > * { flex: none; }
 #earlier { margin: 0 auto 1rem; }
 #messages li:first-child .day { margin-top: 0; }
-#empty { margin: auto; color: var(--quiet); text-align: center; overflow-wrap: anywhere; }
+#empty { margin: auto; color: var(--quiet); text-align: center; }
 #empty:not([hidden]) ~ #messages { margin: 0; }
 
-#messages { margin-top: auto; padding: 0; list-style: none; }
+/* What rises into its place would make the conversation longer for that moment, so it is cut off below. */
+#messages { margin-top: auto; padding: 0; list-style: none; overflow-y: clip; }
 #messages li { display: grid; margin-top: 3px; }
 #messages li.starts { margin-top: .9rem; }
 #messages p, #writing {
@@ -284,7 +289,7 @@ details > div > button { justify-self: start; }
   color: var(--on-vessel);
   transition: background-color .35s ease-out, color .35s ease-out;
 }
-.body { white-space: pre-wrap; overflow-wrap: anywhere; }
+.body { white-space: pre-wrap; }
 .out { --vessel: var(--artery); justify-items: end; }
 .in, #writing { --vessel: var(--vein); justify-items: start; }
 /* A run of messages by one person is one vessel along its side: round at its ends, square where it goes on. */

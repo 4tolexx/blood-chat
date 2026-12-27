@@ -1,7 +1,7 @@
 // The list of conversations and the one that is open: draws what `Chat` knows, and passes on what the person writes.
 // Text from people only ever goes in through `textContent`.
 import { isPerson } from "/account.js";
-import { clock, dayOf, el, face, fly, icon, isGone, longDay, move, nameFor, rise, settle, shortTime, slide, vessels } from "/look.js";
+import { arrange, clock, dayOf, el, face, fly, icon, isGone, longDay, move, nameFor, rise, settle, shortTime, slide, vessels } from "/look.js";
 import { problem } from "/words.js";
 
 const $ = (id) => document.getElementById(id);
@@ -26,7 +26,10 @@ export function begin(next) {
 }
 
 /** Stops showing them, but keeps what was being written: the same person will go on. */
-export function pause() { chat = open = null; }
+export function pause() {
+  if (open) drafts.set(open, $("body").value);
+  chat = open = null;
+}
 
 /** Leaves nothing of them in the page. */
 export function end() {
@@ -34,6 +37,7 @@ export function end() {
   notice = "";
   drafts.clear();
   found.clear();
+  rows.clear();
   $("find").reset();
   $("find-error").textContent = "";
   for (const id of ["messages", "talks", "write-to", "peer", "peer-face", "peer-status"]) $(id).replaceChildren();
@@ -201,27 +205,33 @@ function draw() {
   drawMessages();
 }
 
+/** The link of each conversation. It stays the same one, or a press on it would be lost when something new arrives. */
+const rows = new Map();
 function drawTalks() {
   const when = (peer) => chat.talks.get(peer).at(-1)?.at ?? 0;
   const peers = [...chat.talks.keys()].filter((p) => chat.talks.get(p).length).sort((a, b) => when(b) - when(a));
   const wanted = plain($("find-name").value), like = peers.filter((p) => plain(nameFor(p)).includes(wanted));
   const unread = peers.reduce((sum, peer) => sum + chat.unread(peer), 0);
-  const focused = document.activeElement?.closest("#talks a")?.hash;
-  $("talks").replaceChildren(...like.map((peer) => {
+  const focused = document.activeElement?.closest("#talks a");
+  arrange($("talks"), like.map((peer) => {
     const last = chat.talks.get(peer).at(-1);
     const n = chat.unread(peer), online = chat.online.get(peer) ?? false;
     const name = el("strong", { className: "name" }, nameFor(peer));
     if (online) name.append(el("span", { className: "online" }, el("span", { className: "sr" }, " (online)")));
-    const link = el("a", { href: `#${peer}`, className: n ? "new" : "" },
+    if (!rows.has(peer)) rows.set(peer, el("a", { href: `#${peer}` }));
+    const link = rows.get(peer);
+    link.className = n ? "new" : "";
+    link.ariaCurrent = peer === open ? "page" : null;
+    link.replaceChildren(
       face(peer, online),
       name,
       el("time", {}, shortTime(last.at)),
       el("span", { className: "last" }, chat.typing.has(peer) ? "Writing…" : (last.mine ? "You: " : "") + last.body));
     if (n) link.append(el("span", { className: "count", ariaLabel: `${n} unread` }, String(n)));
-    if (peer === open) link.setAttribute("aria-current", "page");
-    return el("li", {}, link);
+    return link.parentElement ?? el("li", {}, link);
   }));
-  if (focused) $("talks").querySelector(`a[href="${focused}"]`)?.focus();
+  // Moved to another place, it loses the focus.
+  focused?.focus();
   const someone = isName(wanted) && !peers.includes(wanted) && wanted !== missing;
   $("write-to").hidden = !someone;
   if (someone) $("write-to").replaceChildren(el("span", { className: "face grey", ariaHidden: "true" }, icon("pen")), el("span", { className: "name" }, `Write to ${wanted}`));
@@ -230,15 +240,17 @@ function drawTalks() {
   document.title = unread ? `(${unread}) Blood chat` : "Blood chat";
 }
 
-/** What the last drawing showed: whose conversation, whether its history was complete, and its last message. */
+/** What the last drawing showed: whose conversation, whether its history was complete, how many messages there were, and the last one. */
 let drawn = null;
 function drawMessages() {
   if (!open) return;
   $("peer-face").replaceChildren(face(open, chat.online.get(open)));
   $("peer-status").textContent = chat.typing.has(open) ? "Writing…" : chat.online.has(open) ? (chat.online.get(open) ? "Online" : "Offline") : "";
   const all = chat.talks.get(open) ?? [];
-  const list = all.slice(-shown);
   const stay = atEnd();
+  // For whoever reads further up, what is new comes below, and takes nothing away above.
+  if (!stay && drawn?.peer === open) shown += all.length - drawn.count;
+  const list = all.slice(-shown);
   $("earlier").hidden = all.length <= shown;
   $("empty").hidden = all.length > 0 || !chat.live;
   $("empty").textContent = isGone(open) ? "Nothing here." : `Nothing here yet. Write the first message to ${open}.`;
@@ -247,8 +259,7 @@ function drawMessages() {
   const upTo = chat.readByPeer.get(open) ?? 0, read = all.findLast((m) => m.mine && m.id <= upTo);
   // Only news moves: what comes after the last message, while the history before it was complete.
   const news = drawn?.peer === open && drawn.live && chat.live ? list.slice(list.indexOf(drawn.last) + 1).filter((m) => !m.el) : [];
-  const wanted = new Set(list.map((m) => (m.el ??= bubble(m))));
-  for (const old of [...$("messages").children]) if (!wanted.has(old)) old.remove();
+  arrange($("messages"), list.map((m) => (m.el ??= bubble(m))));
   list.forEach((m, i) => {
     const before = list[i - 1], after = list[i + 1];
     const starts = !sameRun(before, m), ends = !sameRun(m, after);
@@ -257,12 +268,11 @@ function drawMessages() {
     m.el.querySelector(".day").textContent = newDay ? longDay(m.at) : "";
     m.el.querySelector(".sr").textContent = starts ? (m.mine ? "You: " : `${nameFor(open)}: `) : "";
     drawNote(m, ends || m === read, m.id <= upTo);
-    if ($("messages").children[i] !== m.el) $("messages").insertBefore(m.el, $("messages").children[i] ?? null);
   });
   $("writing").hidden = !chat.typing.has(open);
   if (stay) toEnd();
   for (const m of news) move(m.el.querySelector("p"), ...(m.mine && !m.id ? rise($("composer").getBoundingClientRect().top - m.el.getBoundingClientRect().top) : slide(m.mine)));
-  drawn = { peer: open, live: chat.live, last: list.at(-1) };
+  drawn = { peer: open, live: chat.live, count: all.length, last: list.at(-1) };
 }
 
 function bubble(m) {
