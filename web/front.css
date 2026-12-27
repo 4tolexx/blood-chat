@@ -1,0 +1,65 @@
+/* Without a login: the front page, and the form on the same lines. */
+.wrap { width: min(100% - 3rem, 74rem); margin-inline: auto; }
+.go { stroke: var(--artery); }
+.come { stroke: var(--vein); }
+.artery { stop-color: var(--artery); }
+.vein { stop-color: var(--vein); }
+
+#top { position: relative; display: flex; justify-content: space-between; align-items: center; gap: 1rem; min-height: 5rem; }
+#home { display: flex; align-items: center; gap: .6rem; padding: 0; background: none; color: inherit; font: 800 1.3rem/1 var(--titles); letter-spacing: -.02em; }
+#home:disabled { opacity: 1; }
+#home svg { width: 2rem; height: 2rem; fill: none; stroke-width: 7; stroke-linecap: round; }
+
+#hero { position: relative; min-height: 100%; }
+#loop { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; view-transition-name: vessels; }
+.vessel { fill: none; stroke-width: 10; }
+.bend { stroke: url(#turn); }
+.stage { position: relative; display: flex; flex-direction: column; justify-content: center; min-height: min(46rem, 100vh - 5rem); padding-bottom: 2.5rem; }
+.form .stage { min-height: calc(100vh - 5rem); }
+.stage h1 { font-size: clamp(2.6rem, 5.2vw, 4.6rem); font-weight: 800; line-height: 1; letter-spacing: -.045em; }
+.stage h1 span { display: block; }
+#lead { max-width: 29rem; margin: 1.1rem 0 1.6rem; font-size: 1.15rem; color: var(--quiet); }
+#box { width: min(100%, 27rem); view-transition-name: panel; }
+#demo { margin-top: .9rem; color: var(--quiet); font-size: .9rem; }
+#door:not(.form) #entry, .form :is(#try, #lead, #demo, #login-open, .stage h1) { display: none; }
+
+.card { background: var(--surface); border-radius: 1.6rem; box-shadow: var(--lift); overflow: hidden; }
+.who { display: flex; align-items: center; gap: .8rem; padding: .9rem 1.1rem; border-bottom: 1px solid var(--line); }
+.who p { color: var(--quiet); font-size: .875rem; line-height: 1.3; }
+.who .name { color: inherit; font: 700 1.1rem/1.25 var(--titles); letter-spacing: -.02em; }
+/* A person: a circle with their initial. The green dot says that they are online. */
+.face { position: relative; flex: none; display: grid; place-items: center; width: 2.9rem; height: 2.9rem; border-radius: 50%; background: #f6d9a6; color: #5b3a00; font: 700 1.15rem/1 var(--titles); }
+.online-now::after { content: ""; position: absolute; right: 1px; bottom: 1px; width: 12px; height: 12px; border-radius: 50%; background: #1f9d61; box-shadow: 0 0 0 2.5px var(--surface); }
+#talk0 { height: 11.5rem; padding: .35rem 1.1rem 1rem; list-style: none; }
+
+/* A field to write in, with its button inside. The button is red, because what you send is red. */
+.write { display: flex; margin: 0 .8rem .8rem; background: var(--field); border: 1.5px solid transparent; border-radius: 1.6rem; transition: border-color .15s, background-color .15s; }
+.write:focus-within { border-color: var(--ink); background: var(--surface); }
+.write input { flex: 1; min-width: 0; padding: .6rem .25rem .6rem 1.2rem; background: none; border: 0; }
+button.send { flex: none; display: grid; place-items: center; width: 2.75rem; padding: 0; margin: .15rem; border-radius: 50%; background: var(--artery); color: var(--on-vessel); overflow: hidden; }
+button.send:disabled { opacity: 1; background: none; color: var(--quiet); }
+.send .icon { width: 1.6rem; height: 1.6rem; fill: currentColor; stroke-width: 1.4; }
+
+/* The form */
+#entry { padding: 1.9rem; }
+#entry h2 { font-size: 2rem; font-weight: 800; letter-spacing: -.035em; line-height: 1.1; }
+#entry-title { margin-bottom: 1.4rem; }
+#password-part { position: relative; }
+#password-part label { display: block; }
+#forgot-way { position: absolute; top: -.25rem; right: 0; }
+#or { display: flex; align-items: center; gap: .9rem; margin: 1rem 0; color: var(--quiet); font-size: .9rem; }
+#or::before, #or::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+
+@media (max-width: 56rem) {
+  .wrap { width: calc(100% - 2rem); }
+  .stage, .form .stage { min-height: 0; justify-content: flex-start; padding: 1.25rem 0 16rem; }
+  #box { width: 100%; }
+  .form #box { width: min(100%, 30rem); margin-inline: auto; }
+  #demo { position: absolute; bottom: 1rem; }
+}
+@media (max-width: 24rem) { #entry { padding: 1.4rem 1.2rem; } }
+
+/* Only the card and the lines move. The rest stays out of it, or nothing could be pressed meanwhile. */
+:root { view-transition-name: none; }
+::view-transition { pointer-events: none; }
+::view-transition-group(panel), ::view-transition-group(vessels) { animation-duration: .45s; animation-timing-function: var(--out); }

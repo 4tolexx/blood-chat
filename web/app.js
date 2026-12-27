@@ -2,6 +2,7 @@
 // Text from people only ever goes in through `textContent`.
 import { Chat } from "/chat.js";
 import { BadServer, forget, prepare, tidy } from "/keys.js";
+import { show as turnTo } from "/front.js";
 import { MIN_PASSWORD, lengthOf, prepareList, problemWith } from "/passwords.js";
 import { Refused, addresses, arrive, askForLink, changeEmail, changePassword, changeRecovery, checkReset, confirmAgain, confirmEmail, deleteAccount, deleteByLink, disconnect, endOtherSessions, endSession, isPerson, logIn, offers, openDevice, recover, reset, sessions, signUp, signUpFrom, wayTo, wayToProve } from "/account.js";
 
@@ -21,6 +22,8 @@ let doing = "login";
 let mails = false;
 /** The other services to log in with that this server offers. */
 let logins = [];
+/** Whether new people can sign up here. */
+let signups = true;
 /** What Google said about someone new: their address, and whether it needs no link. */
 let comer = null;
 /** Who is logged in but has to confirm an email address before anything else. */
@@ -31,6 +34,7 @@ const drafts = new Map();
 /** Names that the server says someone has. */
 const found = new Set();
 
+const CLOSED = "Blood chat isn’t open to new people yet.";
 const WORDS = "A few unrelated words are easy to remember.";
 const PROBLEMS = {
   wrong_login: "That username and password don’t match.",
@@ -51,6 +55,7 @@ const PROBLEMS = {
   connected_already: "That Google account already belongs to another account here, or yours has another one.",
   too_many_emails: "You have asked for too many links. Try again in an hour.",
   bad_link: "This link no longer works. Links work once and for 30 minutes, so ask for a new one.",
+  signups_closed: CLOSED,
   no_email: "This server doesn’t send email.",
   offline: "Can’t reach the server. Check your connection and try again.",
 };
@@ -65,6 +70,33 @@ function problem(e) {
 
 // Accounts.
 
+/** The address of the form. No username has a hyphen, so it can't be a conversation. */
+const FORM = "#log-in";
+
+/** Shows the form to log in with. Whoever only visits doesn't load what it needs. */
+async function openForm() {
+  // So that nobody waits for it after typing a password. If it fails now, it is tried again then.
+  prepare().catch(() => {});
+  prepareList().catch(() => {});
+  await turnTo("form");
+  if (!$("link").open && !confirming) $("username").focus();
+}
+
+/** While nobody is logged in, the address says what to show: the front page, or with anything after its # the form. */
+function followAddress() {
+  if (chat) openFromAddress();
+  else if (!confirming) location.hash ? openForm() : turnTo("front");
+}
+$("login-open").onclick = () => {
+  if (doing !== "login") setDoing("login");
+  history.pushState(null, "", FORM);
+  followAddress();
+};
+$("home").onclick = () => {
+  if (location.hash) history.pushState(null, "", location.pathname);
+  followAddress();
+};
+
 /** `unsent` counts the messages that a session ended too early for. */
 function showDoor(unsent = 0) {
   const name = chat?.me ?? confirming;
@@ -76,7 +108,7 @@ function showDoor(unsent = 0) {
   found.clear();
   $("find").reset();
   $("find-error").textContent = "";
-  history.replaceState(null, "", location.pathname);
+  history.replaceState(null, "", location.pathname + FORM);
   document.title = "Blood chat";
   $("messages").replaceChildren();
   $("talks").replaceChildren();
@@ -85,8 +117,8 @@ function showDoor(unsent = 0) {
   $("recovery").close();
   $("sessions").replaceChildren();
   $("app").hidden = true;
-  $("door").hidden = false;
   $("door").classList.remove("confirming");
+  $("home").disabled = false;
   $("inbox").reset();
   $("inbox-text").textContent = "";
   if (name) {
@@ -94,11 +126,8 @@ function showDoor(unsent = 0) {
     $("account").reset();
     setDoing("login");
   }
-  // So that nobody waits for it after typing a password. If it fails now, it is tried again then.
-  prepare().catch(() => {});
-  prepareList().catch(() => {});
   $("account-error").textContent = unsent ? `You were logged out before ${unsent === 1 ? "a message was" : `${unsent} messages were`} sent. Log in as ${name} in this tab to send ${unsent === 1 ? "it" : "them"}.` : "";
-  if (!$("link").open) $("username").focus();
+  openForm();
 }
 
 function enter(user) {
@@ -109,6 +138,7 @@ function enter(user) {
   if (user.must_confirm) return askToConfirm(user.username);
   confirming = null;
   $("inbox").reset();
+  if (location.hash === FORM) history.replaceState(null, "", location.pathname);
   $("door").hidden = true;
   $("app").hidden = false;
   $("me").textContent = user.username;
@@ -123,8 +153,10 @@ function askToConfirm(name) {
   confirming = name;
   chat = open = null;
   $("app").hidden = true;
-  $("door").hidden = false;
   $("door").classList.add("confirming");
+  // The front page is for visitors.
+  $("home").disabled = true;
+  turnTo("form");
   $("inbox-error").textContent = $("inbox-done").textContent = "";
   showAsked().then(() => { if (confirming && !$("link").open) $("inbox-title").focus(); });
 }
@@ -205,7 +237,9 @@ const asksAddress = () => mails && (doing === "register" || (doing === "join" &&
 /** Lets people see the password they type. It is covered again when the form is sent or cleared. */
 for (const input of document.querySelectorAll("input[type=password]")) {
   const label = input.labels[0], show = el("button", { type: "button", className: "show", id: `${input.id}-show` });
-  const set = (shown) => { input.type = shown ? "text" : "password"; show.textContent = shown ? "Hide" : "Show"; };
+  const word = el("span", { className: "sr" });
+  const set = (shown) => { input.type = shown ? "text" : "password"; word.textContent = shown ? "Hide" : "Show"; show.classList.toggle("seen", shown); };
+  show.append(word, $("eye").content.cloneNode(true));
   // A browser may send what is in a text field to a service that checks its spelling.
   input.spellcheck = false;
   input.autocapitalize = "none";
@@ -225,9 +259,11 @@ function setDoing(what) {
   doing = what;
   const login = what === "login", recovering = what === "recover", mail = what === "mail", join = what === "join";
   if (!join) comer = null;
+  $("entry-title").textContent = { login: "Welcome back", register: "Create your account", recover: "Get back into your account", mail: "Get back into your account", join: "Choose your username" }[what];
   $("enter").textContent = { login: "Log in", register: "Create account", recover: "Set new password", mail: "Send me a link", join: "Create account" }[what];
-  $("question").textContent = { login: "New here?", register: "Already have an account?", recover: "Remembered it?", mail: "Remembered it?", join: "Changed your mind?" }[what];
+  $("question").textContent = { login: signups ? "New here?" : `New here? ${CLOSED}`, register: "Already have an account?", recover: "Remembered it?", mail: "Remembered it?", join: "Changed your mind?" }[what];
   $("switch").textContent = login ? "Create an account" : "Log in";
+  $("switch").hidden = login && !signups;
   // A recovery key needs the username, because it can't tell whose it is.
   $("username-label").textContent = mails && (login || mail) ? "Username or email" : "Username";
   $("username").maxLength = mails && (login || mail) ? 254 : 32;
@@ -245,7 +281,7 @@ function setDoing(what) {
   for (const e of document.querySelectorAll(".joining")) e.hidden = !asksAddress();
   $("recovery-key").required = recovering;
   $("email").required = asksAddress();
-  $("google").hidden = !logins.includes("google") || !(login || what === "register");
+  $("or").hidden = $("google").hidden = !logins.includes("google") || !(login || what === "register");
   $("forgot-way").hidden = !login;
   $("mail-way").hidden = !recovering || !mails;
   $("key-way").hidden = !mail;
@@ -339,7 +375,7 @@ async function sendLink(what) {
 function takeLink() {
   const found = /^#(confirm|reset|device|delete|visit)=(.*)$/.exec(location.hash);
   if (!found) return null;
-  history.replaceState(null, "", open ? `#${open}` : location.pathname);
+  history.replaceState(null, "", open ? `#${open}` : location.pathname + (chat || confirming ? "" : FORM));
   return { what: found[1], token: found[2] };
 }
 
@@ -689,8 +725,8 @@ async function leaveIfNobody(name) {
 
 addEventListener("hashchange", () => {
   const link = takeLink();
+  if (!link || !chat) followAddress();
   if (link) follow(link);
-  else openFromAddress();
 });
 
 let finding = false;
@@ -883,7 +919,8 @@ const link = takeLink();
 const [session, offered] = await Promise.all([fetch("/me").catch(() => null), offers()]);
 mails = offered.email;
 logins = offered.logins;
+signups = offered.signups;
 setDoing("login");
 if (session?.ok) enter(await session.json());
-else showDoor();
+else followAddress();
 if (link) follow(link);

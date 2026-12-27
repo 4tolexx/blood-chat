@@ -49,9 +49,9 @@ writeFileSync(join(work, "google-secret"), `${SECRET}\n`);
 const mailbox = await Mailbox.open(), SMTP_PASSWORD = "abcd efgh ijkl mnop";
 writeFileSync(join(work, "smtp-password"), `${SMTP_PASSWORD}\n`);
 let server, serverLog = "";
-async function startServer(email = part === "email") {
+async function startServer(email = part === "email", more = {}) {
   const settings = email ? { SMTP_PORT: mailbox.port, SMTP_USER: "chat@example.com", SMTP_PASSWORD_FILE: join(work, "smtp-password"), GOOGLE_PORT: google.port, GOOGLE_ID: ID, GOOGLE_SECRET_FILE: join(work, "google-secret") } : {};
-  server = spawn(join(root, "blood_chat"), { cwd: root, stdio: ["ignore", "inherit", "pipe"], env: { ...process.env, PORT: port, DATABASE: join(work, "chat.db"), ...settings } });
+  server = spawn(join(root, "blood_chat"), { cwd: root, stdio: ["ignore", "inherit", "pipe"], env: { ...process.env, PORT: port, DATABASE: join(work, "chat.db"), ...settings, ...more } });
   server.stderr.on("data", (d) => { serverLog += d; });
   await until("the server", () => fetch(`${site}/healthz`).then((r) => r.ok, () => false));
 }
@@ -90,7 +90,7 @@ function call(method, params = {}, sessionId) {
 let addresses = 0;
 /** One browser tab. Tabs share a login only when they share a `profile`. */
 class Tab {
-  static async open(profile, { width = 1100, height = 720, dark = false, address = "/", before } = {}) {
+  static async open(profile, { width = 1100, height = 720, dark = false, address = "/#log-in", before } = {}) {
     const t = new Tab();
     t.problems = [];
     const { targetId } = await call("Target.createTarget", { url: "about:blank", browserContextId: profile });
@@ -178,6 +178,14 @@ class Tab {
   }
   error(id, words) { return this.until(`"${words}"`, `document.getElementById('${id}').textContent.includes(${JSON.stringify(words)})`); }
   ready() { return this.until("the history", "!document.getElementById('app').hidden && document.getElementById('status').textContent === ''"); }
+  size([width, height]) { return this.call("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 1, mobile: false }); }
+  /** Once the card has finished growing. Until then nothing in it can be pressed. */
+  still() { return this.until("the card to stand still", "document.getAnimations().every((a) => !a.effect.pseudoElement?.startsWith('::view-transition'))"); }
+  /** That nothing sticks out sideways, and everything to press is big enough for a finger. */
+  async fits(what) {
+    assert.ok(await this.eval("document.documentElement.scrollWidth <= innerWidth"), `${what}: the page scrolls sideways`);
+    assert.deepEqual(await this.eval(`[...document.querySelectorAll("button, a, input, textarea")].filter((e) => e.checkVisibility()).filter((e) => { const r = e.getBoundingClientRect(); return r.width < 24 || r.height < 24 || r.left < 0 || r.right > innerWidth; }).map((e) => e.id || e.outerHTML.slice(0, 80))`), [], `${what}: too small, or over the edge`);
+  }
   async close() {
     assert.deepEqual(this.problems, []);
     await call("Target.closeTarget", { targetId: this.targetId });
@@ -189,6 +197,8 @@ class Tab {
     writeFileSync(join(shots, `${name}.png`), Buffer.from(data, "base64"));
   }
 }
+/** A small phone, a phone, a tablet, and a phone on its side. */
+const SIZES = [[320, 568], [390, 760], [768, 1024], [844, 390]];
 const profile = async () => (await call("Target.createBrowserContext")).browserContextId;
 
 // The checks. Each builds on the ones before it, as one story.
@@ -293,6 +303,64 @@ const chatChecks = [
     await there.ready();
     assert.equal(await there.accountKey("ida"), accountKeys.at(-1), "the account key changed with the password");
     await here.close(); await there.close();
+  }],
+  ["the front page leads to the form and back", async () => {
+    const t = await Tab.open(await profile(), { address: "/" });
+    const front = "document.getElementById('try').checkVisibility() && !document.getElementById('account').checkVisibility()";
+    const form = "document.getElementById('account').checkVisibility() && !document.getElementById('try').checkVisibility()";
+    assert.ok(await t.eval(front));
+    assert.ok(!(await t.eval("performance.getEntriesByType('resource').some((r) => /argon2id|common-passwords/.test(r.name))")), "a visitor loads what only the form needs");
+    await sleep(shots ? 1800 : 0);
+    await t.shot("front");
+    await t.click("#login-open");
+    await t.until("the form", `${form} && document.activeElement.id === 'username'`);
+    assert.equal(await t.eval("location.hash"), "#log-in");
+    await t.eval("history.back()");
+    await t.until("the front page", `location.hash === '' && ${front}`);
+    await t.eval("history.forward()");
+    await t.until("the form again", `location.hash === '#log-in' && ${form}`);
+    await t.call("Page.reload");
+    await t.until("a new page with the form", `performance.now() < 4000 && ${form}`);
+    await t.click("#home");
+    await t.until("the front page from its name", `location.hash === '' && ${front}`);
+    // Whoever wanted to sign up, and changed their mind, asks for the login now.
+    await t.click("#login-open");
+    await t.until("the form once more", form);
+    await t.still();
+    await t.click("#switch");
+    assert.equal(await t.text("#entry-title"), "Create your account");
+    await t.click("#home");
+    await t.until("the front page once more", front);
+    await t.click("#login-open");
+    await t.until("the form at last", form);
+    assert.equal(await t.text("#entry-title"), "Welcome back");
+    await t.close();
+  }],
+  ["the address of the form is no conversation, and someone may be called login", async () => {
+    const t = await Tab.open(await profile());
+    await t.signUp("login");
+    assert.deepEqual([await t.eval("location.hash"), await t.text("#peer"), await t.visible("#composer")], ["", "", false]);
+    const other = await Tab.open(adaProfile, { address: "/#login" });
+    await other.ready();
+    await other.until("the conversation", "document.getElementById('peer').textContent === 'login' && document.getElementById('composer').checkVisibility()");
+    await t.close(); await other.close();
+  }],
+  ["nothing sticks out sideways, on any screen", async () => {
+    for (const dark of [false, true]) {
+      const t = await Tab.open(await profile(), { address: "/", dark });
+      await sleep(shots ? 1800 : 0);
+      const all = async (what) => {
+        for (const size of [...SIZES, [1280, 800]]) { await t.size(size); await t.fits(`${what} at ${size}`); await t.shot(`${what}-${size.join("x")}${dark ? "-dark" : ""}`); }
+      };
+      await all("front");
+      await t.click("#login-open");
+      await t.until("the form", "document.getElementById('account').checkVisibility()");
+      await t.still();
+      await all("form");
+      await t.click("#switch");
+      await all("form-new");
+      await t.close();
+    }
   }],
   ["a password can be seen while it is typed, and is covered once it is sent", async () => {
     const t = await Tab.open(await profile(), { width: 390, height: 760 });
@@ -605,7 +673,6 @@ const chatChecks = [
     await ben.say("See you then.");
     await phone.until("my own message from the other tab", "document.querySelector('.last')?.textContent === 'You: See you then.'");
     await call("Target.closeTarget", { targetId: phone.targetId });
-    if (shots) { const p = await Tab.open(await profile(), { width: 390, height: 760 }); await sleep(1800); await p.shot("phone-door"); }
   }],
   ["logging out ends every tab, and leaves no messages or names behind", async () => {
     const other = await Tab.open(adaProfile, { address: "/#ben" });
@@ -618,7 +685,7 @@ const chatChecks = [
       assert.equal(await t.count("#messages li, #talks li"), 0);
       assert.equal(await t.eval("sessionStorage.length"), 0);
       assert.ok(!(await t.eval("JSON.stringify(localStorage)")).includes("ben"));
-      assert.equal(await t.eval("location.hash"), "");
+      assert.equal(await t.eval("location.hash"), "#log-in");
       await until("the account key to go", async () => (await t.accountKey("ada")) === null);
     }
     assert.equal((await ada.eval("fetch('/me').then((r) => r.status)")), 401);
@@ -644,6 +711,7 @@ const chatChecks = [
     await first.call("Network.emulateNetworkConditions", { offline: false, latency: 0, downloadThroughput: -1, uploadThroughput: -1 });
     await first.until("the door", "!document.getElementById('door').hidden", 40000);
     assert.equal(await first.text("#account-error"), "You were logged out before a message was sent. Log in as fay in this tab to send it.");
+    assert.ok(await first.visible("#account") && !(await first.visible("#try")), "the front page is in the way");
     await watcher.until("a connection again", "document.getElementById('status').textContent === ''", 40000);
     assert.equal(await watcher.count("#talks li"), 0, "the message went out under another name");
     // Logging in over Gus's session ends it, in his tab too.
@@ -860,7 +928,8 @@ const emailChecks = [
     accountKeys.push(old);
     const other = await Tab.open(await profile(), { width: 390, height: 760, address: `/#reset=${token}` });
     await other.until("whose it is", "document.getElementById('link-name').value === 'ben' && document.getElementById('link-new').checkVisibility()");
-    assert.equal(await other.eval("location.hash"), "");
+    assert.equal(await other.eval("location.hash"), "#log-in", "the token stayed in the address");
+    assert.ok(await other.visible("#account"), "nothing behind the window");
     await other.type("#link-password", "short");
     await other.click("#link-go");
     await other.error("link-error", "at least 8");
@@ -981,7 +1050,7 @@ const emailChecks = [
     // First they say no there.
     await t.click("#google");
     await t.error("account-error", "didn’t confirm who you are");
-    assert.equal(await t.eval("location.hash + location.search"), "");
+    assert.equal(await t.eval("location.hash + location.search"), "#log-in");
     t.person = gia;
     await t.click("#google");
     await t.error("hint", "Google says you are gia@gmail.com");
@@ -1171,6 +1240,21 @@ const emailChecks = [
     await ada.click("#logout");
     await ada.until("the door", "!document.getElementById('door').hidden");
     assert.ok(!(await ada.eval("document.documentElement.outerHTML + JSON.stringify({ ...localStorage, ...sessionStorage })")).includes("example.org"));
+  }],
+  ["a server that is closed to new people says so, and lets the others in", async () => {
+    await stopServer("SIGTERM");
+    await startServer(true, { SIGNUPS: "off" });
+    const t = await Tab.open(await profile(), { width: 320, height: 568 }), closed = "Blood chat isn’t open to new people yet.";
+    assert.ok((await t.text("#other-way")).includes(closed) && !(await t.visible("#switch")));
+    await t.fits("a closed server");
+    await t.shot("closed");
+    t.person = { sub: "5005", email: "kim@gmail.com" };
+    await t.click("#google");
+    await t.error("account-error", closed);
+    assert.ok(await t.visible("#password"), "asks for a name that nobody can take");
+    await t.account("ada", NEW_PASSWORD);
+    await t.ready();
+    await t.close();
   }],
   ["no password, key or link is in the database, its log or the server's log", async () => {
     const found = await databaseSearch();

@@ -9,57 +9,86 @@
 <link rel="preload" href="/text-1.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="preload" href="/display-1.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="/style.css">
+<link rel="stylesheet" href="/front.css">
 <script type="module" src="/app.js"></script>
 </head>
 <body>
 
+<svg hidden>
+  <symbol id="i-plane" viewBox="0 0 24 24"><path d="M4.2 4.6 20.6 12 4.2 19.4l2-6.1 7.3-1.3-7.3-1.3z"/></symbol>
+</svg>
+<template id="eye"><svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M2.8 12S6 5.8 12 5.8 21.2 12 21.2 12 18 18.2 12 18.2 2.8 12 2.8 12z"/><circle cx="12" cy="12" r="2.9"/><path class="slash" d="M4 4l16 16"/></svg></template>
+
 <main id="door" hidden>
-  <div id="vessels" aria-hidden="true"><svg viewBox="0 0 800 900" preserveAspectRatio="xMaxYMid slice"><defs><linearGradient id="turn" gradientUnits="userSpaceOnUse" x1="0" y1="340" x2="0" y2="560"><stop class="artery" offset="0"/><stop class="vein" offset="1"/></linearGradient></defs><g fill="none" stroke="url(#turn)" stroke-width="10"><path d="M-20 250H60C190 250 190 90 320 90H547C842 90 842 810 547 810H320C190 810 190 650 60 650H-20"/><path d="M-20 259H60C190 259 190 138 320 138H521C776 138 776 762 521 762H320C190 762 190 641 60 641H-20"/><path d="M-20 268H60C190 268 190 186 320 186H494C711 186 711 714 494 714H320C190 714 190 632 60 632H-20"/><path d="M-20 277H60C190 277 190 234 320 234H468C645 234 645 666 468 666H320C190 666 190 623 60 623H-20"/><path d="M-20 286H60C190 286 190 282 320 282H442C580 282 580 618 442 618H320C190 618 190 614 60 614H-20"/><path d="M-20 295H60C190 295 190 330 320 330H416C514 330 514 570 416 570H320C190 570 190 605 60 605H-20"/><path d="M-20 304H60C190 304 190 378 320 378H389C448 378 448 522 389 522H320C190 522 190 596 60 596H-20"/></g></svg></div>
-  <div id="entry">
-    <h1>Blood chat</h1>
-    <p id="motto">Red goes out. Blue comes back.</p>
-    <form id="account" method="post" action="/login">
-      <label for="username" id="username-label">Username</label>
-      <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required aria-describedby="hint">
-      <p id="hint" hidden></p>
-      <label for="email" class="joining" hidden>Email address</label>
-      <input id="email" class="joining" type="text" inputmode="email" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="254" aria-describedby="email-hint" hidden>
-      <p id="email-hint" class="joining" hidden>We send a link there to confirm it. Nobody else sees your address.</p>
-      <label for="recovery-key" class="recovering" hidden>Recovery key</label>
-      <input id="recovery-key" class="recovering" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-describedby="key-hint" hidden>
-      <p id="key-hint" class="recovering" hidden>The 8 groups of letters and digits you saved when you signed up, or the last time you got a new key.</p>
-      <label for="password" id="password-label">Password</label>
-      <input id="password" name="password" type="password" autocomplete="current-password" required aria-describedby="password-hint">
-      <p id="password-hint" hidden></p>
-      <p id="account-error" class="error" role="alert"></p>
-      <p id="account-done" role="status"></p>
-      <button id="enter">Log in</button>
-    </form>
-    <button id="google" type="button" class="google" hidden><svg viewBox="0 0 48 48" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>Continue with Google</button>
-    <p id="locked-way" hidden>Did someone else use up the tries? <button id="locked" type="button" class="plain">Get a link to log in here</button></p>
-    <p id="other-way"><span id="question">New here?</span> <button id="switch" type="button" class="plain">Create an account</button></p>
-    <p id="forgot-way"><button id="forgot" type="button" class="plain">Forgot your password?</button></p>
-    <p id="key-way" hidden><button id="by-key" type="button" class="plain">Have your recovery key? Use it instead</button></p>
-    <p id="mail-way" hidden><button id="by-mail" type="button" class="plain">No recovery key? Get a link by email</button></p>
-    <form id="inbox">
-      <h2 id="inbox-title" tabindex="-1"></h2>
-      <p id="inbox-text"></p>
-      <button id="inbox-again" type="button">Send another link</button>
-      <button id="inbox-other" type="button" class="plain">Wrong address? Change it</button>
-      <div id="inbox-new" hidden>
-        <label for="inbox-email">Email address</label>
-        <input id="inbox-email" type="text" inputmode="email" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="254" required>
-        <div id="inbox-secret">
-          <label for="inbox-password">Your password</label>
-          <input id="inbox-password" type="password" autocomplete="current-password" required>
+  <section id="hero">
+    <svg id="loop" aria-hidden="true"></svg>
+    <header id="top" class="wrap">
+      <button id="home" type="button"><svg viewBox="0 0 32 32" aria-hidden="true"><path class="go" d="M5 10h13a6 6 0 0 1 6 6"/><path class="come" d="M24 16a6 6 0 0 1-6 6H5"/></svg>Blood chat</button>
+      <button id="login-open" type="button">Log in</button>
+    </header>
+    <div class="wrap stage">
+      <h1><span>Write to someone.</span> <span>Hear back.</span></h1>
+      <p id="lead">A small, quiet messenger. What you write goes out red. What you get comes back blue.</p>
+      <div id="box">
+        <div id="try" class="card">
+          <div class="who"><span class="face online-now" aria-hidden="true">a</span><div><p class="name">ada</p><p id="ada">Online</p></div></div>
+          <ol id="talk0" class="lines" aria-live="polite"></ol>
+          <form id="to-ada" class="write">
+            <input id="line" aria-label="Message" placeholder="Write something to ada" maxlength="120" autocomplete="off" enterkeyhint="send">
+            <button class="send" aria-label="Send" disabled><svg class="icon" aria-hidden="true"><use href="#i-plane"/></svg></button>
+          </form>
         </div>
-        <button id="inbox-send">Send me a link</button>
+        <div id="entry" class="card">
+          <h2 id="entry-title">Welcome back</h2>
+          <form id="account" method="post" action="/login">
+            <label for="username" id="username-label">Username</label>
+            <input id="username" name="username" autocomplete="username" autocapitalize="none" spellcheck="false" maxlength="32" required aria-describedby="hint">
+            <p id="hint" hidden></p>
+            <label for="email" class="joining" hidden>Email address</label>
+            <input id="email" class="joining" type="text" inputmode="email" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="254" aria-describedby="email-hint" hidden>
+            <p id="email-hint" class="joining" hidden>We send a link there to confirm it. Nobody else sees your address.</p>
+            <label for="recovery-key" class="recovering" hidden>Recovery key</label>
+            <input id="recovery-key" class="recovering" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-describedby="key-hint" hidden>
+            <p id="key-hint" class="recovering" hidden>The 8 groups of letters and digits you saved when you signed up, or the last time you got a new key.</p>
+            <div id="password-part">
+              <label for="password" id="password-label">Password</label>
+              <input id="password" name="password" type="password" autocomplete="current-password" required aria-describedby="password-hint">
+              <p id="forgot-way"><button id="forgot" type="button" class="plain">Forgot it?</button></p>
+            </div>
+            <p id="password-hint" hidden></p>
+            <p id="account-error" class="error" role="alert"></p>
+            <p id="account-done" role="status"></p>
+            <button id="enter">Log in</button>
+          </form>
+          <p id="or" hidden>or</p>
+          <button id="google" type="button" class="google" hidden><svg viewBox="0 0 48 48" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.54 0 6.71 1.22 9.21 3.6l6.85-6.85C35.9 2.38 30.47 0 24 0 14.62 0 6.51 5.38 2.56 13.22l7.98 6.19C12.43 13.72 17.74 9.5 24 9.5z"/><path fill="#4285F4" d="M46.98 24.55c0-1.57-.15-3.09-.38-4.55H24v9.02h12.94c-.58 2.96-2.26 5.48-4.78 7.18l7.73 6c4.51-4.18 7.09-10.36 7.09-17.65z"/><path fill="#FBBC05" d="M10.53 28.59c-.48-1.45-.76-2.99-.76-4.59s.27-3.14.76-4.59l-7.98-6.19C.92 16.46 0 20.12 0 24c0 3.88.92 7.54 2.56 10.78l7.97-6.19z"/><path fill="#34A853" d="M24 48c6.48 0 11.93-2.13 15.89-5.81l-7.73-6c-2.15 1.45-4.92 2.3-8.16 2.3-6.26 0-11.57-4.22-13.47-9.91l-7.98 6.19C6.51 42.62 14.62 48 24 48z"/></svg>Continue with Google</button>
+          <p id="locked-way" hidden>Did someone else use up the tries? <button id="locked" type="button" class="plain">Get a link to log in here</button></p>
+          <p id="other-way"><span id="question">New here?</span> <button id="switch" type="button" class="plain">Create an account</button></p>
+          <p id="key-way" hidden><button id="by-key" type="button" class="plain">Have your recovery key? Use it instead</button></p>
+          <p id="mail-way" hidden><button id="by-mail" type="button" class="plain">No recovery key? Get a link by email</button></p>
+          <form id="inbox">
+            <h2 id="inbox-title" tabindex="-1"></h2>
+            <p id="inbox-text"></p>
+            <button id="inbox-again" type="button">Send another link</button>
+            <button id="inbox-other" type="button" class="plain">Wrong address? Change it</button>
+            <div id="inbox-new" hidden>
+              <label for="inbox-email">Email address</label>
+              <input id="inbox-email" type="text" inputmode="email" autocomplete="email" autocapitalize="none" spellcheck="false" maxlength="254" required>
+              <div id="inbox-secret">
+                <label for="inbox-password">Your password</label>
+                <input id="inbox-password" type="password" autocomplete="current-password" required>
+              </div>
+              <button id="inbox-send">Send me a link</button>
+            </div>
+            <p id="inbox-error" class="error" role="alert"></p>
+            <p id="inbox-done" role="status"></p>
+            <button id="inbox-logout" type="button" class="plain">Log out</button>
+          </form>
+        </div>
       </div>
-      <p id="inbox-error" class="error" role="alert"></p>
-      <p id="inbox-done" role="status"></p>
-      <button id="inbox-logout" type="button" class="plain">Log out</button>
-    </form>
-  </div>
+      <p id="demo">ada isn’t a real person. This stays on your screen.</p>
+    </div>
+  </section>
 </main>
 
 <div id="app" hidden>

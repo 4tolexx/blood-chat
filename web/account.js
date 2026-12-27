@@ -18,8 +18,8 @@ async function ask(path, body) {
   return answer;
 }
 
-/** What this server offers: whether it sends email, and the other services people can log in with. */
-export const offers = () => fetch("/ways").then((r) => r.json()).then(({ email, logins }) => ({ email: email === true, logins: logins ?? [] }), () => ({ email: false, logins: [] }));
+/** What this server offers: whether it sends email, the other services people can log in with, and whether new people can sign up. */
+export const offers = () => fetch("/ways").then((r) => r.json()).then(({ email, logins, signups }) => ({ email: email === true, logins: logins ?? [], signups: signups !== false }), () => ({ email: false, logins: [], signups: true }));
 
 /** Names are kept in small letters, and the keys are bound to the name, so it has to be the same here. */
 const clean = (name) => name.trim().toLowerCase();

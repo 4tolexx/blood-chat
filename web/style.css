@@ -40,6 +40,7 @@
 html, body { height: 100%; }
 body { background: var(--ground); color: var(--ink); }
 .sr { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+.icon { flex: none; width: 1.25rem; height: 1.25rem; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
 .error { color: var(--alarm); }
 .error:empty, .note:empty, .day:empty, #status:empty { display: none; }
 
@@ -69,31 +70,28 @@ button {
 }
 button:not(:disabled):active { transform: scale(.97); }
 @media (hover: hover) { button:not(:disabled, .plain, .show):hover { opacity: .88; } }
+@media (hover: hover) { button.show:hover { color: var(--ink); } }
 button:disabled { opacity: .55; cursor: default; }
 button.plain { min-height: 0; padding: .25rem 0; background: none; color: inherit; text-decoration: underline; text-underline-offset: .2em; }
 :focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
 
-/* The door */
-#door { min-height: 100%; display: grid; grid-template-columns: minmax(0, 1.25fr) minmax(20rem, 1fr); }
-#vessels { position: relative; overflow: hidden; }
-#vessels svg { position: absolute; inset: 0; width: 100%; height: 100%; }
-#vessels .artery { stop-color: var(--artery); }
-#vessels .vein { stop-color: var(--vein); }
-#entry { align-self: center; width: min(100%, 25rem); padding: 2rem; }
-#entry h1 { font-size: 3.25rem; line-height: 1; letter-spacing: -.03em; font-weight: 700; }
-#motto { margin: .75rem 0 2.25rem; font-size: 1.2rem; color: var(--quiet); }
+/* The form to log in with, whose place is in front.css, and the forms in windows */
+#door { min-height: 100%; }
 :is(#account, #inbox, dialog form, #with-password, #no-password, #google-part, #inbox-secret) { display: grid; }
 /* Its colours, border and spaces are Google's own rules for this button. */
-button.google { display: flex; align-items: center; justify-content: center; gap: 10px; width: 100%; margin-top: .75rem; padding: .6rem 12px; background: #fff; color: #1f1f1f; box-shadow: inset 0 0 0 1px #747775; }
+button.google { display: flex; align-items: center; justify-content: center; gap: 10px; width: 100%; padding: .6rem 12px; background: #fff; color: #1f1f1f; box-shadow: inset 0 0 0 1px #747775; }
 button.google svg { flex: none; width: 20px; height: 20px; }
 @media (prefers-color-scheme: dark) { button.google { background: #131314; color: #e3e3e3; box-shadow: inset 0 0 0 1px #8e918f; } }
-#door.confirming :is(#account, #locked-way, #other-way, #forgot-way, #mail-way, #key-way, #google), #door:not(.confirming) #inbox { display: none; }
+#door.confirming :is(#entry-title, #account, #locked-way, #other-way, #mail-way, #key-way, #or, #google), #door:not(.confirming) #inbox { display: none; }
 :is(#account, #inbox, dialog) label { margin-bottom: .3rem; font-weight: 600; }
 :is(#account, #inbox, dialog) :is(input, .secret) { margin-bottom: 1.1rem; }
 .secret { position: relative; display: block; }
-:is(#account, #inbox, dialog) .secret input { margin: 0; padding-right: 4.5rem; }
+:is(#account, #inbox, dialog) .secret input { margin: 0; padding-right: 3.25rem; }
 .secret input::-ms-reveal { display: none; }
-button.show { position: absolute; inset: 0 0 0 auto; padding: 0 .75rem; background: none; color: inherit; }
+button.show { position: absolute; inset: 0 0 0 auto; display: grid; place-items: center; width: 3rem; padding: 0; background: none; color: var(--quiet); }
+/* The stroke through the eye is there while the password is covered. */
+.show .slash { stroke-dasharray: 26; transition: stroke-dashoffset .2s ease-out; }
+.show.seen .slash { stroke-dashoffset: 26; }
 #hint, #email-hint, #key-hint, #password-hint, #new-hint, #link-hint { margin: -.7rem 0 1.1rem; color: var(--quiet); }
 /* A tick as well as words, and none of the two colours, which mean something else here. */
 .good::before { content: "✓ "; font-weight: 600; }
@@ -233,8 +231,6 @@ dialog button:not(.plain) + .plain { margin-top: 1rem; }
 #composer .error { grid-column: 1 / -1; }
 
 @media (max-width: 46rem) {
-  #door { grid-template-columns: 1fr; grid-template-rows: 11rem 1fr; }
-  #entry { align-self: start; justify-self: center; }
   #app { grid-template-columns: minmax(0, 1fr); }
   #people, #talk { grid-column: 1; }
   #app.in-talk #people, #app:not(.in-talk) #talk { display: none; }
@@ -244,8 +240,4 @@ dialog button:not(.plain) + .plain { margin-top: 1rem; }
   #scroll, #composer, #peer-bar { padding-inline: 1rem; }
 }
 
-@media (prefers-reduced-motion: no-preference) {
-  #vessels path { stroke-dasharray: 2600; animation: flow 1.6s ease-out both; }
-  @keyframes flow { from { stroke-dashoffset: 2600; } }
-}
 @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
