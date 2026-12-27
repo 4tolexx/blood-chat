@@ -789,7 +789,7 @@ priv fn wipe(user_id: i64) needs { sql.Db } fails { sql.Error } {
 }
 
 /// Takes the name off a wiped account. The row stays, even with no messages: its number must never be given to
-/// someone else, and deleting it takes Blood's SQLite 0.6 s with a million accounts. See NOTES.md.
+/// someone else, and deleting it takes Blood's SQLite 0.6 s with a million accounts.
 priv fn take_name(user_id: i64) needs { sql.Db } fails { sql.Error } {
     let name = "$GONE$user_id"
     let _ = sql"UPDATE users SET username = $name WHERE id = $user_id".exec()?
@@ -1125,7 +1125,7 @@ priv fn peers_of(user_id: i64, move rows: Vec<OwnTalk>, limit: i64) -> Vec<Peer>
 /// Up to `limit` messages after `after_id` that `user_id` sent or received, oldest first.
 pub fn messages_after(user_id: i64, after_id: i64, limit: i64) -> Vec<Message> needs { sql.Db } fails { sql.Error } {
     // Each query names its index. Blood's SQLite otherwise scans the whole table for an ORDER BY with
-    // a LIMIT, which takes seconds once there are millions of messages. See NOTES.md.
+    // a LIMIT, which takes seconds once there are millions of messages.
     let received = sql"SELECT id, sender_id AS peer_id FROM messages INDEXED BY messages_by_recipient WHERE recipient_id = $user_id AND id > $after_id ORDER BY id LIMIT $limit".query_as<Party>()?
     let sent = sql"SELECT id, recipient_id AS peer_id FROM messages INDEXED BY messages_by_sender WHERE sender_id = $user_id AND id > $after_id ORDER BY id LIMIT $limit".query_as<Party>()?
     let names: Map<i64, str> = Map.new()

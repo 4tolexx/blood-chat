@@ -13,3 +13,9 @@
 *.db-wal
 *.db-shm
 /client-crypto/target/
+# Working notes, kept in a repository of their own.
+/docs/
+/NOTES.md
+/CLAUDE.md
+/AGENTS.md
+/.claude/

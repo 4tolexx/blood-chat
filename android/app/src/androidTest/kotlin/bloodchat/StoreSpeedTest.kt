@@ -17,7 +17,7 @@ private const val PEOPLE = 200
 /** As many as the server sends at once. */
 private const val PAGE = 100
 
-/** A long history: nothing the screens ask for may read all of it. Prints times, for NOTES.md. */
+/** A long history: nothing the screens ask for may read all of it. Prints times. */
 @RunWith(AndroidJUnit4::class)
 class StoreSpeedTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext

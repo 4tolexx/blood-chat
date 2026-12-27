@@ -45,8 +45,8 @@ abstract class ScreenTest {
     }
     protected fun keyOnScreen() = screen.onNodeWithTag("recovery key").fetchSemanticsNode().config[SemanticsProperties.ContentDescription].single()
     protected fun field(label: String): SemanticsNodeInteraction = screen.onNode(hasSetTextAction() and hasContentDescription(label))
-    /** Taps the field first, as a person does. Android 16 sometimes loses the request for the keyboard: see "Not
-        verified yet" in NOTES.md. That is logged and doesn't fail the test, which is about something else. */
+    /** Taps the field first, as a person does. Android 16 sometimes loses the request for the keyboard, and we
+        don't know why. That is logged and doesn't fail the test, which is about something else. */
     protected fun type(label: String, text: String) {
         reach(field(label))
         field(label).performClick()

@@ -196,8 +196,6 @@ Only the hub thread touches live connections, so nothing needs a lock. It collec
 | `client-crypto/` | The source of `web/argon2id.wasm`, in Rust, and the script that builds it. Only needed to change it |
 | `android/core/` | The Android app without its screens: keys, accounts, the connection, what is sent and when. Plain Kotlin, so its tests need no phone |
 | `android/app/` | Its screens, its database and the key store |
-| `docs/PLAN.md` | Decisions, measurements and what comes next |
-| `NOTES.md` | What we learned about Blood, and what is not verified |
 
 ## Working on it
 
@@ -224,7 +222,7 @@ android/check.sh      # on Android 17 and 12 side by side; android/check.sh 31 o
 
 It starts the emulators that aren't running, and installs the app there from scratch. Each gets two servers: one without email, and `android/email-server.mjs`, which sends email and hands the links to the tests. Besides its own tests it runs `android/whole.mjs`, which uses the app from outside like a person: it kills the app five times and the server twice during 100 messages, and then looks for the password, the keys and the cookie in the app's files and in the log.
 
-To add a kind of message: add it to `PROTOCOL.md`, then to the enums in `src/protocol.blood`. The compiler then points at the places in `src/hub.blood` that have to handle it. To change the database, add a migration to `src/store.blood` and never edit an old one. Before relying on a new SQL statement, time it on a large table: Blood's SQLite plans some of them badly, and `NOTES.md` says which.
+To add a kind of message: add it to `PROTOCOL.md`, then to the enums in `src/protocol.blood`. The compiler then points at the places in `src/hub.blood` that have to handle it. To change the database, add a migration to `src/store.blood` and never edit an old one. Before relying on a new SQL statement, time it on a large table, because Blood's SQLite plans some of them badly.
 
 ## License
 
