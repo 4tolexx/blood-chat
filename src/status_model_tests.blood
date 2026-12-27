@@ -214,7 +214,7 @@ priv fn turn(mut r: Real, events: Vec<blood_chat.hub.Event>, db_fails: bool) {
     for _ in work.orders {
         r.replied = true
         let event = blood_chat.conversations.Event { n: 2, kind: "message", by: "ben", at: 0, body: "hi" }
-        batch.done.push(.Stored { conversation: 7, event, fresh: true, met: .Some(if r.read { 1 } else { 0 }), circle: .Some(circle.clone()) })
+        batch.done.push(.Stored { conversation: 7, event, fresh: true, met: .Some(if r.read { 1 } else { 0 }), blind: [], circle: .Some(circle.clone()) })
     }
     for _ in work.readings {
         r.read = true

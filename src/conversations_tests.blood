@@ -10,11 +10,11 @@ priv fn three_people() needs { sql.Db } fails { sql.Error } {
 priv const LOTS: Room = Room { person: 100_000_000, database: 1_000_000_000 }
 
 priv fn to(user_id: i64, client_id: str, name: str, body: str) -> Order {
-    Order { user_id, client_id: client_id.clone(), act: .Send { to: .Person(name.clone()), body: body.clone() } }
+    Order { user_id, client_id: client_id.clone(), act: .Send { to: .Person(name.clone()), body: body.clone(), quote: .None } }
 }
 
 priv fn into(user_id: i64, client_id: str, conversation: i64, body: str) -> Order {
-    Order { user_id, client_id: client_id.clone(), act: .Send { to: .Id(conversation), body: body.clone() } }
+    Order { user_id, client_id: client_id.clone(), act: .Send { to: .Id(conversation), body: body.clone(), quote: .None } }
 }
 
 /// Stores one turn. New conversations get the ids 1001, 1002 and so on, by the place of the order that began them.
@@ -32,6 +32,7 @@ priv fn refused(code: str) -> Done { .Refused(code.clone()) }
 priv fn place(d: Done) -> str {
     match d {
         .Stored { conversation, event, fresh, .. } => "$conversation/${event.n}${if fresh { "" } else { "*" }}"
+        .Hidden { conversation, n, fresh } => "hidden $conversation/$n${if fresh { "" } else { "*" }}"
         .Refused(code) => code.clone()
     }
 }
@@ -65,7 +66,7 @@ test "two people have one conversation, whoever begins, and numbers start again 
         three_people()?
         let done = does([to(1, "a", "ben", "hi"), to(2, "a", "ada", "yo"), to(1, "b", "cy", "hey"), into(2, "b", 1001, "how are you?"), to(3, "a", "cy", "a note"), to(3, "b", "cy", "another")])?
         assert places(done) == ["1001/1", "1001/2", "1003/1", "1001/3", "1005/1", "1005/2"]
-        assert done[0] == .Stored { conversation: 1001, event: Event { n: 1, kind: "message", by: "ada", at: 10, body: "hi" }, fresh: true, met: .None, circle: .Some(Circle { pair: true, people: [1, 2] }) }
+        assert done[0] == .Stored { conversation: 1001, event: Event { n: 1, kind: "message", by: "ada", at: 10, body: "hi" }, fresh: true, met: .None, blind: [], circle: .Some(Circle { pair: true, people: [1, 2] }) }
         assert bodies(all_of(1, 1001)?) == ["hi", "yo", "how are you?"] && all_of(2, 1001)? == all_of(1, 1001)?
         assert bodies(all_of(3, 1005)?) == ["a note", "another"]
         assert members_of(1001)? == [1, 2] && members_of(1005)? == [3] && members_of(7)? == []
@@ -296,7 +297,7 @@ test "a client that has nothing yet can ask from the beginning" {
 priv fn circle_in(d: Done) -> Option<Circle> {
     match d {
         .Stored { circle, .. } => circle.clone()
-        .Refused(_) => .None
+        _ => .None
     }
 }
 
@@ -310,5 +311,173 @@ test "who is in a conversation is read only when nobody knows it yet" {
         let next = save([to(1, "c", "ben", "hi")], [], 10, LOTS, [1003], known)?.done
         assert places(next) == ["1001/2"] && circle_in(next[0]) is .None
         assert circle_of(1001)? == .Some(Circle { pair: true, people: [1, 2] }) && circle_of(77)? is .None
+    }
+}
+
+priv fn edits(user_id: i64, client_id: str, n: i64, body: str) -> Order {
+    Order { user_id, client_id: client_id.clone(), act: .Edit { conversation: 1001, n, body: body.clone() } }
+}
+
+priv fn deletes(user_id: i64, client_id: str, n: i64) -> Order {
+    Order { user_id, client_id: client_id.clone(), act: .Delete { conversation: 1001, n } }
+}
+
+priv fn hides(user_id: i64, n: i64) -> Order { Order { user_id, client_id: "", act: .Hide { conversation: 1001, n } } }
+
+priv fn answers(user_id: i64, client_id: str, body: str, n: i64, start: i64, end: i64) -> Order {
+    Order { user_id, client_id: client_id.clone(), act: .Send { to: .Id(1001), body: body.clone(), quote: .Some(Quote { n, start, end }) } }
+}
+
+/// One person's view of the conversation 1001, an event a line: its number, what kind it is, its text, and what became
+/// of it.
+priv fn view_of(user_id: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for e in all_of(user_id, 1001)? {
+        let line = "${e.n} ${e.kind}"
+        if e.target is .Some(n) { line.push(" of $n") }
+        if e.body != "" { line.push(" '${e.body}'") }
+        if e.edited is .Some(n) { line.push(" edited by $n") }
+        if e.deleted != "" { line.push(" deleted by ${e.deleted}") }
+        if e.hidden == .Some(true) { line.push(" hidden") }
+        out.push(line)
+    }
+    out
+}
+
+/// Every text that the database still holds.
+priv fn all_texts() -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    for t in sql"SELECT body FROM events WHERE body <> '' ORDER BY id".query_as<Text>()? { out.push(t.body.clone()) }
+    out
+}
+
+@derive(sql.Row)
+priv struct Text { body: str }
+
+priv fn space_of(user_id: i64) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT bytes FROM space WHERE user_id = $user_id".scalar<i64>()? }
+
+test "an edited message has only its newest text, for everyone, and says when it was edited" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let _ = does([to(1, "a", "ben", "first"), to(2, "a", "ada", "yes?")])?
+        let done = does([edits(1, "b", 1, "second"), edits(1, "c", 1, "the third")])?
+        assert places(done) == ["1001/3", "1001/4"]
+        let .Stored { event, .. } = done[1] else { return assert false }
+        assert event == Event { n: 4, kind: "edit", by: "ada", at: 10, body: "the third", target: .Some(1) }
+        for id in 1..=2i64 { assert view_of(id)? == ["1 message 'the third' edited by 4", "2 message 'yes?'", "3 edit of 1", "4 edit of 1 'the third'"] }
+        assert all_of(2, 1001)?[0].edited_at == .Some(10)
+        assert all_texts()? == ["yes?", "the third"]
+        assert space_of(1)? == 3 * EVENT_COST + 9
+        // The list shows it as it is now.
+        let .Some(newest) = list(2, 0, 9)?[0].newest else { return assert false }
+        assert newest.n == 2
+    }
+}
+
+test "deleting takes the text from everyone and gives its space back, and works when there is none left" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let _ = does([to(1, "a", "ben", "first"), to(2, "a", "ada", "yes?"), edits(1, "b", 1, "second")])?
+        let before = space_of(1)?
+        let full = Room { person: 1, database: 1 }
+        assert places(turn(1, [to(1, "c", "ben", "x"), edits(1, "d", 1, "x"), deletes(1, "e", 1)], [], full)?.done) == ["server_full", "server_full", "1001/4"]
+        for id in 1..=2i64 { assert view_of(id)? == ["1 message deleted by author", "2 message 'yes?'", "3 edit of 1", "4 delete of 1"] }
+        assert all_texts()? == ["yes?"] && space_of(1)? == before - 6
+        // Again, under another name: nothing more happens.
+        assert places(does([deletes(1, "f", 1), deletes(1, "e", 1)])?) == ["1001/4*", "1001/4*"] && space_of(1)? == before - 6
+        assert places(does([edits(1, "g", 1, "back")])?) == ["no_such_message"]
+        assert list(1, 0, 9)?[0].last == 4
+    }
+}
+
+test "nobody changes what someone else wrote, or what isn't a message" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let _ = does([to(1, "a", "ben", "hi"), to(2, "a", "ada", "yes?"), edits(1, "b", 1, "hello")])?
+        assert places(does([edits(2, "b", 1, "no"), deletes(2, "c", 1)])?) == ["not_allowed", "not_allowed"]
+        assert places(does([edits(1, "c", 3, "no"), deletes(1, "d", 3), edits(1, "e", 9, "no"), deletes(1, "f", 0), hides(1, 3), hides(1, 9)])?) == ["no_such_message", "no_such_message", "no_such_message", "no_such_message", "no_such_message", "no_such_message"]
+        assert places(does([edits(3, "a", 1, "no"), deletes(3, "b", 1), hides(3, 1)])?) == ["no_such_conversation", "no_such_conversation", "no_such_conversation"]
+        assert all_texts()? == ["yes?", "hello"]
+    }
+}
+
+test "what someone hides is gone for them alone" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let _ = does([to(1, "a", "ben", "hi"), to(2, "a", "ada", "yes?"), to(1, "b", "ben", "never mind")])?
+        assert places(does([hides(2, 3), hides(2, 3), hides(2, 2)])?) == ["hidden 1001/3", "hidden 1001/3*", "hidden 1001/2"]
+        assert view_of(2)? == ["1 message 'hi'", "2 message hidden", "3 message hidden"]
+        assert view_of(1)? == ["1 message 'hi'", "2 message 'yes?'", "3 message 'never mind'"]
+        let theirs = list(2, 0, 9)?[0]
+        let .Some(newest) = theirs.newest else { return assert false }
+        assert theirs.hides == 2 && newest.n == 1 && list(1, 0, 9)?[0].hides == 0
+        // An edit tells its text only to whoever still sees the message.
+        let done = does([edits(1, "c", 3, "or do")])?
+        let .Stored { blind, .. } = done[0] else { return assert false }
+        assert blind == [2]
+        assert view_of(2)? == ["1 message 'hi'", "2 message hidden", "3 message hidden", "4 edit of 3"]
+        assert view_of(1)?[3] == "4 edit of 3 'or do'"
+        // What is hidden can't be answered or edited, and what is deleted can still be hidden.
+        assert places(does([edits(2, "d", 2, "x"), answers(2, "e", "x", 3, 0, 0), deletes(1, "f", 1), hides(1, 1)])?) == ["no_such_message", "no_such_message", "1001/5", "hidden 1001/1"]
+    }
+}
+
+test "someone who hid everything still has the conversation in their list" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let _ = does([to(1, "a", "ben", "hi"), to(2, "a", "ada", "yes?")])?
+        let _ = does([hides(1, 1), hides(1, 2)])?
+        let .Some(newest) = list(1, 0, 9)?[0].newest else { return assert false }
+        assert newest.n == 2 && newest.body == "" && newest.hidden == .Some(true)
+        // And a message behind many edits is still found.
+        for i in 0..30u64 { let _ = does([edits(2, "e$i", 2, "yes $i")])? }
+        let .Some(found) = list(2, 0, 9)?[0].newest else { return assert false }
+        assert found.n == 2 && found.body == "yes 29"
+    }
+}
+
+test "a message can name the one it answers, or a part of it" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let _ = does([to(1, "a", "ben", "cheese or bread"), to(2, "a", "ada", "hm"), deletes(2, "x", 2)])?
+        assert places(does([answers(2, "b", "cheese", 1, 0, 6), answers(2, "c", "all of it", 1, 0, 0)])?) == ["1001/4", "1001/5"]
+        assert all_of(1, 1001)?[3].quote == .Some(Quote { n: 1, start: 0, end: 6 }) && all_of(1, 1001)?[0].quote is .None
+        for n in [2i64, 3, 0, 77] { assert places(does([answers(1, "d", "to what?", n, 0, 0)])?) == ["no_such_message"] }
+        // In a conversation that only begins, there is nothing to answer.
+        assert places(does([Order { user_id: 1, client_id: "e", act: .Send { to: .Person("cy"), body: "x", quote: .Some(Quote { n: 1, start: 0, end: 0 }) } }])?) == ["no_such_message"]
+        assert list(3, 0, 9)?.len() == 0
+        // What was stored gets its ack again, whatever became of what it answers.
+        let _ = does([deletes(1, "f", 1)])?
+        assert places(does([answers(2, "b", "cheese", 1, 0, 6)])?) == ["1001/4*"]
+    }
+}
+
+test "a stranger's edits count as messages, and what they take back doesn't" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let _ = does([to(1, "a", "ben", "hi")])?
+        for i in 0..4u64 { assert places(does([edits(1, "e$i", 1, "hi $i")])?) == ["1001/${i + 2}"] }
+        assert places(does([edits(1, "f", 1, "hi!"), to(1, "g", "ben", "hello?"), deletes(1, "h", 1)])?) == ["no_reply_yet", "no_reply_yet", "1001/6"]
+        let _ = does([to(2, "a", "ada", "yes?")])?
+        assert places(does([to(1, "i", "ben", "at last"), edits(1, "j", 8, "At last!")])?) == ["1001/8", "1001/9"]
+    }
+}
+
+test "whoever has nobody left to write to can still take back what they wrote" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let _ = does([to(1, "a", "ben", "hi"), to(2, "a", "ada", "yo")])?
+        blood_chat.store.delete_account(2, [1], 20)?
+        assert places(does([edits(1, "b", 1, "hello"), deletes(1, "c", 1), hides(1, 2)])?) == ["no_such_user", "1001/3", "hidden 1001/2"]
+        // It was on its way when they left.
+        assert places(does([deletes(2, "b", 2), hides(2, 1)])?) == ["no_such_user", "no_such_user"]
+    }
+}
+
+test "what was deleted before it was read isn't counted as unread" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let _ = does([to(1, "a", "ben", "hi"), to(1, "b", "ben", "oops"), deletes(1, "c", 2), edits(1, "d", 1, "hi!")])?
+        assert list(2, 0, 9)?[0].unread == 1
     }
 }

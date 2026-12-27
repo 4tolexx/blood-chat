@@ -66,7 +66,7 @@ test "a connection gets one page a turn, whatever it asks for" {
 }
 
 priv fn stored(fresh: bool) -> blood_chat.conversations.Done {
-    .Stored { conversation: 7, event: blood_chat.conversations.Event { n: 1, kind: "message", by: "ada", at: 0, body: "x" }, fresh, met: .None, circle: .None }
+    .Stored { conversation: 7, event: blood_chat.conversations.Event { n: 1, kind: "message", by: "ada", at: 0, body: "x" }, fresh, met: .None, blind: [], circle: .None }
 }
 
 test "a full database is logged once, until a message is stored again" {
@@ -106,4 +106,35 @@ test "typing reaches only someone who has written back, and an unknown conversat
     out.clear()
     h.typed(Typing { user_id: 1, conversation: 8 }, .Some(blood_chat.conversations.Circle { pair: true, people: [1, 3] }), mut out)
     assert out == []
+}
+
+/// What the hub says about one order of the first connection, once the database has answered it.
+priv fn outcome(mut h: Hub, request: str, done: blood_chat.conversations.Done) -> Vec<blood_chat.hub.Send> {
+    let work = h.take([.Text { conn: conn(1), body: request.clone() }])
+    let out: Vec<blood_chat.hub.Send> = []
+    h.saved(work, .Some(blood_chat.conversations.Batch { done: [done.clone()], read: [] }), mut out)
+    out
+}
+
+test "an edit reaches whoever can't see the message without its text" {
+    let h = Hub.new(PAGE_ROWS)
+    for id in 1..=3u64 { let _ = arrives(mut h, id, id.to_i64(), "u$id", []) }
+    let edit = blood_chat.conversations.Event { n: 5, kind: "edit", by: "u1", at: 9, body: "new", target: .Some(2) }
+    let done: blood_chat.conversations.Done = .Stored { conversation: 7, event: edit, fresh: true, met: .None, blind: [3], circle: .Some(blood_chat.conversations.Circle { pair: false, people: [1, 2, 3] }) }
+    let out = outcome(mut h, "{\"type\":\"edit\",\"client_id\":\"e\",\"conversation\":7,\"n\":2,\"body\":\"new\"}", done)
+    let start = "{\"type\":\"event\",\"conversation\":7,\"event\":{\"n\":5,\"kind\":\"edit\",\"by\":\"u1\",\"at\":9"
+    assert out[1] == blood_chat.hub.Send { to: [conn(2)], text: "$start,\"body\":\"new\",\"target\":2}}" }
+    assert out[2] == blood_chat.hub.Send { to: [conn(3)], text: "$start,\"target\":2}}" }
+    assert out.len() == 3
+}
+
+test "what I hide is hidden on my other devices, and nobody else hears of it" {
+    let h = Hub.new(PAGE_ROWS)
+    let _ = arrives(mut h, 1, 1, "ada", [2])
+    let _ = arrives(mut h, 2, 1, "ada", [2])
+    let _ = arrives(mut h, 3, 2, "ben", [1])
+    let request = "{\"type\":\"hide\",\"conversation\":7,\"n\":2}"
+    let news = "{\"type\":\"hidden\",\"conversation\":7,\"n\":2}"
+    assert outcome(mut h, request, .Hidden { conversation: 7, n: 2, fresh: true }) == [blood_chat.hub.Send { to: [conn(1), conn(2)], text: news.clone() }]
+    assert outcome(mut h, request, .Hidden { conversation: 7, n: 2, fresh: false }) == [blood_chat.hub.Send { to: [conn(1)], text: news }]
 }

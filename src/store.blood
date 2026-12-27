@@ -186,7 +186,8 @@ priv const LEAVING: str = """
 /// - `members`: `peer_id` is the other one of two people. They see the numbers `from_n` to `until_n`, which is 0 while
 ///   they are in. `left_it` says that they went by themselves, and `gone_name` what the group was called then. `wrote`,
 ///   `unanswered` and `read_n` are what they did there, and `hides` how many messages they took out of their view.
-/// - `events`: `edit_n` is the number of the edit that now holds the text.
+/// - `events`: `target_n` is the message that an edit or a deletion changes. On the message, `edit_n` is the number of
+///   the last such change. After an edit, that one holds the text, and `body` is empty everywhere else.
 /// - `past`: what someone could see before they went and came back.
 priv const CONVERSATIONS: str = """
     CREATE TABLE conversations (
@@ -882,6 +883,10 @@ priv fn wipe(user_id: i64) needs { sql.Db } fails { sql.Error } {
     for r in sql"SELECT id FROM identities WHERE user_id = $user_id".query_as<RowId>()? {
         let id = r.id
         let _ = sql"DELETE FROM identities WHERE id = $id".exec()?
+    }
+    for r in sql"SELECT id FROM hidden INDEXED BY hidden_by_user WHERE user_id = $user_id".query_as<RowId>()? {
+        let id = r.id
+        let _ = sql"DELETE FROM hidden WHERE id = $id".exec()?
     }
     // They stay in their conversations, for the others in them, but not what they did there.
     for r in sql"SELECT id FROM members INDEXED BY members_by_user WHERE user_id = $user_id".query_as<RowId>()? {

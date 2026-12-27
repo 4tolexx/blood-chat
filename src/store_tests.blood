@@ -34,7 +34,7 @@ priv fn write(all: Vec<str>, from: str = "m") -> Vec<blood_chat.conversations.Do
         orders.push(blood_chat.conversations.Order {
             user_id: std.num.parse_i64(names[0]) ?? 0,
             client_id: "$from$i",
-            act: .Send { to: .Person(names[1].clone()), body: line[gap + 1..].clone() },
+            act: .Send { to: .Person(names[1].clone()), body: line[gap + 1..].clone(), quote: .None },
         })
         ids.push(1001 + i.to_i64())
     }
@@ -46,6 +46,7 @@ priv fn place(d: blood_chat.conversations.Done) -> str {
     match d {
         .Stored { event, fresh, .. } => if fresh { "${event.n}" } else { "${event.n} again" }
         .Refused(code) => code.clone()
+        _ => "?"
     }
 }
 
@@ -303,7 +304,7 @@ test "the owner sees their live sessions, the last used first" {
 /// How many rows mention the user, in every table that can, but `users` itself.
 priv fn traces(user_id: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
     let out: Vec<str> = []
-    for table in ["passwords", "email_passwords", "recovery_keys", "old_recovery_keys", "emails", "asked_emails", "mail_queue", "mail_tokens", "identities", "sessions", "space", "leftovers"] {
+    for table in ["passwords", "email_passwords", "recovery_keys", "old_recovery_keys", "emails", "asked_emails", "mail_queue", "mail_tokens", "identities", "sessions", "space", "hidden", "leftovers"] {
         if sql.scalar<i64>("SELECT count(*) FROM $table WHERE user_id = $user_id", [])? > 0 { out.push(table.clone()) }
     }
     if sql.scalar<i64>("SELECT count(*) FROM members WHERE user_id = $user_id AND wrote + unanswered + read_n + hides <> 0", [])? > 0 { out.push("members") }

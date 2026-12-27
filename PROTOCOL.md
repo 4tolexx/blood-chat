@@ -153,7 +153,10 @@ Connect to `GET /ws?protocol=2` with the session cookie. Every message is one JS
 |---|---|
 | Client to server | `sync{after}` |
 | | `history{conversation,before?,after?,limit?}` |
-| | `send{client_id,to,body}` or `send{client_id,conversation,body}` |
+| | `send{client_id,to,body}` or `send{client_id,conversation,body,quote?}` |
+| | `edit{client_id,conversation,n,body}` |
+| | `delete{client_id,conversation,n}` |
+| | `hide{conversation,n}` |
 | | `read{conversation,up_to}` |
 | | `typing{conversation}` |
 | | `ping` |
@@ -162,6 +165,7 @@ Connect to `GET /ws?protocol=2` with the session cookie. Every message is one JS
 | | `history{conversation,first,last,events}` |
 | | `event{conversation,event}` |
 | | `ack{client_id,conversation,n,created_at}` |
+| | `hidden{conversation,n}` |
 | | `read{conversation,by,up_to}` |
 | | `presence{user,online}` |
 | | `typing{conversation,by}` |
@@ -173,18 +177,31 @@ Connect to `GET /ws?protocol=2` with the session cookie. Every message is one JS
 
 Everything happens in a conversation. `kind` is `pair` for two people, or for one person's notes to themselves. Skip a conversation of a kind you don't know, and say that your client needs an update. Two people have one conversation, which begins with the first message. Its `id` is a random number from 1 to 2^53 - 1.
 
-What happens in a conversation is an event: `{"n","kind","by","at","body"}`. Its number `n` is 1 for the first, 2 for the second, and so on, without a gap. `by` is a username, or `deleted-` and a number for someone who deleted their account. `at` is Unix time in milliseconds. `kind` is `message`. Count an event of a kind you don't know, but don't show it.
+What happens in a conversation is an event: `{"n","kind","by","at","body"}`. Its number `n` is 1 for the first, 2 for the second, and so on, without a gap. `by` is a username, or `deleted-` and a number for someone who deleted their account. `at` is Unix time in milliseconds. Count an event of a kind you don't know, but don't show it.
 
-An event never changes, so you can keep what you have.
+| `kind` | What happened |
+|---|---|
+| `message` | Someone wrote `body`. With `quote`, it answers another message: see "Answering" |
+| `edit` | The message with the number `target` now says `body` |
+| `delete` | The message `target` was deleted, by `by` |
+
+`edit` and `delete` have numbers of their own, but they aren't shown as messages. They change the one they name. **Only the newest text of a message is ever given out,** so the history shows each message as it is now:
+
+- `edited` is the number of its last edit, and `edited_at` when that was. `body` is the text since then.
+- `deleted` says who deleted it: its `author`, or an `admin`. There is no `body`.
+- `hidden` is true when you took it out of your view. There is no `body`.
+- An `edit` in the history has no `body` when a later one took its place, when the message was deleted, or when you can't see the message. Live, it has none when you can't see the message or have hidden it.
+
+A client that keeps events has to change them when an `edit`, a `delete` or a `hidden` arrives. For a message that it doesn't have, there is nothing to do: the history will give it as it is by then. Two edits can only arrive in the order of their numbers, but an older page of history can arrive after a newer edit, so keep the one with the higher `edited`.
 
 ### The list
 
 After connecting, send `sync` with `after` 0. The server sends a page of `conversation`s, then `sync_done`. If `more` is true, send `sync` again with `after` set to `last`. They come in no useful order: sort them by the time of `newest`.
 
 - `first` and `last` are the numbers of the first and the last event that you can see.
-- `read` is the last number you have read, and `unread` how many messages of others came after it. 100 means 100 or more.
-- `hides` is how many messages you took out of your own view.
-- `newest` is the newest message. It is left out when there is none among the last 20 events.
+- `read` is the last number you have read, and `unread` how many messages of others came after it, without the deleted ones. 100 means 100 or more.
+- `hides` is how many messages you took out of your own view. If it isn't what you counted, some were hidden while you were away: ask for the history again.
+- `newest` is the newest message that you haven't hidden. When there is none among the last 500 events, it is the last event, whatever that is.
 - `members` holds everyone in the conversation, you included, as `{"user","role","read","online"?}`. Their `read` is 0, and `online` is left out, when you may not know: see "Live status".
 
 **From your first `sync` on, every new event reaches you** as it is stored, in the order of its number, also for conversations that the list hasn't come to yet. So nothing is missed: what isn't sent to you is counted in `last`.
@@ -211,6 +228,18 @@ A connection may ask for one page at a time, with `sync` or `history`. Wait for 
 - To someone who has never written to you, you may send 5 messages. After that a `send` gets `no_reply_yet`, until they write to you. Then there is no such limit any more. Reading is not an answer. Notes to yourself aren't limited.
 - The connection that sent a message gets the `ack` only. Your other connections get the `event`.
 
+### Answering, editing and deleting
+
+**Answering.** `quote{n,from,to}` on a `send` names the message it answers. `from` and `to` pick a part of its text, from the character `from` to before the character `to`, both counted in Unicode code points from 0. Both are 0 for the whole message. The server checks that you can see the message, but not that it has so many characters: when a part doesn't fit, show the whole. It needs `conversation`, because `to` may begin one that has no messages yet.
+
+**Editing.** `edit` gives a message of your own another `body`. The server forgets the text before. To someone who has never written to you, each edit counts as one of your 5 messages.
+
+**Deleting.** `delete` takes the text of a message from everyone. It works even when your space or the server is full, and gives the space of the text back. Deleting a message that is deleted already is answered with the number of the first time.
+
+`edit` and `delete` are answered with an `ack` that has the number of the new event, and `client_id` works as it does for `send`: use a new one each time, and the same one again after a lost connection.
+
+**Hiding.** `hide` takes any message out of your own view, on all your devices, and nobody else hears of it. All your connections get `hidden{conversation,n}`. Hiding it again changes nothing. There is no way back.
+
 ### Live status
 
 Between two people, status passes only once they have **both written to each other**. Until then, neither is told whether the other is online, is typing or has read anything. So nobody can watch a stranger by sending them one message.
@@ -233,27 +262,28 @@ The list says how things stand when it is sent. After that, changes arrive as th
 
 ### Errors
 
-An `error` never closes the connection. `client_id` is present when the error is about one `send`.
+An `error` never closes the connection. `client_id` is present when the error is about one `send`, `edit` or `delete`.
 
 | Code | Meaning |
 |---|---|
 | `bad_message` | Not JSON, an unknown `type`, or a missing or wrong field |
 | `bad_client_id` | `client_id` is empty or too long |
 | `bad_body` | `body` is empty or too long |
-| `no_such_user` | Nobody has the username in `to` |
+| `no_such_user` | Nobody has the username in `to`, or the other person has deleted their account |
 | `no_reply_yet` | `to` has never written to the sender, who has sent all that a stranger may. It works once they have answered |
 | `storage_full` | The sender's messages take up all the space one person may have. Sending again doesn't help |
 | `server_full` | The server has no room for more messages. Only whoever runs it can change that |
 | `no_such_conversation` | You aren't in a conversation with this id |
-| `no_such_message` | `up_to` is not the number of an event that you can see |
-| `try_again` | The server could not store or read just now. Send the same request again, a `send` with the same `client_id` |
+| `no_such_message` | `up_to` is not the number of an event that you can see. For `edit`, `delete`, `hide` and `quote`: there is no such message for you, or it is deleted |
+| `not_allowed` | You can't change this message, because someone else wrote it |
+| `try_again` | The server could not store or read just now. Send the same request again, with the same `client_id` if it had one |
 | `slow_down` | A second `sync` or `history` arrived before the first was answered |
 
 ### Limits
 
 - **Silence.** The server sends a WebSocket ping after 30 seconds without a word, and drops the connection after 60. WebSocket libraries answer pings by themselves. Most of them don't show pings to the client, so a client that has heard nothing for a minute should send a `ping`. The answer is a `pong`.
 - **Speed.** One connection may send 500 frames at once and 20 a second in the long run. Each piece of a message is a frame. The server reads anything beyond that later. Nothing is lost, but answers take longer.
-- **Storage.** The messages one person has sent may take 100 MB, each counted as its text and 200 bytes more. After that a `send` gets `storage_full`. A resend of a stored message still gets its `ack`.
+- **Storage.** The messages one person has sent may take 100 MB, each counted as its text and 200 bytes more. An edit counts 200 bytes too. After that a `send` or an `edit` gets `storage_full`. A resend of a stored message still gets its `ack`.
 - **Connections.** One person may have 20 at a time. More are closed with 1013. One person may also open 120 at once and then one a second. Beyond that the upgrade gets a 429.
 
 ### Closing

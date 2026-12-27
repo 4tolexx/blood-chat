@@ -120,11 +120,13 @@ pub fn Hub.take(mut h: Hub, events: Vec<blood_chat.hub.Event>) -> Work {
 priv fn Hub.request(h: Hub, mut work: Work, conn: blood_chat.hub.ConnId, user_id: i64, text: str) {
     match move blood_chat.protocol.parse(text) {
         .Err(refusal) => work.out.push(only(conn, refusal))
-        .Ok(.Send { client_id, to, conversation, body }) => {
+        .Ok(.Send { client_id, to, conversation, body, quote }) => {
             let place: blood_chat.conversations.Where = if conversation is .Some(id) { .Id(id) } else { .Person(blood_chat.auth.clean_username(to ?? "") ?? "") }
-            work.asked.push(conn)
-            work.orders.push(blood_chat.conversations.Order { user_id, client_id, act: .Send { to: place, body } })
+            work.order(conn, user_id, client_id, .Send { to: place, body, quote })
         }
+        .Ok(.Edit { client_id, conversation, n, body }) => work.order(conn, user_id, client_id, .Edit { conversation, n, body })
+        .Ok(.Delete { client_id, conversation, n }) => work.order(conn, user_id, client_id, .Delete { conversation, n })
+        .Ok(.Hide { conversation, n }) => work.order(conn, user_id, "", .Hide { conversation, n })
         .Ok(.Sync { after }) => if work.may_read(conn) { work.syncs.push(Sync { conn, user_id, after }) }
         .Ok(.History { conversation, before, after, limit }) => if work.may_read(conn) {
             work.stretches.push(Asked { conn, user_id, conversation, before, after, limit: limit ?? blood_chat.protocol.USUAL_HISTORY })
@@ -139,6 +141,11 @@ priv fn Hub.request(h: Hub, mut work: Work, conn: blood_chat.hub.ConnId, user_id
         }
         .Ok(.Ping) => work.out.push(only(conn, .Pong))
     }
+}
+
+priv fn Work.order(mut w: Work, conn: blood_chat.hub.ConnId, user_id: i64, move client_id: str, move act: blood_chat.conversations.Act) {
+    w.asked.push(conn)
+    w.orders.push(blood_chat.conversations.Order { user_id, client_id, act })
 }
 
 /// Whether this connection may have another page in this turn. A burst of requests could otherwise queue
@@ -162,12 +169,23 @@ pub fn Hub.saved(mut h: Hub, work: Work, saved: Option<blood_chat.conversations.
         }
         match batch.done[i] {
             .Refused(code) => out.push(only(conn, blood_chat.protocol.refusal(code, o.client_id)))
-            .Stored { conversation, event, fresh, met, circle } => {
+            .Hidden { conversation, n, fresh } => {
+                let to: Vec<blood_chat.hub.ConnId> = [conn]
+                if fresh { h.add_live(mut to, o.user_id, .Some(conn)) }
+                out.push(blood_chat.hub.Send { to, text: blood_chat.protocol.Reply.Hidden { conversation, n }.encode() })
+            }
+            .Stored { conversation, event, fresh, met, blind, circle } => {
                 h.learn(conversation, circle)
                 out.push(only(conn, .Ack { client_id: o.client_id.clone(), conversation, n: event.n, created_at: event.at }))
                 if !fresh { continue }
-                let news = blood_chat.protocol.Reply.Event { conversation, event: event.clone() }
-                h.tell(h.people(conversation), .Some(conn), move news, mut out)
+                let seeing: Vec<i64> = []
+                for id in h.people(conversation) { if !blind.contains(id) { seeing.push(id) } }
+                h.tell(seeing, .Some(conn), .Event { conversation, event: event.clone() }, mut out)
+                if blind.len() > 0 {
+                    let silent = event.clone()
+                    silent.body = ""
+                    h.tell(blind, .Some(conn), .Event { conversation, event: silent }, mut out)
+                }
                 if met is .Some(read) { h.meet(conversation, o.user_id, event.by, read, mut out) }
             }
         }
@@ -431,7 +449,8 @@ pub fn Hub.room_changed(mut h: Hub, done: Vec<blood_chat.conversations.Done>) ->
     for d in done {
         match d {
             .Refused(code) => if code == blood_chat.conversations.SERVER_FULL { h.full = true }
-            .Stored { fresh, .. } => if fresh { h.full = false }
+            .Stored { event, fresh, .. } => if fresh && event.kind != "delete" { h.full = false }
+            .Hidden { .. } => {}
         }
     }
     if h.full == was { return .None }

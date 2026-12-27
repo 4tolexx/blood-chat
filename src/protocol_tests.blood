@@ -8,14 +8,19 @@ priv fn code_of(text: str) -> str {
 }
 
 test "requests are read, and unknown keys are ignored" {
-    assert parse("{\"type\":\"send\",\"client_id\":\"a1\",\"to\":\"ben\",\"body\":\"hi\"}") == .Ok(.Send { client_id: "a1", to: .Some("ben"), conversation: .None, body: "hi" })
-    assert parse("{\"type\":\"send\",\"client_id\":\"a1\",\"conversation\":7,\"body\":\"hi\"}") == .Ok(.Send { client_id: "a1", to: .None, conversation: .Some(7), body: "hi" })
+    assert parse("{\"type\":\"send\",\"client_id\":\"a1\",\"to\":\"ben\",\"body\":\"hi\"}") == .Ok(.Send { client_id: "a1", to: .Some("ben"), conversation: .None, body: "hi", quote: .None })
+    assert parse("{\"type\":\"send\",\"client_id\":\"a1\",\"conversation\":7,\"body\":\"hi\"}") == .Ok(.Send { client_id: "a1", to: .None, conversation: .Some(7), body: "hi", quote: .None })
     assert parse("{\"after\":7,\"type\":\"sync\",\"later\":true}") == .Ok(.Sync { after: 7 })
     assert parse("{\"type\":\"history\",\"conversation\":7}") == .Ok(.History { conversation: 7, before: .None, after: .None, limit: .None })
     assert parse("{\"type\":\"history\",\"conversation\":7,\"before\":9,\"limit\":100}") == .Ok(.History { conversation: 7, before: .Some(9), after: .None, limit: .Some(100) })
     assert parse("{\"type\":\"typing\",\"conversation\":7}") == .Ok(.Typing { conversation: 7 })
     assert parse("{\"type\":\"read\",\"conversation\":7,\"up_to\":3}") == .Ok(.Read { conversation: 7, up_to: 3 })
     assert parse("{\"type\":\"ping\"}") == .Ok(.Ping)
+    let quote = blood_chat.conversations.Quote { n: 3, start: 0, end: 5 }
+    assert parse("{\"type\":\"send\",\"client_id\":\"a1\",\"conversation\":7,\"body\":\"hi\",\"quote\":{\"n\":3,\"from\":0,\"to\":5}}") == .Ok(.Send { client_id: "a1", to: .None, conversation: .Some(7), body: "hi", quote: .Some(quote) })
+    assert parse("{\"type\":\"edit\",\"client_id\":\"a1\",\"conversation\":7,\"n\":3,\"body\":\"hi\"}") == .Ok(.Edit { client_id: "a1", conversation: 7, n: 3, body: "hi" })
+    assert parse("{\"type\":\"delete\",\"client_id\":\"a1\",\"conversation\":7,\"n\":3}") == .Ok(.Delete { client_id: "a1", conversation: 7, n: 3 })
+    assert parse("{\"type\":\"hide\",\"conversation\":7,\"n\":3}") == .Ok(.Hide { conversation: 7, n: 3 })
 }
 
 test "anything else is refused with a code" {
@@ -27,6 +32,12 @@ test "anything else is refused with a code" {
         "{\"type\":\"history\",\"conversation\":7,\"after\":-3}", "{\"type\":\"history\",\"conversation\":7,\"limit\":0}", "{\"type\":\"history\",\"conversation\":7,\"limit\":101}"] {
         assert code_of(bad) == BAD_MESSAGE
     }
+    let parts: Vec<(i64, i64)> = [(3, 3), (5, 3), (-1, 3), (0, -1), (1, 0), (0, 5000)]
+    for (start, end) in parts {
+        assert code_of("{\"type\":\"send\",\"client_id\":\"a\",\"conversation\":7,\"body\":\"hi\",\"quote\":{\"n\":3,\"from\":$start,\"to\":$end}}") == BAD_MESSAGE
+    }
+    for bad in ["{\"type\":\"edit\",\"client_id\":\"a\",\"conversation\":7,\"n\":3,\"body\":\"\"}", "{\"type\":\"edit\",\"client_id\":\"a\",\"conversation\":7,\"n\":3,\"body\":\"${"x".repeat(4097)}\"}"] { assert code_of(bad) == BAD_BODY }
+    for kind in ["edit", "delete"] { assert code_of("{\"type\":\"$kind\",\"client_id\":\"\",\"conversation\":7,\"n\":3,\"body\":\"x\"}") == BAD_CLIENT_ID }
     assert code_of("{\"type\":\"send\",\"client_id\":\"\",\"to\":\"ben\",\"body\":\"hi\"}") == BAD_CLIENT_ID
     assert code_of("{\"type\":\"send\",\"client_id\":\"${"x".repeat(65)}\",\"to\":\"ben\",\"body\":\"hi\"}") == BAD_CLIENT_ID
     assert code_of("{\"type\":\"send\",\"client_id\":\"a\",\"to\":\"ben\",\"body\":\"\"}") == BAD_BODY
@@ -52,6 +63,11 @@ test "replies have the documented shape" {
     assert Reply.Read { conversation: 7, by: "ben", up_to: 3 }.encode() == "{\"type\":\"read\",\"conversation\":7,\"by\":\"ben\",\"up_to\":3}"
     assert Reply.Presence { user: "ada", online: false }.encode() == "{\"type\":\"presence\",\"user\":\"ada\",\"online\":false}"
     assert Reply.Account { changed: "email" }.encode() == "{\"type\":\"account\",\"changed\":\"email\"}"
+    assert Reply.Hidden { conversation: 7, n: 3 }.encode() == "{\"type\":\"hidden\",\"conversation\":7,\"n\":3}"
+    let answer = blood_chat.conversations.Event {
+        n: 4, kind: "message", by: "ben", at: 99, body: "yes", quote: .Some(blood_chat.conversations.Quote { n: 2, start: 0, end: 5 }), edited: .Some(6), edited_at: .Some(120),
+    }
+    assert Reply.Event { conversation: 7, event: answer }.encode() == "{\"type\":\"event\",\"conversation\":7,\"event\":{\"n\":4,\"kind\":\"message\",\"by\":\"ben\",\"at\":99,\"body\":\"yes\",\"quote\":{\"n\":2,\"from\":0,\"to\":5},\"edited\":6,\"edited_at\":120}}"
     assert Reply.Pong.encode() == "{\"type\":\"pong\"}"
     assert refusal(TRY_AGAIN, "a1").encode() == "{\"type\":\"error\",\"code\":\"try_again\",\"client_id\":\"a1\"}"
     assert refusal(BAD_MESSAGE, "").encode() == "{\"type\":\"error\",\"code\":\"bad_message\"}"

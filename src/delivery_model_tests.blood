@@ -3,13 +3,17 @@
 ///
 /// Ada sends up to two messages to Ben, and may resend any of them. Ben writes once from this device.
 /// He connects, takes the list of his two conversations a page at a time, asks for what he misses, one
-/// event at a time, and drops out at any moment. The database can fail, and an ack or a delivery can be
+/// event at a time, and drops out at any moment. Ada may also edit her first message and delete it, and
+/// whoever holds everything has to see it as it is by then. The database can fail, and an ack or a delivery can be
 /// lost on the way.
 namespace blood_chat.delivery_model
 
 /// Ada's messages are 0 and 1, and Ben's is 2.
 priv const ADAS: u8 = 2
 priv const BENS: u8 = 2
+/// Ada edits her message 0, and deletes it.
+priv const EDIT: u8 = 3
+priv const DELETE: u8 = 4
 priv const MOST: u64 = 3
 
 @derive(Eq, Hash, Copy, Show)
@@ -35,6 +39,8 @@ priv struct World {
     to: u8
     /// The newest number he has heard of.
     last: u8
+    /// What he shows of message 0: nothing yet, its first text, its new one, or that it was deleted.
+    sees: u8
 }
 
 @derive(Eq, Hash, Copy, Show)
@@ -56,7 +62,7 @@ priv enum Act {
 }
 
 @derive(Eq, Copy)
-priv enum Bug { None, AckBeforeStored, NoDeduplication, LiveAfterList, GapUnnoticed }
+priv enum Bug { None, AckBeforeStored, NoDeduplication, LiveAfterList, GapUnnoticed, EditSkipped }
 
 @derive(Copy)
 priv struct Rules { bug: Bug }
@@ -65,19 +71,33 @@ priv fn bit(n: u8) -> u8 { 1 << n }
 
 priv fn hears(rules: Rules, b: Ben) -> bool { b is .Listed || (b is .Halfway && !(rules.bug is .LiveAfterList)) }
 
-/// Ben learns of number `n` and what it holds.
+/// How message 0 stands once these are stored: as in `World.sees`.
+priv fn truth(log: Vec<u8>) -> u8 {
+    if log.contains(DELETE) { 3 } else if log.contains(EDIT) { 2 } else if log.contains(0) { 1 } else { 0 }
+}
+
+/// Ben learns of number `n` and what it holds. From the history he gets a message as it is by now.
 priv fn receive(rules: Rules, mut w: World, n: u8) {
     if n > w.last { w.last = n }
     if n == w.to + 1 || (rules.bug is .GapUnnoticed && n > w.to) {
         w.got = w.got | bit(n - 1)
         w.to = n
+        let key = w.log[(n - 1).to_u64()]
+        if key == 0 { w.sees = truth(w.log) }
+        // An older change says nothing about a message that has a newer one already.
+        if (key == EDIT || key == DELETE) && !(rules.bug is .EditSkipped) { w.sees = std.num.max(w.sees, key - 1) }
     }
+}
+
+/// Whether Ada can still do this: only to a message that is there, and nothing to one that is deleted.
+priv fn makes_sense(log: Vec<u8>, key: u8) -> bool {
+    if key == EDIT { log.contains(EDIT) || (log.contains(0) && !log.contains(DELETE)) } else { key != DELETE || log.contains(0) }
 }
 
 priv fn send(rules: Rules, s: World, key: u8, mishap: Mishap) -> Option<World> {
     let w = s.clone()
     let from_ben = key == BENS
-    if mishap is .BenDrops && w.ben is .Away { return .None }
+    if (mishap is .BenDrops && w.ben is .Away) || !makes_sense(w.log, key) { return .None }
     if mishap is .DbFails {
         if rules.bug is .AckBeforeStored { w.acked = w.acked | bit(key) }
         return .Some(w)
@@ -164,16 +184,16 @@ priv fn all_acts() -> Vec<Act> {
     }
     for mishap in [Mishap.None, .DbFails, .AckLost, .BenDrops] {
         out.push(.Reply { mishap })
-        for key in 0..ADAS { out.push(.Send { key, mishap }) }
+        for key in [0u8, 1, EDIT, DELETE] { out.push(.Send { key, mishap }) }
     }
-    for key in 0..ADAS {
+    for key in [0u8, 1, EDIT, DELETE] {
         out.push(.SendTwice { key })
         out.push(.SendDuringList { key })
     }
     out
 }
 
-priv fn start() -> World { World { log: [], acked: 0, ben: .Away, got: 0, to: 0, last: 0 } }
+priv fn start() -> World { World { log: [], acked: 0, ben: .Away, got: 0, to: 0, last: 0, sees: 0 } }
 
 impl verify.Model<World, Act> for Rules {
     fn init(_m: Self, mut out: Vec<World>) { out.push(start()) }
@@ -189,6 +209,7 @@ impl verify.Model<World, Act> for Rules {
         }
         if (s.acked & stored) != s.acked { broken.push(broke("ack", "not stored")) }
         if s.got != bit(s.to) - 1 { broken.push(broke("ben", "has a hole")) }
+        if s.to.to_u64() == s.log.len() && s.sees != truth(s.log) { broken.push(broke("text", "isn't the newest")) }
         // What he knows he misses, he asks for. So he must know.
         if (s.ben is .Halfway || s.ben is .Listed) && s.last.to_u64() != s.log.len() { broken.push(broke("ben", "doesn't know what he misses")) }
     }
@@ -226,6 +247,7 @@ priv struct Real {
     got: u8
     to: u8
     last: u8
+    sees: u8
     /// A live event came again, or after a hole that can't be there. The model has no such state, so any
     /// step that does this disagrees.
     odd: bool
@@ -237,7 +259,7 @@ priv const OTHER: i64 = 12
 
 priv fn real() -> Real {
     let ada = blood_chat.hub.ConnId { slot: 0, serial: 0 }
-    let r = Real { hub: blood_chat.chat.Hub.new(1), stored: [], keys: [], ada, ben: .None, at: 0, listed: false, serial: 1, acked: 0, got: 0, to: 0, last: 0, odd: false }
+    let r = Real { hub: blood_chat.chat.Hub.new(1), stored: [], keys: [], ada, ben: .None, at: 0, listed: false, serial: 1, acked: 0, got: 0, to: 0, last: 0, sees: 0, odd: false }
     let _ = r.hub.take([.Opened { conn: ada, owner: 1 }])
     r
 }
@@ -249,12 +271,34 @@ priv fn next_conn(mut r: Real, slot: u64) -> blood_chat.hub.ConnId {
 
 priv fn save(mut r: Real, o: blood_chat.conversations.Order) -> blood_chat.conversations.Done {
     for i in 0..r.keys.len() {
-        if r.keys[i] == o.client_id { return .Stored { conversation: OURS, event: r.stored[i].clone(), fresh: false, met: .None, circle: .None } }
+        if r.keys[i] == o.client_id { return .Stored { conversation: OURS, event: r.stored[i].clone(), fresh: false, met: .None, blind: [], circle: .None } }
     }
     r.keys.push(o.client_id.clone())
     let event = blood_chat.conversations.Event { n: r.keys.len().to_i64(), kind: "message", by: if o.user_id == 1 { "ada" } else { "ben" }, at: 0, body: "m" }
+    // The database changes the message as well, and the store's own tests say how.
+    let changed: u64 = 0
+    match o.act {
+        .Edit { n, body, .. } => {
+            event.kind = "edit"
+            event.body = body.clone()
+            event.target = .Some(n)
+            changed = n.to_u64()
+            r.stored[changed - 1].body = body.clone()
+            r.stored[changed - 1].edited = .Some(event.n)
+        }
+        .Delete { n, .. } => {
+            event.kind = "delete"
+            event.body = ""
+            event.target = .Some(n)
+            changed = n.to_u64()
+            r.stored[changed - 1].body = ""
+            r.stored[changed - 1].deleted = "author"
+            for i in 0..r.stored.len() { if r.stored[i].kind == "edit" { r.stored[i].body = "" } }
+        }
+        _ => {}
+    }
     r.stored.push(event.clone())
-    .Stored { conversation: OURS, event, fresh: true, met: .None, circle: .Some(blood_chat.conversations.Circle { pair: true, people: [1, 2] }) }
+    .Stored { conversation: OURS, event, fresh: true, met: .None, blind: [], circle: .Some(blood_chat.conversations.Circle { pair: true, people: [1, 2] }) }
 }
 
 priv fn summary(id: i64, last: i64) -> blood_chat.conversations.Summary {
@@ -286,12 +330,16 @@ priv fn turn(mut r: Real, events: Vec<blood_chat.hub.Event>, db_fails: bool) -> 
     out
 }
 
-priv fn learns(mut r: Real, n: u8) {
+priv fn learns(mut r: Real, n: u8, event: Option<blood_chat.conversations.Event>) {
     if n > r.last { r.last = n }
-    if n == r.to + 1 {
-        r.got = r.got | bit(n - 1)
-        r.to = n
-    }
+    if n != r.to + 1 { return }
+    r.got = r.got | bit(n - 1)
+    r.to = n
+    let .Some(e) = event else { return }
+    let first = r.keys.len() > 0 && e.by == "ada" && e.kind == "message" && r.keys[(n - 1).to_u64()] == "0"
+    if first { r.sees = if e.deleted != "" { 3 } else if e.edited is .Some(_) { 2 } else { 1 } }
+    if e.kind == "edit" { r.sees = std.num.max(r.sees, 2) }
+    if e.kind == "delete" { r.sees = 3 }
 }
 
 /// Both clients read what reached them.
@@ -301,16 +349,16 @@ priv fn deliver(mut r: Real, sends: Vec<blood_chat.hub.Send>, ada_reads: bool, b
         let to_ben = if r.ben is .Some(ben) { ben_reads && s.to.contains(ben) } else { false }
         if reply is .Ack { client_id, n, .. } {
             if (ada_reads && s.to.contains(r.ada)) || to_ben { r.acked = r.acked | bit((std.num.parse_u64(client_id) ?? 7).to_u8()) }
-            if to_ben { learns(mut r, n.to_u8()) }
+            if to_ben { learns(mut r, n.to_u8(), .None) }
         }
         if !to_ben { continue }
         match reply {
             .Event { event, .. } => {
                 if event.n.to_u8() <= r.last { r.odd = true }
-                learns(mut r, event.n.to_u8())
+                learns(mut r, event.n.to_u8(), .Some(event.clone()))
             }
             .Conversation { id, last, .. } => if id == OURS { r.last = std.num.max(r.last, last.to_u8()) }
-            .History { events, .. } => for e in events { learns(mut r, e.n.to_u8()) }
+            .History { events, .. } => for e in events { learns(mut r, e.n.to_u8(), .Some(e.clone())) }
             .SyncDone { last, more } => {
                 r.at = last
                 r.listed = !more
@@ -320,7 +368,13 @@ priv fn deliver(mut r: Real, sends: Vec<blood_chat.hub.Send>, ada_reads: bool, b
     }
 }
 
-priv fn sends(conn: blood_chat.hub.ConnId, key: u8, to: str) -> blood_chat.hub.Event {
+priv fn sends(r: Real, conn: blood_chat.hub.ConnId, key: u8, to: str) -> blood_chat.hub.Event {
+    if key == EDIT || key == DELETE {
+        let n: u64 = 0
+        for i in 0..r.keys.len() { if r.keys[i] == "0" { n = i + 1 } }
+        let what = if key == EDIT { "\"type\":\"edit\",\"body\":\"new\"" } else { "\"type\":\"delete\"" }
+        return .Text { conn, body: "{$what,\"client_id\":\"$key\",\"conversation\":$OURS,\"n\":$n}" }
+    }
     .Text { conn, body: "{\"type\":\"send\",\"client_id\":\"$key\",\"to\":\"$to\",\"body\":\"m\"}" }
 }
 
@@ -340,7 +394,7 @@ impl verify.Sut<World, Act> for Real {
         match a {
             .Send { key, mishap } => {
                 if mishap is .BenDrops && sut.ben is .None { fail verify.Refused {} }
-                let news = turn(mut sut, [sends(sut.ada, key, "ben")], mishap is .DbFails)
+                let news = turn(mut sut, [sends(sut, sut.ada, key, "ben")], mishap is .DbFails)
                 deliver(mut sut, news, !(mishap is .AckLost), !(mishap is .BenDrops))
                 if mishap is .BenDrops { ben_leaves(mut sut) }
                 if mishap is .AckLost {
@@ -351,19 +405,19 @@ impl verify.Sut<World, Act> for Real {
             }
             .Reply { mishap } => {
                 let .Some(ben) = sut.ben else { fail verify.Refused {} }
-                let news = turn(mut sut, [sends(ben, BENS, "ada")], mishap is .DbFails)
+                let news = turn(mut sut, [sends(sut, ben, BENS, "ada")], mishap is .DbFails)
                 let lost = mishap is .BenDrops || mishap is .AckLost
                 deliver(mut sut, news, true, !lost)
                 if lost { ben_leaves(mut sut) }
             }
             .SendTwice { key } => {
-                let news = turn(mut sut, [sends(sut.ada, key, "ben"), sends(sut.ada, key, "ben")], false)
+                let news = turn(mut sut, [sends(sut, sut.ada, key, "ben"), sends(sut, sut.ada, key, "ben")], false)
                 deliver(mut sut, news, true, true)
             }
             .SendDuringList { key } => {
                 let .Some(ben) = sut.ben else { fail verify.Refused {} }
                 if sut.listed { fail verify.Refused {} }
-                let news = turn(mut sut, [lists(sut, ben), sends(sut.ada, key, "ben")], false)
+                let news = turn(mut sut, [lists(sut, ben), sends(sut, sut.ada, key, "ben")], false)
                 deliver(mut sut, news, true, true)
             }
             .Join => {
@@ -399,7 +453,7 @@ impl verify.Sut<World, Act> for Real {
             .None => .Away
             .Some(conn) => if sut.listed { .Listed } else if sut.hub.is_live(conn) { .Halfway } else { .Fresh }
         }
-        World { log, acked: sut.acked, ben, got: if sut.odd { 255 } else { sut.got }, to: sut.to, last: sut.last }
+        World { log, acked: sut.acked, ben, got: if sut.odd { 255 } else { sut.got }, to: sut.to, last: sut.last, sees: sut.sees }
     }
 }
 
@@ -422,5 +476,6 @@ test "the rules catch the bugs they are there for" {
         verify.breaks("no deduplication", explore_with(.NoDeduplication), op: .Some("resend")),
         verify.breaks("live only after the whole list", explore_with(.LiveAfterList), op: .Some("ben")),
         verify.breaks("a gap that nobody notices", explore_with(.GapUnnoticed), op: .Some("ben")),
+        verify.breaks("an edit that is skipped", explore_with(.EditSkipped), op: .Some("text")),
     ])
 }

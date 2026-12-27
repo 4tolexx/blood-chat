@@ -711,6 +711,91 @@ const tests = {
     for (let i = 5; i < 20; i++) await a.deliver(ben.username, `n${i}`, `n${i}`);
     a.sock.destroy(); b.sock.destroy();
   },
+  async "an edited message has its newest text for everyone, also for who was away"() {
+    const { ada, ben, id } = await friends();
+    const a1 = await openLive(ada.cookie), a2 = await openLive(ada.cookie), b = await openLive(ben.cookie);
+    for (const c of [a1, a2]) assert.deepEqual(await c.json(), presence(ben, true));
+    a1.say({ type: "edit", client_id: "e1", conversation: id, n: 1, body: "hello" });
+    const { n, created_at } = await a1.acked("e1");
+    assert.equal(n, 3);
+    const edit = { n: 3, kind: "edit", by: ada.username, at: created_at, body: "hello", target: 1 };
+    for (const c of [a2, b]) assert.deepEqual(await c.json(), { type: "event", conversation: id, event: edit });
+    a1.say({ type: "edit", client_id: "e2", conversation: id, n: 1, body: "hello Ben" });
+    const second = await a1.acked("e2");
+    const late = await openLive(ben.cookie), [first, , old, last] = await late.history(id);
+    assert.deepEqual([first.body, first.edited, first.edited_at], ["hello Ben", 4, second.created_at]);
+    assert.deepEqual([old.kind, old.body, last.body], ["edit", undefined, "hello Ben"]);
+    for (const c of [a1, a2, b, late]) c.sock.destroy();
+  },
+  async "deleting takes the text from everyone, and hiding only from me"() {
+    const { ada, ben, id } = await friends();
+    const a = await openLive(ada.cookie), b1 = await openLive(ben.cookie), b2 = await openLive(ben.cookie);
+    assert.deepEqual(await a.json(), presence(ben, true));
+    a.say({ type: "delete", client_id: "d1", conversation: id, n: 1 });
+    const { n, created_at } = await a.acked("d1");
+    for (const c of [b1, b2]) assert.deepEqual(await c.json(), { type: "event", conversation: id, event: { n, kind: "delete", by: ada.username, at: created_at, target: 1 } });
+    b1.say({ type: "hide", conversation: id, n: 1 });
+    for (const c of [b1, b2]) assert.deepEqual(await c.json(), { type: "hidden", conversation: id, n: 1 });
+    b2.say({ type: "hide", conversation: id, n: 1 });
+    assert.deepEqual(await b2.json(), { type: "hidden", conversation: id, n: 1 });
+    await a.deliver(id, "only for a moment");
+    for (const c of [b1, b2]) await c.json();
+    b1.say({ type: "hide", conversation: id, n: 4 });
+    for (const c of [b1, b2]) assert.equal((await c.json()).type, "hidden");
+    await Promise.all([a, b1, b2].map((c) => c.quiet()));
+    const short = (events) => events.map(({ n, body, deleted, hidden }) => [n, body, deleted, hidden]);
+    assert.deepEqual(short(await a.history(id)), [[1, undefined, "author", undefined], [2, "hello", undefined, undefined], [3, undefined, undefined, undefined], [4, "only for a moment", undefined, undefined]]);
+    assert.deepEqual(short(await b1.history(id)), [[1, undefined, "author", true], [2, "hello", undefined, undefined], [3, undefined, undefined, undefined], [4, undefined, undefined, true]]);
+    const b3 = await openLive(ben.cookie);
+    assert.deepEqual([b3.list[0].hides, b3.list[0].newest.n], [2, 2]);
+    for (const c of [a, b1, b2, b3]) c.sock.destroy();
+  },
+  async "nobody changes what someone else wrote"() {
+    const { ada, ben, id } = await friends(), cy = await signUp();
+    const a = await open("", ada.cookie), b = await open("", ben.cookie), c = await open("", cy.cookie);
+    const refusedWith = async (x, message, code) => { x.say({ client_id: "no", conversation: id, ...message }); assert.deepEqual(await x.json(), { type: "error", code, ...(message.type !== "hide" && { client_id: "no" }) }); };
+    await refusedWith(b, { type: "edit", n: 1, body: "I owe you 100" }, "not_allowed");
+    await refusedWith(b, { type: "delete", n: 1 }, "not_allowed");
+    for (const message of [{ type: "edit", body: "x" }, { type: "delete" }, { type: "hide" }]) {
+      for (const n of [0, 3, -1, 1e15]) await refusedWith(a, { ...message, n }, "no_such_message");
+      await refusedWith(c, { ...message, n: 1 }, "no_such_conversation");
+    }
+    assert.deepEqual((await a.history(id)).map((e) => e.body), ["hi", "hello"]);
+    for (const x of [a, b, c]) x.sock.destroy();
+  },
+  async "a resend of an edit changes nothing"() {
+    const { ada, id } = await friends(), a = await open("", ada.cookie);
+    for (const body of ["one", "two"]) { a.say({ type: "edit", client_id: body, conversation: id, n: 1, body }); await a.acked(body); }
+    a.say({ type: "edit", client_id: "one", conversation: id, n: 1, body: "one" });
+    assert.equal((await a.acked("one")).n, 3);
+    a.say({ type: "delete", client_id: "gone", conversation: id, n: 1 });
+    const { n } = await a.acked("gone");
+    for (const client_id of ["gone", "again"]) { a.say({ type: "delete", client_id, conversation: id, n: 1 }); assert.equal((await a.acked(client_id)).n, n); }
+    assert.equal((await a.history(id)).length, 5);
+    a.sock.destroy();
+  },
+  async "a stranger's edits count as messages"() {
+    const ada = await signUp(), ben = await signUp(), a = await open("", ada.cookie);
+    const { conversation, n } = await a.deliver(ben.username, "hi");
+    for (let i = 0; i < 4; i++) { a.say({ type: "edit", client_id: `e${i}`, conversation, n, body: `hi ${i}` }); await a.acked(`e${i}`); }
+    a.say({ type: "edit", client_id: "e4", conversation, n, body: "look at me" });
+    assert.deepEqual(await a.json(), { type: "error", code: "no_reply_yet", client_id: "e4" });
+    // Taking it back is always possible.
+    a.say({ type: "delete", client_id: "d", conversation, n });
+    await a.acked("d");
+    a.sock.destroy();
+  },
+  async "a message can answer another one, or a part of it"() {
+    const { ada, ben, id } = await friends(), a = await openLive(ada.cookie), b = await openLive(ben.cookie);
+    assert.deepEqual(await a.json(), presence(ben, true));
+    const quote = { n: 1, from: 0, to: 2 };
+    b.say({ type: "send", client_id: "q", conversation: id, body: "hi yourself", quote });
+    await b.acked("q");
+    assert.deepEqual((await a.json()).event.quote, quote);
+    assert.deepEqual((await a.history(id)).map((e) => e.quote), [undefined, undefined, quote]);
+    for (const n of [0, 9]) { b.say({ type: "send", client_id: "r", conversation: id, body: "x", quote: { n, from: 0, to: 0 } }); assert.deepEqual(await b.json(), { type: "error", code: "no_such_message", client_id: "r" }); }
+    a.sock.destroy(); b.sock.destroy();
+  },
   async "mistakes are answered, and the connection goes on"() {
     const c = await open();
     const send = { type: "send", client_id: "e1", to: myself, body: "x" };
@@ -719,6 +804,8 @@ const tests = {
       [{ ...send, client_id: "" }, "bad_client_id"], [{ ...send, client_id: "x".repeat(65) }, "bad_client_id"],
       [{ ...send, body: "" }, "bad_body", "e1"], [{ ...send, body: "x".repeat(4097) }, "bad_body", "e1"],
       [{ ...send, conversation: 1 }, "bad_message"], [{ ...send, to: undefined }, "bad_message"],
+      [{ ...send, quote: { n: 1, from: 3, to: 3 } }, "bad_message"], [{ type: "edit", client_id: "e1", conversation: 1, n: 1, body: "" }, "bad_body", "e1"],
+      [{ type: "delete", client_id: "", conversation: 1, n: 1 }, "bad_client_id"], [{ type: "hide", conversation: 1 }, "bad_message"],
       [{ type: "typing" }, "bad_message"], [{ type: "read", conversation: 1 }, "bad_message"], [{ type: "history" }, "bad_message"],
       [{ type: "history", conversation: 1, before: 2, after: 1 }, "bad_message"], [{ type: "history", conversation: 1, limit: 101 }, "bad_message"],
       [{ type: "read", conversation: 1, up_to: 1e15 }, "no_such_message"], [{ type: "history", conversation: 1 }, "no_such_conversation"],
@@ -934,7 +1021,7 @@ const tests = {
       () => randomBytes(1 + Math.random() * 300),
       () => frame(Math.random() * 16, randomBytes(Math.random() * 200), { fin: Math.random() < 0.8 }),
       () => frame(TEXT, "[".repeat(16000)), () => frame(TEXT, '{"type":'.repeat(1500)),
-      () => frame(TEXT, JSON.stringify({ type: ["send", "sync", "read", "typing", "history", "ping", null, 7][Math.trunc(Math.random() * 8)], client_id: "\0", to: [myself, "", "é", {}][Math.trunc(Math.random() * 4)], conversation: [2 ** 53, -1, null, "1"][Math.trunc(Math.random() * 4)], body: "\ud800", after: [2 ** 63, -(2 ** 63), 1e400, 0.5, "0"][Math.trunc(Math.random() * 5)], up_to: [2 ** 63 - 1025, -1, 0][Math.trunc(Math.random() * 3)] })),
+      () => frame(TEXT, JSON.stringify({ type: ["send", "sync", "read", "typing", "history", "ping", "edit", "delete", "hide", null, 7][Math.trunc(Math.random() * 11)], client_id: "\0", to: [myself, "", "é", {}][Math.trunc(Math.random() * 4)], conversation: [2 ** 53, -1, null, "1"][Math.trunc(Math.random() * 4)], body: "\ud800", n: [2 ** 63, 1, null][Math.trunc(Math.random() * 3)], quote: [{ n: 1, from: -1, to: 2 ** 63 }, 7][Math.trunc(Math.random() * 2)], after: [2 ** 63, -(2 ** 63), 1e400, 0.5, "0"][Math.trunc(Math.random() * 5)], up_to: [2 ** 63 - 1025, -1, 0][Math.trunc(Math.random() * 3)] })),
     ];
     for (let round = 0; round < 10; round++) {
       await Promise.all(Array.from({ length: 100 }, async (_, i) => {
