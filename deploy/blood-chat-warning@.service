@@ -1,0 +1,17 @@
+# Sends an email when a service has failed. The backup and the upload name it under OnFailure.
+# Without /etc/blood-chat/warning it does nothing.
+[Unit]
+Description=Warn that %i failed
+ConditionPathExists=/etc/blood-chat/warning
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/blood-chat-warning %i
+TimeoutStartSec=10min
+UMask=0077
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict

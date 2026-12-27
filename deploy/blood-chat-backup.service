@@ -4,9 +4,11 @@
 [Unit]
 Description=Back up Blood chat
 OnSuccess=blood-chat-upload.service
+OnFailure=blood-chat-warning@%N.service
 
 [Service]
 Type=oneshot
+TimeoutStartSec=30min
 UMask=0077
 Environment=FROM=/var/lib/private/blood-chat/chat.db TO=/var/backups/blood-chat
 ExecStart=/bin/sh -euc '\

@@ -150,6 +150,20 @@ sudo systemctl start blood-chat-backup.service
 journalctl -u blood-chat-upload -n 5
 ```
 
+6. To get an email when a copy or an upload fails, set up email as described above, install the warning, and write `/etc/blood-chat/warning`, again with `chmod 600`. An upload counts as failed after eight tries in two hours. When the whole machine is down, nothing is sent.
+
+```sh
+sudo install deploy/send-warning.sh /usr/local/sbin/blood-chat-warning
+```
+
+```sh
+SMTP_PORT=465
+SMTP_USER=chat@example.com
+SMTP_PASSWORD_FILE=/etc/blood-chat/smtp-password
+MAIL_FROM=chat@example.com
+WARN=you@example.com
+```
+
 To open one, download it from the bucket and run `age -d -i backup-key.txt -o chat.db chat-….db.age`. Try it once before you rely on it. One upload can be 5 GB at most.
 
 **Updates.** Replace the program and `web/`, then restart. The database is brought up to date at startup. There is no way back to an older version except a backup. A database with accounts from before 24 December 2026 can't be brought up to date, because the server never had what the new accounts need. The server refuses to start with one and leaves it as it was.
