@@ -774,7 +774,9 @@ priv fn join(id: i64, who: i64, n: i64) needs { sql.Db } fails { sql.Error } {
         let _ = sql"INSERT INTO past(conversation_id, user_id, from_n, until_n) VALUES($id, $who, $from_n, $until_n)".exec()?
         let _ = sql"UPDATE members SET role = $role, from_n = $n, until_n = 0, left_it = 0, gone_name = '' WHERE id = $row".exec()?
     } else {
-        let _ = sql"INSERT INTO members(conversation_id, user_id, peer_id, role, from_n) VALUES($id, $who, 0, $role, $n)".exec()?
+        // Nothing before it is waiting for them, so nobody has to wait for them to read it.
+        let before = n - 1
+        let _ = sql"INSERT INTO members(conversation_id, user_id, peer_id, role, from_n, read_n) VALUES($id, $who, 0, $role, $n, $before)".exec()?
     }
     if invitation(id, who)? is .Some(i) { drop_invitation(i)? }
 }

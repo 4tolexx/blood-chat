@@ -161,6 +161,12 @@ class Tab {
     const code = { Tab: 9, Escape: 27, ArrowUp: 38, ArrowDown: 40 }[key];
     for (const type of ["keyDown", "keyUp"]) await this.call("Input.dispatchKeyEvent", { type, key, code: key, windowsVirtualKeyCode: code, modifiers: shift ? 8 : 0 });
   }
+  /** Sends something past the page, to get to where a check begins. */
+  tell(message) { return this.eval(`sockets.at(-1).send(JSON.stringify({ client_id: crypto.randomUUID(), ...${JSON.stringify(message)} }))`); }
+  /** What stands in the middle of a conversation about its members. */
+  changes() { return this.texts("#messages .change .what"); }
+  tells(text) { return this.until(`"${text}"`, `[...document.querySelectorAll("#messages .change .what")].at(-1)?.innerText === ${JSON.stringify(text)}`); }
+  row(text) { return this.until(`a row with "${text}"`, `[...document.querySelectorAll("#talks a")].some((a) => a.innerText.includes(${JSON.stringify(text)}))`); }
   /** Waits for the message with this number to say `text`. */
   says(n, text) { return this.until(`message ${n} to say "${text}"`, `document.querySelector('#messages li[data-n="${n}"]:not(.waiting) .body')?.textContent === ${JSON.stringify(text)}`); }
   quotes(n, text) { return this.until(`message ${n} to quote "${text}"`, `document.querySelector('#messages li[data-n="${n}"] .quote span')?.textContent === ${JSON.stringify(text)}`); }
@@ -258,6 +264,26 @@ async function couple(one, two, options) {
   await b.say("Hello yourself");
   await a.says(2, "Hello yourself");
   return [a, b];
+}
+
+/** People who are all in a group of the first one, which is open for all of them. The first event is number 1, and adding them the next ones. */
+async function company(names, options) {
+  const all = await Promise.all(names.map(async (name) => { const t = await Tab.open(await profile(), { before: WATCHED, ...options }); await t.signUp(name); return t; })), [first, ...others] = all;
+  for (const [i, t] of others.entries()) {
+    await first.tell({ type: "send", to: names[i + 1], body: "Hello" });
+    await t.row(names[0]);
+    await t.tell({ type: "send", to: names[0], body: "Hello yourself" });
+    await first.row("Hello yourself");
+  }
+  await first.tell({ type: "create", name: "Trip" });
+  await first.row("Trip");
+  const id = await first.eval(`document.querySelector('#talks a[href^="#group-"]').hash.split("-")[1]`);
+  for (const [i, t] of others.entries()) {
+    await first.tell({ type: "add", conversation: Number(id), user: names[i + 1] });
+    await t.row("Trip");
+  }
+  for (const t of all) { await t.eval(`location.hash = "group-${id}"`); await t.until("the group", `document.getElementById('peer').innerText === 'Trip' && document.getElementById('peer-status').innerText === '${names.length} people'`); }
+  return { id: Number(id), all };
 }
 
 const PASSWORD = "correct horse battery", NEW_PASSWORD = "staple of another kind";
@@ -1199,6 +1225,245 @@ const chatChecks = [
     await ada.ready();
   }],
   ...together(
+  ["three people talk in a group", async () => {
+    const [a, b] = await couple("gala", "hugo"), c = await Tab.open(await profile(), { before: WATCHED });
+    await c.signUp("ines");
+    await a.click("#group-new");
+    await a.until("the window", "document.getElementById('making').open && document.activeElement.id === 'making-name'");
+    await a.call("Input.insertText", { text: "Trip to Róma" });
+    await a.click("#making-people label");
+    await a.type("#making-who", "Ines");
+    await a.click("#making-add");
+    await a.until("both to be chosen", "[...document.querySelectorAll('#making-people input:checked')].map((e) => e.value).sort().join() === 'hugo,ines'");
+    await a.type("#making-who", "nobody_at_all");
+    await a.click("#making-add");
+    await a.error("making-error", "Nobody here is called nobody_at_all.");
+    // A name that nobody has holds the group up. One that is right is taken along without the button beside it.
+    await a.click("#making-go");
+    await sleep(200); assert.ok(await a.visible("#making-form"));
+    await a.click('#making-people input[value="ines"]');
+    await a.eval("document.getElementById('making-who').select()"); await a.call("Input.insertText", { text: "ines" });
+    await a.click("#making-go");
+    await a.until("what came of it", "document.querySelectorAll('#making-done li').length === 2 && ![...document.querySelectorAll('#making-done li')].some((e) => e.innerText.includes('…'))");
+    assert.deepEqual((await a.texts("#making-done li div")).map((t) => t.replace(/\s+/g, " ")).sort(), ["hugo Added", "ines Invited"]);
+    await a.click("#making-open");
+    await a.until("the group", "location.hash.startsWith('#group-') && !document.getElementById('making').open && document.getElementById('peer-status').innerText === '2 people'");
+    const group = await a.eval("location.hash");
+    assert.deepEqual(await a.changes(), ["You made the group “\u2068Trip to Róma\u2069”", "You added hugo"]);
+    // Whoever is only asked hears of it in the list.
+    await c.row("gala invites you");
+    await b.eval(`location.hash = "${group}"`); await c.eval(`location.hash = "${group}"`);
+    await c.until("the question", "document.getElementById('invitation').checkVisibility()");
+    assert.match(await c.text("#invitation p"), /^gala invites you to .?Trip to Róma.?\. 2 people are in it\.$/);
+    assert.ok(!(await c.visible("#composer")));
+    await c.click("#join");
+    await a.tells("ines joined"); await c.tells("You joined");
+    await c.until("the field", "document.activeElement.id === 'body' && document.getElementById('peer-status').innerText === '3 people'");
+    await a.say("Hello both");
+    await a.say("Who drives?");
+    for (const t of [b, c]) await t.says(5, "Who drives?");
+    await b.say("Me"); await c.say("Not me");
+    for (const t of [a, b, c]) await t.says(7, "Not me");
+    // A name above each run of someone else, and none above my own.
+    assert.deepEqual((await a.texts("#messages .by")).filter(Boolean), ["hugo", "ines"]);
+    assert.deepEqual((await c.texts("#messages .by")).filter(Boolean), ["gala", "hugo"]);
+    await b.eval("location.hash = ''"); await b.row("ines: Not me");
+    await b.eval(`location.hash = "${group}"`); await b.ready();
+    await b.type("#body", "I"); await a.until("who is writing", "document.getElementById('peer-status').innerText === 'hugo is writing'");
+    await c.type("#body", "I"); await a.until("both", "/^(hugo and ines|ines and hugo) are writing$/.test(document.getElementById('peer-status').innerText)");
+    // The window of the group. Only its admin can change it.
+    await b.click("#peer button");
+    await b.until("the window", "document.getElementById('group').open");
+    assert.deepEqual((await b.texts("#group-people li div")).map((t) => t.replace(/\s+/g, " ")), ["gala Admin", "hugo You", "ines"]);
+    assert.ok(!(await b.visible("#group-add")) && !(await b.visible("#group-rename")) && await b.visible("#group-leave"));
+    await a.click("#peer button");
+    await a.click('#group-people [data-user="ines"] .remove'); await a.click("#sure-yes");
+    await c.tells("gala removed you"); await b.tells("gala removed ines");
+    await a.click('#group-people [data-user="hugo"] .promote'); await a.click("#sure-yes");
+    await b.tells("gala made you an admin");
+    await b.until("the buttons of an admin", "document.getElementById('group-add').checkVisibility()");
+    await a.click("#group-rename summary");
+    await a.eval("document.getElementById('group-name').select()"); await a.call("Input.insertText", { text: "Róma" }); await a.enter();
+    await b.tells("gala changed the name to “\u2068Róma\u2069”");
+    await b.until("the new name", "document.getElementById('peer').innerText === 'Róma' && document.getElementById('group-title').innerText === 'Róma'");
+    // Whoever is out has the old one, and can still read.
+    assert.equal(await c.text("#peer"), "Trip to Róma");
+    assert.ok(!(await c.visible("#composer")) && (await c.text("#gone")).includes("no longer in this group") && await c.count("#messages li") > 4);
+    await a.eval("document.getElementById('group').close()");
+    // An admin can take a message of someone else from everyone.
+    await a.act(6, "delete"); await a.click("#remove-now");
+    await b.says(6, "Deleted by an admin");
+    for (const t of [a, b, c]) await t.close();
+  }],
+  ["an invitation can be accepted or declined", async () => {
+    const { id, all: [a, b] } = await company(["juno", "karl"]), c = await Tab.open(await profile(), { before: WATCHED, width: 390, height: 760 });
+    await c.signUp("lena");
+    await a.click("#peer button"); await a.type("#group-who", "lena"); await a.enter();
+    await a.error("group-done", "lena was invited.");
+    await a.until("who is asked", "document.querySelector('#group-asked li')?.innerText.includes('lena')");
+    assert.ok(!(await b.count("#group-asked li")));
+    await c.row("juno invites you");
+    assert.equal(await c.eval("document.title"), "(1) Blood chat");
+    await c.click("#talks a"); await c.fits("an invitation");
+    await c.click("#decline");
+    await c.until("the list", "location.hash === '' && document.querySelectorAll('#talks a').length === 0 && document.title === 'Blood chat'");
+    await a.until("nobody asked", "!document.querySelector('#group-asked li')");
+    await a.type("#group-who", "lena"); await a.enter();
+    await a.error("group-error", "lena can’t be asked again.");
+    // Taken back while they look at it.
+    const d = await Tab.open(await profile(), { before: WATCHED });
+    await d.signUp("milo");
+    await a.eval("document.getElementById('group-who').select()"); await a.call("Input.insertText", { text: "milo" }); await a.enter();
+    await d.row("juno invites you"); await d.click("#talks a");
+    await d.until("the question", "document.getElementById('invitation').checkVisibility()");
+    await a.click("#group-asked button");
+    await d.until("the list", "location.hash === '' && document.querySelectorAll('#talks a').length === 0");
+    // Nobody finds a group by its address.
+    await d.eval(`location.hash = "group-${id}"`);
+    await d.until("the list again", "location.hash === '' && document.getElementById('status').textContent.includes('You aren’t in that group')");
+    for (const t of [a, b, c, d]) await t.close();
+  }],
+  ["removed while offline: what I wrote says why it wasn't sent", async () => {
+    const { id, all: [a, b] } = await company(["nadia", "otto"]);
+    await b.cut(true);
+    await b.say("Am I still in?");
+    await a.tell({ type: "remove", conversation: id, user: "otto" });
+    await a.tells("You removed otto");
+    await a.say("Now he is gone");
+    await b.cut(false); await b.eval("dispatchEvent(new Event('online'))");
+    await b.until("why not", "document.querySelector('#messages .failed .note')?.innerText === 'Not sent. You are no longer in this group.'");
+    await b.tells("nadia removed you");
+    const sent = await b.eval("said.filter((m) => m.type === 'send' && m.body === 'Am I still in?').length");
+    await sleep(2500);
+    assert.equal(await b.eval("said.filter((m) => m.type === 'send' && m.body === 'Am I still in?').length"), sent, "it is tried without end");
+    assert.ok(!(await b.text("#messages")).includes("Now he is gone") && !(await b.visible("#composer")));
+    // Back again, both times are there and what was between isn't.
+    await a.tell({ type: "add", conversation: id, user: "otto" });
+    await b.tells("nadia added you");
+    await b.until("the field", "document.getElementById('composer').checkVisibility()");
+    await a.say("Welcome back"); await b.says(6 , "Welcome back");
+    assert.deepEqual(await b.changes(), ["nadia added you", "nadia removed you", "nadia added you"]);
+    await b.call("Page.reload"); await b.ready(); await b.says(6, "Welcome back");
+    assert.deepEqual(await b.changes(), ["nadia added you", "nadia removed you", "nadia added you"]);
+    for (const t of [a, b]) await t.close();
+  }],
+  ["a group called pina isn't pina", async () => {
+    const [a, b] = await couple("odin", "pina", { width: 320, height: 568 });
+    const wide = "W".repeat(64), html = "<img src=x onerror=alert(1)>", names = ["pina", "Same", "Same", html, "\u202egnol si eman siht \u05d0", "שלום לכולם", wide];
+    for (const name of names) await a.tell({ type: "create", name });
+    await a.eval("location.hash = ''");
+    await a.until("all of them", `document.querySelectorAll('#talks a').length === ${names.length + 1}`);
+    assert.deepEqual((await a.texts('#talks a[href^="#group-"] bdi')).sort(), [...names].sort());
+    // A person has a letter, and a group two people. Whoever hears the page is told as well.
+    assert.equal(await a.eval(`document.querySelector('#talks a[href="#pina"] .face').textContent`), "p");
+    assert.equal(await a.count('#talks a[href^="#group-"] .face use[href="#i-people"]'), names.length);
+    assert.equal(await a.eval(`document.querySelector('#talks a[href="#pina"] .name').textContent`), "pina (online)");
+    assert.ok((await a.eval(`[...document.querySelectorAll('#talks a[href^="#group-"] .name')].map((e) => e.textContent)`)).includes("pina (group)"));
+    for (const size of [...SIZES, [1280, 800]]) { await a.size(size); await a.fits(`names in the list at ${size}`); }
+    await a.size([320, 568]);
+    for (const name of names) {
+      await a.eval(`[...document.querySelectorAll('#talks a[href^="#group-"]')].find((e) => e.querySelector('bdi').textContent === ${JSON.stringify(name)}).click()`);
+      await a.until(name, `document.getElementById('peer').textContent === ${JSON.stringify(name)}`);
+      await a.fits(`the group ${name}`);
+      await a.click("#peer button"); await a.fits(`the window of ${name}`);
+      await a.eval("document.getElementById('group').close(); location.hash = ''");
+    }
+    assert.equal(await a.count("#talk img, #people img, dialog img"), 0);
+    await a.shot("group-names");
+    // Searching for the name finds both, and Enter still goes to the person.
+    await a.type("#find-name", "pina"); assert.equal(await a.count("#talks a"), 2);
+    await a.enter(); await a.until("the person", "location.hash === '#pina'");
+    // A name that is too long is counted in bytes.
+    await a.eval("location.hash = ''"); await a.click("#group-new"); await a.until("the window", "document.getElementById('making').open");
+    await a.call("Input.insertText", { text: "é".repeat(65) }); await a.click("#making-go"); await a.error("making-error", "That name is too long.");
+    await a.close(); await b.close();
+  }],
+  ["two ticks once everyone has read it", async () => {
+    const { id, all: [a, b, c] } = await company(["rosa", "sven", "tara"]);
+    await b.eval("location.hash = ''"); await c.eval("location.hash = ''");
+    await a.say("Read me");
+    const state = `document.querySelector('#messages li[data-n="4"] .note')?.innerText`;
+    await a.until("one tick", `${state}?.includes("Sent")`);
+    const seen = (t) => t.until("it to be read", `document.querySelector('#messages li[data-n="4"]') !== null && said.some((m) => m.type === 'read' && m.up_to === 4)`);
+    await b.eval(`location.hash = "group-${id}"`); await seen(b); await sleep(300);
+    assert.ok((await a.eval(state)).includes("Sent"), "one of two has read it");
+    await c.eval(`location.hash = "group-${id}"`); await seen(c);
+    await a.until("two ticks", `${state}.includes("Read")`);
+    // Someone who comes later never had it, so it stays read.
+    const d = await Tab.open(await profile(), { before: WATCHED }); await d.signUp("umar");
+    await a.tell({ type: "send", to: "umar", body: "Hi" }); await d.row("rosa"); await d.tell({ type: "send", to: "rosa", body: "Hi" }); await a.row("umar");
+    await a.tell({ type: "add", conversation: id, user: "umar" }); await a.tells("You added umar"); await sleep(200);
+    assert.ok((await a.eval(state)).includes("Read"));
+    for (const t of [a, b, c, d]) await t.close();
+  }],
+  ["leaving asks first, and what was said stays readable", async () => {
+    const { all: [a, b] } = await company(["valda", "wilhelmina"], { width: 390, height: 760 });
+    await a.say("Bye then"); await b.says(3, "Bye then");
+    await a.click("#peer button");
+    // On the smallest phone the buttons beside a name leave it alone.
+    await a.size([320, 568]); await a.fits("the window of a group");
+    assert.ok(await a.eval(`(() => { const li = document.querySelector('#group-people [data-user="wilhelmina"]'), text = document.createRange(); text.selectNodeContents(li.querySelector("b")); const n = text.getBoundingClientRect(), c = li.querySelector(".can").getBoundingClientRect(); return n.right <= c.left || n.bottom <= c.top; })()`), "the buttons cover the name");
+    await a.size([390, 760]);
+    await a.click("#group-leave");
+    await a.until("the question", "document.getElementById('sure').open");
+    await a.fits("the question"); await a.click("#sure-no");
+    assert.ok(await a.visible("#group-people")); await a.click("#group-leave"); await a.click("#sure-yes");
+    await a.until("the end", "!document.getElementById('group').open && document.getElementById('gone').checkVisibility() && !document.getElementById('composer').checkVisibility()");
+    await a.tells("You left. wilhelmina is an admin now"); await b.tells("valda left. You are an admin now");
+    await b.say("Alone at last"); await sleep(200);
+    await a.call("Page.reload"); await a.ready(); await a.says(3, "Bye then");
+    assert.ok(!(await a.text("#messages")).includes("Alone at last") && !(await a.visible("#composer")));
+    // Nothing can be answered or changed any more, but still be put away.
+    assert.equal(await a.eval(`document.querySelector('#messages li[data-n="3"] .reply').hidden`), true);
+    await a.act(3, "hide"); await a.until("it to go", `!document.querySelector('#messages li[data-n="3"]')`);
+    assert.equal(await a.count("#peer button"), 0);
+    for (const t of [a, b]) await t.close();
+  }],
+  ["an unknown kind says that the page needs an update and breaks nothing", async () => {
+    const [a, b] = await couple("xaver", "yorick");
+    await a.eval(`{ const s = sockets.at(-1), says = (m) => s.onmessage({ data: JSON.stringify(m) });
+      says({ type: "conversation", id: 77, kind: "channel", name: "News", role: "reader", first: 1, last: 4, read: 0, hides: 0, members: [], unread: 4 });
+      says({ type: "event", conversation: 77, event: { n: 5, kind: "poll", by: "yorick", at: 1, body: "?" } });
+      says({ type: "something_new" }); }`);
+    await a.until("the advice", "document.getElementById('status').textContent === 'There is a new version of this page. Reload it.'");
+    // An event that this page doesn't know is counted, and not shown.
+    await a.eval(`import("/chat.js").then(() => { const s = sockets.at(-1), id = said.find((m) => m.conversation)?.conversation; s.onmessage({ data: JSON.stringify({ type: "event", conversation: id, event: { n: 3, kind: "poll", by: "yorick", at: Date.now(), body: "?" } }) }); })`);
+    await sleep(100);
+    assert.equal(await a.count("#talks a"), 1); assert.equal(await a.count("#messages li"), 2);
+    await a.close(); await b.close();
+  }],
+  ["a deleted account has left", async () => {
+    const { all: [a, b, c] } = await company(["zara", "abdul", "boris"]);
+    await a.say("I made this"); await b.says(4, "I made this");
+    await a.menu("settings-open"); await a.part("delete"); await a.click("#delete-start"); await a.type("#delete-password", PASSWORD); await a.click("#delete-now");
+    await b.tells("Deleted account left. You are an admin now"); await c.tells("Deleted account left. abdul is an admin now");
+    await b.until("two people", "document.getElementById('peer-status').innerText === '2 people'");
+    assert.ok(await b.visible("#composer"));
+    await b.call("Page.reload"); await b.ready(); await b.says(4, "I made this");
+    assert.ok(!(await b.text("#messages")).includes("zara") && (await b.text("#messages .by")) === "Deleted account");
+    await b.close(); await c.close(); await call("Target.closeTarget", { targetId: a.targetId }); tabs.delete(a.session);
+  }],
+  ["a group of three is made by keyboard alone", async () => {
+    const [a, b] = await couple("cleo", "dirk"), c = await Tab.open(await profile(), { before: WATCHED });
+    await c.signUp("ella");
+    const at = () => a.eval("document.activeElement.id"), to = async (id) => { for (let i = 0; i < 12 && await at() !== id; i++) await a.key("Tab"); assert.equal(await at(), id); };
+    await a.eval("document.getElementById('group-new').focus()"); await a.enter();
+    await a.until("the name", "document.activeElement.id === 'making-name'");
+    await a.call("Input.insertText", { text: "Keys" }); await a.key("Tab");
+    assert.equal(await a.eval("document.activeElement.value"), "dirk");
+    for (const type of ["keyDown", "keyUp"]) await a.call("Input.dispatchKeyEvent", { type, key: " ", code: "Space", windowsVirtualKeyCode: 32, text: type === "keyDown" ? " " : undefined });
+    await to("making-who"); await a.call("Input.insertText", { text: "ella" }); await a.enter();
+    // Enter in this field adds the person, and doesn't make the group yet.
+    await a.until("ella", "document.querySelectorAll('#making-people input:checked').length === 2 && document.activeElement.id === 'making-who' && document.activeElement.value === ''");
+    await to("making-go"); await a.enter();
+    await a.until("the end", "document.activeElement.id === 'making-open'");
+    await a.enter();
+    await a.until("the group", "location.hash.startsWith('#group-') && document.activeElement.id === 'body'");
+    await b.row("Keys"); await c.row("cleo invites you");
+    for (const t of [a, b, c]) await t.close();
+  }],
+  ),
+  ...together(
   ["one tick is sent, two are read", async () => {
     const [moe, pam] = [await Tab.open(await profile()), await Tab.open(await profile(), { width: 390, height: 760, dark: true })];
     await moe.signUp("moe"); await pam.signUp("pam");
@@ -1245,6 +1510,8 @@ const chatChecks = [
     const sam = await noBrowser("sam");
     await greet(roy, "sam");
     await sam.send("roy", Array.from({ length: 60 }, (_, i) => `Note ${i + 1}`));
+    // What comes after the conversation is opened is news, and may move.
+    await roy.row("Note 60");
     await roy.eval("location.hash = 'sam'");
     await roy.until("the newest", "[...document.querySelectorAll('#messages .body')].at(-1)?.textContent === 'Note 60'");
     const place = () => roy.eval("(() => { const s = document.getElementById('scroll'); return [s.scrollTop, s.scrollHeight - s.scrollTop - s.clientHeight < 2]; })()");
@@ -1637,7 +1904,8 @@ const chatChecks = [
     assert.equal(await gone.remove(), 204);
     await una.call("Page.reload");
     await una.until("all of them", "document.querySelectorAll('#talks li').length === 3 && [...document.querySelectorAll('.count')].some((e) => e.textContent === '99+') && document.querySelector('#talks').textContent.includes('Deleted account')");
-    const over = () => una.eval(`(() => { const list = document.getElementById("talks").getBoundingClientRect(); return [...document.querySelectorAll("#talks li *")].filter((e) => !e.closest(".sr") && e.getBoundingClientRect().width).filter((e) => { const r = e.getBoundingClientRect(); return r.left < list.left || r.right > list.right; }).map((e) => e.outerHTML.slice(0, 80)); })()`);
+    // A long name goes on inside of the element that cuts it off, which is what counts.
+    const over = () => una.eval(`(() => { const list = document.getElementById("talks").getBoundingClientRect(); return [...document.querySelectorAll("#talks li *")].filter((e) => !e.closest(".sr, bdi") && e.getBoundingClientRect().width).filter((e) => { const r = e.getBoundingClientRect(); return r.left < list.left || r.right > list.right; }).map((e) => e.outerHTML.slice(0, 80)); })()`);
     for (const size of [[320, 568], [390, 760], [768, 1024], [844, 390]]) {
       await una.size(size);
       assert.deepEqual(await over(), [], `at ${size}`);

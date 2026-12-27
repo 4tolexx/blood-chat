@@ -34,6 +34,7 @@
   <symbol id="i-down" viewBox="0 0 24 24"><path d="m6 9.5 6 6 6-6"/></symbol>
   <symbol id="i-close" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
   <symbol id="i-person" viewBox="0 0 24 24"><circle cx="12" cy="8.2" r="3.9"/><path d="M4.8 20c.6-3.8 3.4-5.8 7.2-5.8s6.6 2 7.2 5.8"/></symbol>
+  <symbol id="i-people" viewBox="0 0 24 24"><circle cx="9" cy="8.5" r="3.4"/><path d="M2.8 19c.5-3.3 2.9-5 6.2-5s5.7 1.7 6.2 5M15.4 5.4a3.4 3.4 0 0 1 0 6.2M17.3 14.4c2.2.6 3.6 2.2 3.9 4.6"/></symbol>
   <symbol id="i-leave" viewBox="0 0 24 24"><path d="M10 4.5H6.5a2 2 0 0 0-2 2v11a2 2 0 0 0 2 2H10M15 8l4 4-4 4M19 12H9.5"/></symbol>
   <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10.5" width="14" height="9.5" rx="2.5"/><path d="M8.3 10.5V8a3.7 3.7 0 0 1 7.4 0v2.5"/></symbol>
   <symbol id="i-key" viewBox="0 0 24 24"><circle cx="8" cy="15.5" r="4"/><path d="m11 12.5 8-8M15.5 8l3 3"/></symbol>
@@ -169,6 +170,7 @@
   <nav id="people" aria-label="Conversations">
     <header>
       <h1>Chats</h1>
+      <button id="group-new" type="button" class="round" aria-label="New group"><svg class="icon" aria-hidden="true"><use href="#i-people"/></svg></button>
       <button id="self" type="button" aria-label="Menu" aria-controls="menu" aria-expanded="false"></button>
       <div id="menu" hidden>
         <p>Logged in as <strong id="me"></strong></p>
@@ -206,7 +208,12 @@
       <ol id="messages" role="log" aria-label="Messages"></ol>
       <p id="writing" class="writing" aria-hidden="true" hidden><i></i></p>
     </div>
-    <p id="gone" hidden>This account was deleted. You can read what was written, but nobody gets an answer any more.</p>
+    <p id="gone" hidden></p>
+    <div id="invitation" hidden>
+      <p id="invitation-text"></p>
+      <button id="join" type="button">Join</button>
+      <button id="decline" type="button" class="soft">Decline</button>
+    </div>
     <form id="composer">
       <label for="body" class="sr">Message</label>
       <div id="answering" hidden>
@@ -233,6 +240,68 @@
     <p>The text is taken from everyone who hasn’t seen it. Whoever has read it may remember or have copied it.</p>
     <button id="remove-now" value="yes">Delete it</button>
     <button class="plain" value="" autofocus>Keep it</button>
+  </form>
+</dialog>
+
+<dialog id="making" aria-labelledby="making-title">
+  <form id="making-form" novalidate>
+    <h2 id="making-title">New group</h2>
+    <label for="making-name">Name</label>
+    <input id="making-name" autocomplete="off" maxlength="128">
+    <div id="making-people" role="group" aria-label="People you know"></div>
+    <label for="making-who">Someone by username</label>
+    <div class="beside">
+      <input id="making-who" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32" enterkeyhint="done">
+      <button id="making-add" type="button" class="soft">Add</button>
+    </div>
+    <p id="making-error" class="error" role="alert"></p>
+    <button id="making-go">Make the group</button>
+    <button id="making-close" type="button" class="plain">Cancel</button>
+  </form>
+  <div id="making-end" hidden>
+    <h2 id="making-name-again"></h2>
+    <p>Whoever has written with you is added at once. Anyone else is asked first.</p>
+    <ul id="making-done" class="places" aria-live="polite"></ul>
+    <button id="making-open" type="button">Open the group</button>
+  </div>
+</dialog>
+
+<dialog id="group" aria-labelledby="group-title">
+  <header>
+    <h2 id="group-title" tabindex="-1" autofocus></h2>
+    <button id="group-close" type="button" class="round" aria-label="Close"><svg class="icon" aria-hidden="true"><use href="#i-close"/></svg></button>
+  </header>
+  <ul id="group-people" class="places" aria-label="People"></ul>
+  <section id="group-waiting" hidden>
+    <h3>Asked to join</h3>
+    <ul id="group-asked" class="places"></ul>
+  </section>
+  <form id="group-add">
+    <label for="group-who">Add someone by username</label>
+    <div class="beside">
+      <input id="group-who" autocomplete="off" autocapitalize="none" spellcheck="false" maxlength="32" enterkeyhint="done">
+      <button class="soft">Add</button>
+    </div>
+  </form>
+  <p id="group-error" class="error" role="alert"></p>
+  <p id="group-done" role="status"></p>
+  <details id="group-rename">
+    <summary><svg class="icon" aria-hidden="true"><use href="#i-pen"/></svg><span>Rename</span><svg class="icon" aria-hidden="true"><use href="#i-down"/></svg></summary>
+    <div><form id="group-rename-form" novalidate>
+      <label for="group-name">New name</label>
+      <input id="group-name" autocomplete="off" maxlength="128">
+      <button>Rename</button>
+    </form></div>
+  </details>
+  <button id="group-leave" type="button"><svg class="icon" aria-hidden="true"><use href="#i-leave"/></svg>Leave this group</button>
+</dialog>
+
+<dialog id="sure" aria-labelledby="sure-title">
+  <form method="dialog">
+    <h2 id="sure-title"></h2>
+    <p id="sure-text"></p>
+    <button id="sure-yes" value="yes"></button>
+    <button id="sure-no" class="plain" value="" autofocus>Cancel</button>
   </form>
 </dialog>
 

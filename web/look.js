@@ -36,11 +36,15 @@ export function icon(name) {
 export const isGone = (name) => /^deleted-[0-9]+$/.test(name);
 export const nameFor = (name) => (isGone(name) ? "Deleted account" : name);
 
+/** What a group is called in the address and in the page. No username has a hyphen. */
+export const isGroup = (key) => /^group-[0-9]+$/.test(key);
+
 const TINTS = ["amber", "green", "teal", "violet", "olive", "sand"];
-/** A circle with the initial of a person, whose colour comes from the name, so that it is the same everywhere. */
+/** A circle with the initial of a person, whose colour comes from the name, so that it is the same everywhere. A group
+    has two people in it, so that it can't be taken for one of its own name. */
 export function face(name, online = false) {
   const tint = isGone(name) ? "grey" : TINTS[[...name].reduce((sum, letter) => sum + letter.codePointAt(0), 0) % TINTS.length];
-  return el("span", { className: `face ${tint}${online ? " online-now" : ""}`, ariaHidden: "true" }, isGone(name) ? "" : name[0]);
+  return el("span", { className: `face ${tint}${online ? " online-now" : ""}`, ariaHidden: "true" }, isGroup(name) ? icon("people") : isGone(name) ? "" : name[0]);
 }
 
 /** Shows words in a place that can be below what is seen on a small screen. */

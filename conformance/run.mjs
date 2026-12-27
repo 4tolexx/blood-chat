@@ -635,12 +635,12 @@ const tests = {
     assert.deepEqual(made.how, { ...stands, role: "admin", first: 1, last: 0, members: [person(ada, "admin")] });
     assert.deepEqual({ ...made.event, at: 0 }, { n: 1, kind: "created", by: ada.username, at: 0, body: "Trip to Róma" });
     assert.equal((await a2.hears()).event.n, 1);
-    const added = await a.change("add", { conversation: id, user: ben.username.toUpperCase() }), both = [person(ada, "admin"), person(ben, "member")];
+    const added = await a.change("add", { conversation: id, user: ben.username.toUpperCase() }), both = [person(ada, "admin"), person(ben, "member", 1)];
     assert.deepEqual(added.how, { ...stands, role: "admin", first: 1, last: 1, members: both });
     await a2.hears();
     const his = await b.hears();
     // Being in it together doesn't say who is online: that is in the conversation of the two.
-    assert.deepEqual(his.how, { ...stands, role: "member", first: 2, last: 1, members: both });
+    assert.deepEqual(his.how, { ...stands, role: "member", first: 2, last: 1, read: 1, members: both });
     assert.deepEqual({ ...his.event, at: 0 }, { n: 2, kind: "added", by: ada.username, at: 0, user: ben.username });
     // Messages, answers, typing and read positions work as they do between two.
     assert.equal((await b.deliver(id, "hello all")).n, 3);
@@ -658,10 +658,10 @@ const tests = {
     // The same name again is nothing new.
     assert.deepEqual(await a.change("rename", { conversation: id, name: "Róma" }), { id, n: 0 });
     const up = await a.change("promote", { conversation: id, user: ben.username });
-    assert.deepEqual(up.how.members, [person(ada, "admin", 3), person(ben, "admin")]); await a2.hears(); assert.equal((await b.hears()).how.role, "admin");
+    assert.deepEqual(up.how.members, [person(ada, "admin", 3), person(ben, "admin", 1)]); await a2.hears(); assert.equal((await b.hears()).how.role, "admin");
     const gone = await a.change("remove", { conversation: id, user: ada.username });
     assert.deepEqual([gone.how.role, gone.how.members, gone.how.last], ["left", [], 6]); assert.deepEqual(lines([gone.event], ada), ["7 left a"]);
-    assert.equal((await a2.hears()).how.role, "left"); assert.deepEqual((await b.hears()).how.members, [person(ben, "admin")]);
+    assert.equal((await a2.hears()).how.role, "left"); assert.deepEqual((await b.hears()).how.members, [person(ben, "admin", 1)]);
     // Whoever has left can still read their part, and does nothing else.
     await b.deliver(id, "alone"); await a.quiet(); await a2.quiet(1);
     a.say({ type: "send", client_id: "x", conversation: id, body: "me too" });
@@ -834,7 +834,7 @@ const tests = {
     a.say({ type: "read", conversation: id, up_to: 3 }); await a.json(); await b.json();
     await a.change("add", { conversation: id, user: cy.username }); await b.hears();
     // Nor how far the others had read by then.
-    assert.deepEqual((await c.hears()).how.members.map((m) => m.read), [0, 0, 0]);
+    assert.deepEqual((await c.hears()).how.members.map((m) => m.read), [0, 0, 3]);
     a.say({ type: "edit", client_id: "e", conversation: id, n: 3, body: "still before cy" }); await a.acked("e");
     assert.equal((await b.json()).event.body, "still before cy");
     assert.deepEqual(lines([(await c.json()).event], ada, ben, cy), ["5 edit a #3"]);

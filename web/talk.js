@@ -1,7 +1,9 @@
 // The list of conversations and the one that is open: draws what `Chat` knows, and passes on what the person writes.
 // Text from people only ever goes in through `textContent`.
 import { isPerson } from "/account.js";
-import { arrange, clock, dayOf, el, face, fly, icon, isGone, longDay, move, nameFor, rise, settle, shortTime, slide, vessels } from "/look.js";
+import { isChange } from "/chat.js";
+import * as group from "/group.js";
+import { arrange, clock, dayOf, el, face, fly, icon, isGone, isGroup, longDay, move, nameFor, rise, settle, shortTime, slide, vessels } from "/look.js";
 import * as message from "/message.js";
 import { problem } from "/words.js";
 
@@ -37,6 +39,7 @@ export function pause() {
   chat = open = null;
   message.close();
   message.turnTo(null, null);
+  group.turnTo(null, null);
 }
 
 function keepDraft() { if (open) drafts.set(open, message.kept()); }
@@ -50,7 +53,8 @@ export function end() {
   rows.clear();
   $("find").reset();
   $("find-error").textContent = "";
-  for (const id of ["messages", "talks", "write-to", "peer", "peer-face", "peer-status"]) $(id).replaceChildren();
+  group.end();
+  for (const id of ["messages", "talks", "write-to", "peer", "peer-face", "peer-status", "invitation-text"]) $(id).replaceChildren();
   for (const id of ["write-to", "nobody-like"]) $(id).hidden = true;
   document.title = "Blood chat";
 }
@@ -68,6 +72,13 @@ export function notify(text, ms = 6000) {
 
 // Choosing a conversation. The address holds the name, so Back and Reload work.
 
+/** What a conversation is called: by the other person, or by the name of the group. */
+const title = (key) => (isGroup(key) ? chat.talks.get(key)?.name ?? "" : nameFor(key));
+/** Whether there is a field to write in. A group that the list hasn't come to yet is nearly always one of ours. */
+const canWrite = (key) => chat.talks.get(key)?.writable ?? !isGone(key);
+/** The group that I have just answered an invitation to. */
+let answered = null;
+
 const isName = (text) => /^[a-z0-9_]{3,32}$/.test(text);
 const nobody = (name) => `Nobody here is called ${name}.`;
 
@@ -84,21 +95,28 @@ export function openFromAddress() {
   $("find-error").textContent = "";
   keepDraft();
   const name = location.hash.slice(1);
-  open = isName(name) || isGone(name) ? name : null;
+  open = isName(name) || isGone(name) || isGroup(name) ? name : null;
   $("app").classList.toggle("in-talk", open !== null);
-  $("peer").textContent = nameFor(open ?? "");
-  $("composer").hidden = !open || isGone(open);
-  $("gone").hidden = !open || !isGone(open);
+  $("peer").replaceChildren();
+  drawFoot();
   $("messages").replaceChildren();
   message.close();
   message.turnTo(chat, open, drafts.get(open));
+  group.turnTo(chat, open);
   drawn = null;
   goal = 0;
   chat.open(open);
   draw();
   toEnd();
-  if (open && !isGone(open) && matchMedia("(pointer: fine)").matches) $("body").focus();
-  if (open && !isGone(open)) leaveIfNobody(open);
+  if (open && canWrite(open) && matchMedia("(pointer: fine)").matches) $("body").focus();
+  if (open && isName(open)) leaveIfNobody(open);
+}
+
+/** Goes back to the list, because what is open isn't there. */
+function leave() {
+  message.turnTo(chat, open);
+  history.replaceState(null, "", location.pathname);
+  openFromAddress();
 }
 
 /** The address can hold any name. The conversation opens at once, because it nearly always is a real one, as
@@ -108,9 +126,7 @@ async function leaveIfNobody(name) {
   // Without an answer it stays open: the server still refuses a message to nobody.
   const there = await exists(name).catch(() => true);
   if (there || chat !== here || open !== name) return;
-  message.turnTo(chat, open);
-  history.replaceState(null, "", location.pathname);
-  openFromAddress();
+  leave();
   $("find-error").textContent = nobody(name);
 }
 
@@ -178,6 +194,9 @@ $("body").oninput = () => {
   if ($("body").value.trim()) chat.writing(open);
 };
 
+$("join").onclick = () => { answered = open; chat.answer(open, true); };
+$("decline").onclick = () => { answered = open; chat.answer(open, false); };
+
 message.prepare({ fit: fitComposer, goTo(n) { goal = n; chat.reach(open, n); drawSoon(); } });
 
 /** The server refused an edit or a deletion. The text goes back to where it was written. */
@@ -228,10 +247,48 @@ export function drawSoon() {
 }
 
 function draw() {
+  if (isGroup(open ?? "") && chat.live && !chat.talks.has(open)) {
+    if (answered !== open) notify("You aren’t in that group, or no longer asked to join it.");
+    answered = null;
+    leave();
+    return $("find-name").focus();
+  }
   if (open && document.visibilityState === "visible" && chat.live) chat.markRead(open);
   $("status").textContent = chat.outdated ? "There is a new version of this page. Reload it." : chat.connected ? (chat.live ? notice : "Getting your messages…") : chat.failures ? "Not connected. Trying again…" : "Connecting…";
   drawTalks();
+  drawFoot();
   drawMessages();
+  group.draw();
+}
+
+/** Below a conversation: the field to write in, or what stands in its place. */
+function drawFoot() {
+  const talk = chat.talks.get(open), asked = talk?.role === "invited", writes = open !== null && canWrite(open), was = $("composer").hidden;
+  $("composer").hidden = !writes;
+  $("invitation").hidden = !asked;
+  $("gone").hidden = !open || writes || asked;
+  $("gone").textContent = isGroup(open ?? "") ? "You are no longer in this group. You can read what was said while you were." : "This account was deleted. You can read what was written, but nobody gets an answer any more.";
+  if (asked) $("invitation-text").replaceChildren(group.asks(talk));
+  if (answered !== open || asked) return;
+  answered = null;
+  if (writes && was) $("body").focus();
+}
+
+/** Who is writing, in words. */
+function writers(talk) {
+  const names = [...talk.typing.keys()].map(nameFor);
+  if (talk.kind !== "group") return "Writing…";
+  return names.length === 1 ? `${names[0]} is writing` : names.length === 2 ? `${names[0]} and ${names[1]} are writing` : `${names.length} people are writing`;
+}
+
+/** The last thing that happened, for the list. */
+function lastWords(talk) {
+  const last = talk.latest;
+  if (talk.role === "invited") return `${nameFor(talk.invitedBy)} invites you`;
+  if (talk.typing.size) return writers(talk);
+  if (isChange(last)) return group.tell(last, chat.me);
+  const who = !message.speaks(talk, last) ? "" : last.mine ? "You: " : talk.kind === "group" ? `${nameFor(last.by)}: ` : "";
+  return who + message.wordsOf(talk, last);
 }
 
 /** A number as it is shown. The server doesn't count further either. */
@@ -242,13 +299,14 @@ const rows = new Map();
 function drawTalks() {
   const latest = (peer) => chat.talks.get(peer).latest;
   const peers = [...chat.talks.keys()].filter(latest).sort((a, b) => latest(b).at - latest(a).at);
-  const wanted = plain($("find-name").value), like = peers.filter((p) => plain(nameFor(p)).includes(wanted));
+  const wanted = plain($("find-name").value), like = peers.filter((p) => plain(title(p)).includes(wanted));
   const unread = many(peers.reduce((sum, peer) => sum + chat.unread(peer), 0));
   const focused = document.activeElement?.closest("#talks a");
   arrange($("talks"), like.map((peer) => {
-    const last = latest(peer), talk = chat.talks.get(peer);
+    const talk = chat.talks.get(peer), asked = talk.role === "invited";
     const n = many(chat.unread(peer)), online = chat.online.get(peer) ?? false;
-    const name = el("strong", { className: "name" }, nameFor(peer));
+    const name = el("strong", { className: "name" }, el("bdi", {}, title(peer)));
+    if (isGroup(peer)) name.append(el("span", { className: "sr" }, " (group)"));
     if (online) name.append(el("span", { className: "online" }, el("span", { className: "sr" }, " (online)")));
     if (!rows.has(peer)) rows.set(peer, el("a", { href: `#${peer}` }));
     const link = rows.get(peer);
@@ -257,8 +315,8 @@ function drawTalks() {
     link.replaceChildren(
       face(peer, online),
       name,
-      el("time", {}, shortTime(last.at)),
-      el("span", { className: "last" }, talk.typing.size ? "Writing…" : (last.mine && message.speaks(talk, last) ? "You: " : "") + message.wordsOf(talk, last)));
+      el("time", {}, asked ? "" : shortTime(latest(peer).at)),
+      el("span", { className: "last" }, lastWords(talk)));
     if (n) link.append(el("span", { className: "count", ariaLabel: `${n} unread` }, n));
     return link.parentElement ?? el("li", {}, link);
   }));
@@ -278,7 +336,8 @@ function drawMessages() {
   if (!open) return;
   $("peer-face").replaceChildren(face(open, chat.online.get(open)));
   const talk = chat.talks.get(open), writes = talk?.typing.size > 0, loading = chat.loading(open);
-  $("peer-status").textContent = writes ? "Writing…" : chat.online.has(open) ? (chat.online.get(open) ? "Online" : "Offline") : "";
+  group.drawTitle($("peer"), talk, title(open));
+  $("peer-status").textContent = writes ? writers(talk) : talk?.kind === "group" ? group.count(talk) : chat.online.has(open) ? (chat.online.get(open) ? "Online" : "Offline") : "";
   const scroll = $("scroll"), stay = atEnd();
   // Something new came at the end, so what is far above isn't being read.
   if (stay && drawn && !loading && !goal && talk?.events.length > MOST_HELD && talk.messages.at(-1) !== drawn.last) chat.trim(open, MOST_HELD / 2);
@@ -287,21 +346,23 @@ function drawMessages() {
   const top = scroll.getBoundingClientRect().top, kept = stay ? null : [...$("messages").children].find((e) => e.getBoundingClientRect().bottom > top), was = kept?.getBoundingClientRect().top;
   $("earlier").hidden = !talk?.hasEarlier;
   $("messages").ariaBusy = String(loading);
-  $("empty").hidden = list.length > 0 || !chat.live || loading;
+  $("empty").hidden = list.length > 0 || !chat.live || loading || isGroup(open);
   $("empty").textContent = isGone(open) ? "Nothing here." : `Nothing here yet. Write the first message to ${open}.`;
 
   // Elements stay with their message, so an outline can fill in and a screen reader hears only news.
   const upTo = talk?.readByAll ?? 0, read = list.findLast((m) => m.mine && m.n <= upTo);
   // Only news moves: what comes after the last message, while nothing before it was missing.
   const news = drawn?.peer === open && drawn.live && chat.live ? list.slice(list.indexOf(drawn.last) + 1).filter((m) => !m.el) : [];
-  arrange($("messages"), list.map((m) => (m.el ??= message.bubble(m))));
+  arrange($("messages"), list.map((m) => (m.el ??= isChange(m) ? group.line() : message.bubble(m))));
   list.forEach((m, i) => {
     const before = list[i - 1], after = list[i + 1];
     const starts = !sameRun(before, m), ends = !sameRun(m, after);
     const newDay = !before || dayOf(before.at) !== dayOf(m.at);
-    m.el.className = [m.mine ? "out" : "in", ((!m.n && !m.failed) || talk.changes.has(m.n)) && "waiting", m.failed && "failed", !message.speaks(talk, m) && "deleted", starts && "starts", ends && "ends", ...["picked", "offers"].filter((c) => m.el.classList.contains(c))].filter(Boolean).join(" ");
     m.el.querySelector(".day").textContent = newDay ? longDay(m.at) : "";
-    m.el.querySelector(".sr").textContent = starts ? (m.mine ? "You: " : `${nameFor(open)}: `) : "";
+    if (isChange(m)) return group.dress(m, chat.me);
+    m.el.className = [m.mine ? "out" : "in", ((!m.n && !m.failed) || talk.changes.has(m.n)) && "waiting", m.failed && "failed", !message.speaks(talk, m) && "deleted", starts && "starts", ends && "ends", ...["picked", "offers"].filter((c) => m.el.classList.contains(c))].filter(Boolean).join(" ");
+    m.el.querySelector(".by").textContent = starts && !m.mine && talk.kind === "group" ? nameFor(m.by) : "";
+    m.el.querySelector(".sr").textContent = starts ? (m.mine ? "You: " : `${nameFor(m.by)}: `) : "";
     message.dress(talk, m);
     drawNote(talk, m, ends || m === read, m.n <= upTo);
   });
@@ -310,7 +371,7 @@ function drawMessages() {
   $("writing").hidden = !writes;
   if (stay || (kept && !kept.isConnected)) toEnd();
   else if (kept) scroll.scrollTop += kept.getBoundingClientRect().top - was;
-  for (const m of news) move(m.el.querySelector("p"), ...(m.mine && !m.n ? rise($("composer").getBoundingClientRect().top - m.el.getBoundingClientRect().top) : slide(m.mine)));
+  for (const m of news) if (!isChange(m)) move(m.el.querySelector("p"), ...(m.mine && !m.n ? rise($("composer").getBoundingClientRect().top - m.el.getBoundingClientRect().top) : slide(m.mine)));
   if (goal && !loading) {
     const to = list.find((m) => m.n === goal);
     goal = 0;
@@ -334,6 +395,7 @@ function drawNote(talk, m, shows, read) {
 }
 
 function note(m, shows) {
+  if (m.failed === "no_such_conversation") return "Not sent. You are no longer in this group.";
   if (m.failed === "no_such_user") return `Not sent. Nobody here is called ${m.to}.`;
   if (m.failed === "no_reply_yet") return `Not sent. You can write more once ${m.to} has answered.`;
   if (m.failed === "server_full") return "Not sent. This server has no room for more messages.";
@@ -343,7 +405,7 @@ function note(m, shows) {
 }
 
 function sameRun(a, b) {
-  return a && b && a.mine === b.mine && !a.failed && !b.failed && b.at - a.at < RUN_MS && dayOf(a.at) === dayOf(b.at);
+  return a && b && a.mine === b.mine && (a.mine || a.by === b.by) && !isChange(a) && !isChange(b) && !a.failed && !b.failed && b.at - a.at < RUN_MS && dayOf(a.at) === dayOf(b.at);
 }
 
 // With no conversation open, the vessels fill its place.

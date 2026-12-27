@@ -1,4 +1,5 @@
 // The connection and the conversations, as PROTOCOL.md describes them. Knows nothing about the page.
+import { isGone, isGroup } from "/look.js";
 
 const OUTBOX = "outbox:";
 
@@ -29,14 +30,22 @@ const MOST_MISSED = 100;
 const PROTOCOL = 2;
 const TYPING_EVERY_MS = 3_000;
 const TYPING_SHOWN_MS = 5_000;
+/** What can happen to a group. */
+const CHANGES = new Set(["created", "added", "joined", "left", "removed", "promoted", "renamed"]);
+export const isChange = (m) => CHANGES.has(m.kind);
 
-/** A conversation. `key` is what stands in the address: the name of the other person. */
+/** A conversation. `key` is what stands in the address: the name of the other person, or `group-` and the id. */
 class Talk {
   /** Missing until the first message to someone new is stored. */
   id = null;
   kind = "pair";
   name = "";
+  /** For a group also "admin", "left" and "invited". */
   role = "member";
+  /** Who is asked to join, if we may know, and when it is us, by whom and how many are in it. */
+  invited = [];
+  invitedBy = "";
+  size = 0;
   /** Name -> how far they have read, as far as we may know. */
   members = new Map();
   /** The numbers of the first and the last event that there is for us, and of the last one we have read. */
@@ -65,22 +74,42 @@ class Talk {
   /** How many messages I took out of my view, as far as we know. */
   hides = null;
 
-  constructor(key) { this.key = key; }
+  constructor(key) {
+    this.key = key;
+    if (isGroup(key)) this.kind = "group";
+  }
+
+  get inside() { return this.role === "member" || this.role === "admin"; }
+  /** Whether we can write in it. */
+  get writable() { return this.inside && !isGone(this.key); }
 
   get from() { return this.events[0]?.n ?? 0; }
   get to() { return this.events.at(-1)?.n ?? 0; }
   /** Whether there is more before what we hold. */
   get hasEarlier() { return this.from > this.first; }
   /** What a person sees of it, oldest first. */
-  get messages() { return [...this.events.filter((e) => e.kind === "message" && !e.hidden && this.changes.get(e.n)?.type !== "hide"), ...this.waiting]; }
+  get messages() { return [...this.events.filter((e) => (e.kind === "message" || isChange(e)) && !e.hidden && this.changes.get(e.n)?.type !== "hide"), ...this.waiting]; }
   /** What we know of the event `n`, if anything. */
-  at(n) { return (this.from && this.events[n - this.from]) || this.waiting.find((m) => m.n === n) || this.quoted.get(n); }
+  at(n) { return this.held(n) ?? this.waiting.find((m) => m.n === n) ?? this.quoted.get(n); }
+  /** The numbers only go up. Some are left out for someone who was away from a group. */
+  held(n) {
+    const { events, from } = this;
+    if (!from || events[n - from]?.n === n) return events[n - from];
+    let low = 0, high = events.length;
+    while (low < high) {
+      const middle = (low + high) >> 1;
+      if (events[middle].n < n) low = middle + 1;
+      else high = middle;
+    }
+    return events[low]?.n === n ? events[low] : undefined;
+  }
   /** Lets go of everything we hold, to load it again. */
   empty() {
     this.events = [];
     this.quoted.clear();
   }
-  get latest() { return this.waiting.at(-1) ?? this.newest; }
+  /** What stands in the list. A question to join waits at the top until it is answered. */
+  get latest() { return this.role === "invited" ? { at: Number.MAX_SAFE_INTEGER } : this.waiting.at(-1) ?? this.newest; }
   /** The number up to which every other person has read. */
   get readByAll() {
     const others = [...this.members].filter(([name]) => name !== this.me).map(([, m]) => m.read);
@@ -117,7 +146,11 @@ export class Chat {
     this.single = 0;
     /** Something is in the list that we don't know, so it is read again, once the reading under way is done. */
     this.stale = this.again = false;
-    /** The server speaks a newer protocol than this page. */
+    /** The ids that came since the list was begun. A group that isn't among them at its end is gone. */
+    this.seen = new Set();
+    /** client_id -> a change of a group that we wait to hear of. */
+    this.asks = new Map();
+    /** The server speaks a newer protocol than this page, or has conversations of a kind that it doesn't know. */
     this.outdated = false;
     /** Messages, edits, deletions and hidings that aren't acked, by client_id. Kept in the tab's storage so that a
         reload loses nothing. */
@@ -203,7 +236,24 @@ export class Chat {
     this.changed();
   }
 
-  unread(key) { return this.talks.get(key)?.unread ?? 0; }
+  /** Asks for a change of a group. Answers `{ conversation, n }`, or `{ code }` when the server refuses or can't be reached. */
+  ask(type, what) {
+    if (!this.live) return Promise.resolve({ code: "offline" });
+    const client_id = crypto.randomUUID(), message = { type, client_id, ...what };
+    return new Promise((done) => {
+      this.asks.set(client_id, { message, done });
+      this.transmit(message);
+    });
+  }
+
+  /** Joins a group that we are asked to join, or doesn't. */
+  answer(key, accept) { if (this.live) this.transmit({ type: "answer", conversation: this.talks.get(key).id, accept }); }
+
+  /** How much there is to look at: messages, or a question that waits for an answer. */
+  unread(key) {
+    const talk = this.talks.get(key);
+    return talk?.role === "invited" ? 1 : talk?.unread ?? 0;
+  }
 
   markRead(key) {
     const talk = this.talks.get(key);
@@ -214,11 +264,12 @@ export class Chat {
 
   /** The person is writing in this conversation. Call it as often as you like. */
   writing(key) {
-    if (!this.live || !this.online.get(key)) return;
+    const talk = this.talks.get(key);
+    if (!this.live || !(talk?.kind === "group" ? talk.inside && talk.members.size > 1 : this.online.get(key))) return;
     if (this.lastTyping.key === key && Date.now() - this.lastTyping.at < TYPING_EVERY_MS) return;
     this.lastTyping = { key, at: Date.now() };
     // Never answered, so silence after it means nothing.
-    this.socket.send(JSON.stringify({ type: "typing", conversation: this.talks.get(key).id }));
+    this.socket.send(JSON.stringify({ type: "typing", conversation: talk.id }));
   }
 
   /** Reconnects now if the connection is down, and finds out whether it only looks alive. */
@@ -286,6 +337,8 @@ export class Chat {
     this.single = 0;
     this.connected = this.live = this.stale = this.again = false;
     this.listed = 0;
+    for (const { done } of this.asks.values()) done({ code: "offline" });
+    this.asks.clear();
     this.answered();
     this.online.clear();
     for (const timer of this.leaving.values()) clearTimeout(timer);
@@ -333,6 +386,7 @@ export class Chat {
     if (!this.connected || this.asked) return;
     const talk = this.talks.get(this.opened);
     this.asked = this.live && !this.stale ? talk && (this.missing(talk) ?? this.answers(talk)) : { type: "sync", after: this.listed };
+    if (this.asked?.type === "sync" && !this.listed) this.seen.clear();
     if (this.asked) this.transmit(this.asked);
   }
 
@@ -393,15 +447,20 @@ export class Chat {
       case "error": this.refused(msg); break;
     }
     this.next();
-    if (this.socket && (this.asked || this.outbox.size)) this.expectReply();
-    // Drawing after each conversation of a long list would only slow it down.
-    if (msg.type !== "conversation") this.changed();
+    if (this.socket && (this.asked || this.outbox.size || this.asks.size)) this.expectReply();
+    // Drawing after each conversation of a long list would only slow it down. A question to join comes alone.
+    if (msg.type !== "conversation" || this.live) this.changed();
   }
 
   /** How a conversation stands. It can tell less than we know already, because events come meanwhile. */
-  described({ id, kind, name, role, first, last, read, hides, members, unread, newest }) {
-    if (kind !== "pair") return;
-    const key = members.find((m) => m.user !== this.me)?.user ?? this.me;
+  described({ id, kind, name, role, first, last, read, hides, members, invited = [], invited_by = "", size = 0, unread, newest }) {
+    this.seen.add(id);
+    if (kind !== "pair" && kind !== "group") {
+      this.outdated = true;
+      return;
+    }
+    if (role === "none") return this.lose(id);
+    const key = kind === "group" ? `group-${id}` : members.find((m) => m.user !== this.me)?.user ?? this.me;
     let talk = this.byId.get(id);
     if (talk && talk.key !== key) {
       // Whoever it was has deleted their account, and with it their name, which stands in what we hold.
@@ -415,11 +474,10 @@ export class Chat {
     const news = talk.events.filter((e) => e.n > last);
     // I hid something on another device while this one was away. No number tells which.
     if (talk.hides !== null && talk.hides !== hides) talk.empty();
-    Object.assign(talk, { id, kind, name, role, first, hides, reported: read, last: Math.max(talk.last, last) });
-    for (const { user, role, read, online } of members) {
-      talk.members.set(user, { role, read: Math.max(talk.members.get(user)?.read ?? 0, read) });
-      if (online !== undefined) this.presence({ user, online });
-    }
+    Object.assign(talk, { id, kind, name, role, first, hides, invited, invitedBy: invited_by, size, reported: read, last: Math.max(talk.last, last) });
+    const knew = talk.members;
+    talk.members = new Map(members.map(({ user, role, read }) => [user, { role, read: Math.max(knew.get(user)?.read ?? 0, read) }]));
+    for (const { user, online } of members) if (online !== undefined) this.presence({ user, online });
     const known = talk.newest;
     // What we have can be newer, or have a newer text.
     if (newest && (!known || known.hidden || newest.n > known.n || (newest.n === known.n && !known.deleted && !(known.edited > (newest.edited ?? 0))))) talk.newest = this.mark(newest);
@@ -434,6 +492,7 @@ export class Chat {
     this.listed = last;
     if (more) return;
     this.live = true;
+    for (const { id, kind } of [...this.byId.values()]) if (kind === "group" && !this.seen.has(id)) this.lose(id);
     this.stale = this.again;
     this.again = false;
     if (this.stale) this.listed = 0;
@@ -443,7 +502,7 @@ export class Chat {
 
   /** A stretch of a conversation. It continues what we hold, at one end or the other, or takes its place. */
   told({ conversation, first, last, events }) {
-    const talk = this.byId.get(conversation), { before } = this.asked ?? {}, { single } = this;
+    const talk = this.byId.get(conversation), { before, after } = this.asked ?? {}, { single } = this;
     this.asked = null;
     this.single = 0;
     if (!talk) return;
@@ -461,12 +520,14 @@ export class Chat {
     }
     // An element belongs to its message, which may have been here before it had a number.
     const next = events.map((e) => this.claim(talk, e));
-    if (first > talk.to + 1) {
+    // We may have let go of what it continued. Between it and what we hold there can be numbers from when we were away
+    // from a group, which the server leaves out.
+    if (before) { if (before === talk.from) talk.events = [...next, ...talk.events]; }
+    else if (talk.to && (after ?? first - 1) <= talk.to) talk.events.push(...next.filter((e) => e.n > talk.to));
+    else if (after === undefined) {
       talk.empty();
       talk.events = next;
     }
-    // Otherwise it is from before we let go of what it continued.
-    else if (last >= talk.from - 1) talk.events = [...next.filter((e) => e.n < talk.from), ...talk.events, ...next.filter((e) => e.n > talk.to)];
     talk.last = Math.max(talk.last, last);
     if (talk.from <= talk.reach) talk.reach = 0;
     this.catchUp(talk);
@@ -487,6 +548,7 @@ export class Chat {
   }
 
   stored({ client_id, conversation, n, created_at }) {
+    if (this.asks.has(client_id)) return this.done(client_id, { conversation, n });
     const m = this.outbox.get(client_id);
     if (!m) return;
     this.settle(m);
@@ -498,11 +560,22 @@ export class Chat {
     else this.add(talk, Object.assign(m, { n, kind: "message", by: this.me, at: created_at }));
   }
 
-  /** The conversation of two people is stored now, so it has an id. */
+  /** It is stored now, but the list hasn't come to it yet. */
   begin(talk, id) {
     talk.id = id;
     this.byId.set(id, talk);
-    for (const name of [talk.key, this.me]) talk.members.set(name, { role: "member", read: 0 });
+  }
+
+  /** The group is no concern of ours any more. */
+  lose(id) {
+    this.talks.delete(this.byId.get(id)?.key);
+    this.byId.delete(id);
+  }
+
+  /** What came of a change of a group. */
+  done(client_id, how) {
+    this.asks.get(client_id).done(how);
+    this.asks.delete(client_id);
   }
 
   /** Adds a new event. */
@@ -529,7 +602,9 @@ export class Chat {
     if (isNew) {
       talk.last = event.n;
       if (this.counts(event) && event.n > talk.read) talk.unread++;
-      if (event.kind === "message") talk.newest = event;
+      // A group without messages shows what happened to it, and one that I come to shows that.
+      const came = event.kind === "created" || (event.kind === "added" && event.user === this.me) || (event.kind === "joined" && event.mine);
+      if (event.kind === "message" || came || (isChange(event) && talk.newest?.kind !== "message")) talk.newest = event;
     }
   }
 
@@ -626,7 +701,10 @@ export class Chat {
     const again = code === "try_again" || code === "slow_down";
     const m = this.outbox.get(client_id);
     const { socket, asked } = this;
-    if (m && again) setTimeout(() => {
+    if (this.asks.has(client_id)) {
+      if (!again) return this.done(client_id, { code });
+      setTimeout(() => { if (socket === this.socket && this.asks.has(client_id)) this.transmit(this.asks.get(client_id).message); }, RETRY_MS);
+    } else if (m && again) setTimeout(() => {
       if (socket !== this.socket) return;
       // An older edit must not come after a newer one.
       if (m.type === "send" || this.changesOf(m).get(m.n) === m) this.post(m);

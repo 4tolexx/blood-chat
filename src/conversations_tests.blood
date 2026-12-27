@@ -554,7 +554,7 @@ test "a group begins with whoever makes it, and friends are added at once" {
         assert seen(2)? == ["2 added by ada ben", "3 message by ben 'hello'", "4 message by ada 'welcome'"] && seen(3)? == ["nothing"]
         let .Some(his) = mine_of(2)? else { return assert false }
         assert his.name == "Trip" && his.kind == "group" && his.role == "member" && his.first == 2 && his.last == 4 && his.unread == .Some(1)
-        assert his.members == [MemberView { user: "ada", role: "admin", read: 0 }, MemberView { user: "ben", role: "member", read: 0 }]
+        assert his.members == [MemberView { user: "ada", role: "admin", read: 0 }, MemberView { user: "ben", role: "member", read: 1 }]
         assert place(does_one(1, "again", .Add { conversation: 2001, user: "ben" })?) == "already_member"
         assert place(does_one(1, "who", .Add { conversation: 2001, user: "nobody" })?) == "no_such_user"
     }
@@ -720,7 +720,12 @@ test "an edit doesn't show a newcomer what was before them, nor how far others h
         let .Some(hers) = mine_of(3)? else { return assert false }
         assert hers.members[1] == MemberView { user: "ben", role: "member", read: 0 }
         let .Some(adas) = mine_of(1)? else { return assert false }
-        assert adas.members[1].read == 3
+        // To the others a newcomer has read what was before them, or a message would stay unread for ever.
+        assert adas.members[1].read == 3 && adas.members[2].read == 3 && hers.unread == .Some(0) && hers.read == 3
+        // Whoever has left can read on without anybody hearing of it.
+        let _ = does_one(3, "out", .Remove { conversation: 2001, user: "cy" })?
+        let read = turn(1, [], [Reading { user_id: 3, conversation: 2001, up_to: 5 }])?.read[0].clone()
+        assert read is .Stored { fresh, shared, .. } && fresh && !shared
     }
 }
 

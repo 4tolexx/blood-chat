@@ -1,6 +1,6 @@
 // What stands in a message, and what a person does with it: answering, editing and deleting.
 // Text from people only ever goes in through `textContent`.
-import { clock, el, icon, isGone, longDate, move, nameFor } from "/look.js";
+import { clock, el, icon, longDate, move, nameFor } from "/look.js";
 
 const $ = (id) => document.getElementById(id);
 const GONE = "This message was deleted";
@@ -35,13 +35,14 @@ export const kept = () => ({ text: $("body").value, answering });
 
 /** What stands in a message now, with what I changed and the server doesn't have yet. */
 export function wordsOf(talk, m) {
+  if (m.edited && m.body === undefined) return "This message was changed while you weren’t in the group";
   const change = talk.changes.get(m.n);
   if (m.deleted === "admin") return "Deleted by an admin";
   if (m.deleted || change?.type === "delete") return GONE;
   return (change?.type === "edit" ? change.body : m.body) ?? "";
 }
 /** Whether someone's words stand in it. */
-export const speaks = (talk, m) => !m.deleted && !m.hidden && talk.changes.get(m.n)?.type !== "delete";
+export const speaks = (talk, m) => m.body !== undefined && !m.deleted && !m.hidden && talk.changes.get(m.n)?.type !== "delete";
 
 // Drawing.
 
@@ -49,6 +50,7 @@ export function bubble(m) {
   const tool = (kind, label, name) => el("button", { type: "button", className: `round ${kind}`, ariaLabel: label, tabIndex: -1 }, icon(name));
   const li = el("li", {},
     el("div", { className: "day" }),
+    el("div", { className: "by", ariaHidden: "true" }),
     el("p", {}, el("span", { className: "sr" }), el("span", { className: "body", dir: "auto" }),
       el("span", { className: "tools" }, tool("reply", "Reply", "reply"), tool("more", "More", "more"))),
     el("div", { className: "note" }));
@@ -64,7 +66,7 @@ export function dress(talk, m) {
   if (m.n) m.el.dataset.n = m.n;
   drawQuote(talk, m, place);
   m.el.querySelector(".more").hidden = !m.n || change !== undefined;
-  m.el.querySelector(".reply").hidden = !m.n || change !== undefined || !speaks(talk, m) || isGone(open);
+  m.el.querySelector(".reply").hidden = !m.n || change !== undefined || !speaks(talk, m) || !talk.writable;
 }
 
 function drawQuote(talk, m, place) {
@@ -271,7 +273,7 @@ const LOST = "Not changed. The message was deleted.";
 export function whyNot({ type, to }, code) {
   if (type === "delete") return "Not deleted. The server refused it.";
   return { no_such_message: LOST, no_reply_yet: `Not changed. You can change more once ${nameFor(to)} has answered.`, storage_full: "Not changed. You have used all your space on this server.",
-    server_full: "Not changed. This server has no room for more messages.", no_such_user: "Not changed. The other account was deleted." }[code] ?? "Not changed. The server refused it.";
+    server_full: "Not changed. This server has no room for more messages.", no_such_user: "Not changed. The other account was deleted.", no_such_conversation: "Not changed. You are no longer in this group." }[code] ?? "Not changed. The server refused it.";
 }
 /** Puts the text of a refused edit back, beside whatever is being written: a draft as `turnTo` takes it. */
 export function giveBack({ text = "", answering: now = null } = {}, body) {
@@ -288,8 +290,8 @@ function offer(li, button) {
   shut();
   const m = shown.get(li), talk = chat.talks.get(open), speaking = speaks(talk, m);
   about = li;
-  $("act-edit").hidden = !m.mine || !speaking || isGone(open);
-  $("act-delete").hidden = !m.mine || !speaking;
+  $("act-edit").hidden = !m.mine || !speaking || !talk.writable;
+  $("act-delete").hidden = !speaking || !talk.inside || !(m.mine || talk.role === "admin");
   const menu = $("actions");
   menu.hidden = false;
   button.ariaExpanded = "true";

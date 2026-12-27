@@ -267,7 +267,7 @@ Each is answered with an `ack`, and `client_id` works as it does for `send`. Eve
 
 **Invitations.** Someone who is asked to join gets the group with `role` `invited`: its name, who asked them as `invited_by`, how many are in it as `size`, and nothing else. They answer with `answer`, which has no `ack`: a `conversation` says how it stands afterwards. Admins see in `invited` who hasn't answered. Someone who said no can't be asked again by that group. Someone who has never written to you can be asked into 5 groups by you, counting those they declined. Invitations count towards the 50 people.
 
-**Everyone sees their own time in a group.** `first` is the number of the event that brought you in. You get nothing from before it: no messages, no texts through a later edit, and no read positions. After you left or were removed, `role` is `left`, `members` is empty, and what you had stays readable. If you come back you have both your times, but not what was between.
+**Everyone sees their own time in a group.** `first` is the number of the event that brought you in. You get nothing from before it: no messages, no texts through a later edit, and no read positions. For the others, your own position begins at the event before `first`, as if you had read what you can't see. After you left or were removed, `role` is `left`, `members` is empty, and what you had stays readable. If you come back you have both your times, but not what was between.
 
 **A group always has an admin.** When the last one leaves, whoever has been in it longest becomes one. When someone deletes their account, they leave all their groups.
 

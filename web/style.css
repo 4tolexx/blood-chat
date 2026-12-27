@@ -196,6 +196,34 @@ details > div > button { justify-self: start; }
 .thing { flex: none; display: grid; place-items: center; width: 2.75rem; height: 2.75rem; border-radius: .9rem; background: var(--field); }
 #sessions { margin: -.7rem 0 .8rem; }
 
+/* Making a group, and its window */
+#making-people { display: grid; max-height: 14.5rem; margin: 0 -.4rem 1.1rem; overflow-y: auto; scrollbar-width: thin; }
+#making-people:empty { display: none; }
+#making label.pick { display: flex; align-items: center; gap: .8rem; margin: 0; padding: .4rem; border-radius: .9rem; font-weight: 400; cursor: pointer; overflow-wrap: anywhere; }
+.pick span:last-child { min-width: 0; }
+#making .pick input { flex: none; width: 1.5rem; height: 1.5rem; min-height: 0; margin: 0; accent-color: var(--ink); }
+.pick .face, :is(#group, #making-done) .face { --behind: var(--surface); width: 2.4rem; height: 2.4rem; font-size: 1rem; }
+@media (hover: hover) { .pick:hover { background: var(--field); } }
+.beside { display: flex; gap: .5rem; margin-bottom: 1.1rem; }
+.beside input { flex: 1; min-width: 0; margin: 0 !important; }
+#making .error { margin-bottom: 1.1rem; }
+#making-end h2, #group h2 { overflow-wrap: anywhere; min-width: 0; }
+#making-end { display: grid; grid-template-columns: minmax(0, 1fr); }
+#making-end h2 { margin-bottom: .8rem; }
+#making-end ul { margin: -.4rem 0 1.1rem; }
+#group { padding: 0 1.4rem 1.4rem; scrollbar-width: thin; }
+#group header { position: sticky; top: 0; z-index: 1; display: flex; gap: .6rem; justify-content: space-between; align-items: center; margin-inline: -1.4rem; padding: 1.1rem .9rem .6rem 1.4rem; background: var(--surface); }
+#group ul { margin-bottom: .8rem; }
+#group h3 { font-size: 1rem; }
+#group form { display: grid; grid-template-columns: minmax(0, 1fr); }
+/* The buttons go below a name that needs the room. */
+#group-people li { flex-wrap: wrap; row-gap: .2rem; }
+#group-people div { flex: 1 1 auto; max-width: calc(100% - 3.4rem); }
+.can { display: flex; gap: .9rem; }
+#group .places button { margin: 0; color: var(--quiet); }
+#group :is(#group-error, #group-done):empty { display: none; }
+#group-leave { display: flex; align-items: center; justify-content: center; gap: .6rem; width: 100%; margin-top: .8rem; background: var(--field); color: var(--ink); }
+
 /* The recovery key, and links from emails */
 #recovery-ways { display: flex; flex-wrap: wrap; gap: .5rem; margin-bottom: .9rem; }
 #recovery-ways button { display: inline-flex; align-items: center; gap: .5rem; padding-inline: .9rem; font-size: .925rem; text-align: left; }
@@ -222,7 +250,7 @@ details > div > button { justify-self: start; }
 #people, #talk { grid-row: 2; }
 #people { --behind: var(--ground); display: flex; flex-direction: column; min-height: 0; padding: .75rem .25rem 0 .75rem; }
 #people header { position: relative; display: flex; justify-content: space-between; align-items: center; padding: .25rem .4rem .8rem; }
-#people h1 { font-size: 1.6rem; font-weight: 800; letter-spacing: -.035em; }
+#people h1 { flex: 1; font-size: 1.6rem; font-weight: 800; letter-spacing: -.035em; }
 #self { min-height: 0; padding: 0; background: none; border-radius: 50%; }
 #self .face { width: 2.75rem; height: 2.75rem; }
 #menu { position: absolute; right: .4rem; top: calc(100% - .4rem); z-index: 2; width: 14rem; max-width: calc(100% - .8rem); padding: .4rem; border-radius: 1.1rem; background: var(--surface); box-shadow: var(--lift); }
@@ -248,6 +276,7 @@ details > div > button { justify-self: start; }
 #talks a * { pointer-events: none; }
 @media (hover: hover) { #talks a:not([aria-current]):hover, #write-to:hover { background: color-mix(in srgb, var(--surface) 55%, transparent); } }
 #talks a[aria-current] { --behind: var(--surface); background: var(--surface); }
+#talks strong { position: relative; }
 #talks strong, #write-to .name, .last { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #list .name { font-size: 1.02rem; line-height: 1.35; }
 #talks time, .last { color: var(--quiet); }
@@ -258,13 +287,20 @@ details > div > button { justify-self: start; }
 
 #talk { position: relative; display: flex; flex-direction: column; min-width: 0; min-height: 0; margin: .75rem; background: var(--surface); border-radius: 1.6rem; box-shadow: var(--lift); overflow: hidden; }
 #status { grid-column: 1 / -1; padding: .45rem 1.25rem; background: var(--ink); color: var(--ground); }
+#invitation { display: grid; grid-template-columns: 1fr 1fr; gap: .6rem; padding: 1.1rem 1.5rem 1.4rem; border-top: 1px solid var(--line); }
+#invitation p { grid-column: 1 / -1; }
 #gone { padding: 1rem 1.5rem; border-top: 1px solid var(--line); color: var(--quiet); }
 #none-open { position: relative; flex: 1; min-height: 0; }
 #rest { position: absolute; inset: 0; width: 100%; height: 100%; }
 #none-open p { position: absolute; left: 2.5rem; top: 50%; translate: 0 -50%; max-width: min(12ch, 100% - 14rem); font: 700 1.6rem/1.15 var(--titles); letter-spacing: -.03em; }
-.in-talk #none-open, #app:not(.in-talk) :is(#peer-bar, #scroll, #composer) { display: none; }
+.in-talk #none-open, #app:not(.in-talk) :is(#peer-bar, #scroll, #composer, #gone, #invitation) { display: none; }
 #peer-bar { padding: .8rem 1.25rem; }
 #peer { overflow: hidden; text-overflow: ellipsis; }
+/* The name of a group opens its window, and so does everything beside it. */
+#peer-bar { position: relative; }
+#peer:has(button) { overflow: visible; }
+#peer button { display: block; max-width: 100%; min-height: 1.5rem; padding: 0; overflow: hidden; text-align: left; text-decoration: none; text-overflow: ellipsis; font: inherit; }
+#peer button::after { content: ""; position: absolute; inset: 0 0 0 4.5rem; }
 #peer-status:empty { display: none; }
 #back { display: none; flex: none; place-items: center; width: 2.75rem; height: 2.75rem; margin-inline: -.6rem -.4rem; border-radius: 50%; color: inherit; }
 #back .icon { width: 1.5rem; height: 1.5rem; }
@@ -326,6 +362,11 @@ button.quote { display: block; width: calc(100% + 1.1rem); min-height: 0; margin
 .note .icon { width: 1.1rem; height: 1.1rem; stroke-width: 2.1; }
 #writing { display: grid; place-items: center; width: 4rem; min-height: 2.75rem; margin-top: .75rem; }
 .failed .note { color: var(--alarm); }
+/* In a group: who wrote a run of messages, and what happened to the group itself. */
+.by { margin: 0 .6rem .2rem; color: var(--quiet); font-size: .8125rem; font-weight: 600; line-height: 1.3; }
+.by:empty { display: none; }
+#messages li.change { justify-items: center; margin-block: .7rem; }
+.what { max-width: 100%; padding: .1rem .6rem; color: var(--quiet); font-size: .875rem; text-align: center; overflow-wrap: anywhere; }
 .day { justify-self: center; margin: 1rem 0 .4rem; color: var(--quiet); font-size: .8125rem; font-weight: 600; }
 
 #composer { padding: .25rem 1.25rem 1.1rem; }
