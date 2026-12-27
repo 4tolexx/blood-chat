@@ -1,0 +1,19 @@
+# Reports how the server is. blood-chat-health.timer starts it. Without /etc/blood-chat/health it does nothing.
+[Unit]
+Description=Report the health of Blood chat
+After=network-online.target
+Wants=network-online.target
+ConditionPathExists=/etc/blood-chat/health
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/blood-chat-health
+TimeoutStartSec=4min
+UMask=0077
+# To see how large the database is, which belongs to the user of the server.
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+PrivateDevices=yes
+PrivateTmp=yes
+ProtectHome=yes
+ProtectSystem=strict

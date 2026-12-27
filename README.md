@@ -167,6 +167,29 @@ WARN=you@example.com
 
 To open one, download it from the bucket and run `age -d -i backup-key.txt -o chat.db chat-….db.age`. Try it once before you rely on it. One upload can be 5 GB at most.
 
+**When it is down.** A machine that is down can't say so. So it reports every five minutes to a service elsewhere, which sends you an email when the reports stop, or when one says that the page doesn't answer, or that the database or the disk is 80 % full. This is for [Healthchecks.io](https://healthchecks.io), which is free for this, or a copy of it that you run:
+
+1. Make a check there with a period of 5 minutes and a grace time of 10, and copy its ping URL.
+2. Write `/etc/blood-chat/health`, with `chmod 600`. Add `MAX_DATABASE_MB` if the server has another one than 10000:
+
+```sh
+PING_URL=https://hc-ping.com/...
+SITE=https://chat.example.com
+DATABASE=/var/lib/private/blood-chat/chat.db
+```
+
+3. Install the report, and see it arrive:
+
+```sh
+sudo install deploy/check-health.sh /usr/local/sbin/blood-chat-health
+sudo cp deploy/blood-chat-health.* /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now blood-chat-health.timer
+sudo systemctl start blood-chat-health.service
+```
+
+The page is asked for from the machine itself, so a firewall that shuts everyone else out isn't noticed.
+
 **Updates.** Replace the program and `web/`, then restart. The database is brought up to date at startup. There is no way back to an older version except a backup. A database with accounts from before 24 December 2026 can't be brought up to date, because the server never had what the new accounts need. The server refuses to start with one and leaves it as it was.
 
 ## The Android app
