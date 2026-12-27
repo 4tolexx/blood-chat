@@ -30,7 +30,7 @@ They are environment variables.
 | `PORT` | `3000` | The server listens on `127.0.0.1` only. `0` picks a free port |
 | `DATABASE` | `chat.db` | The SQLite file. Created when missing, readable by its owner only |
 | `WEB` | `web` | The folder with the page. Read once, at startup |
-| `ORIGIN` | | The address people use, such as `https://chat.example.com`. Without it, only `http://127.0.0.1:PORT` and `http://localhost:PORT` work |
+| `ORIGIN` | | The address people use, such as `https://chat.example.com`. Without it, only `http://127.0.0.1:PORT` and `http://localhost:PORT` work, and links shared elsewhere show no picture |
 | `SMTP_PORT` | | The port on this machine that leads to an email service: see "Email". Without it, nobody needs an email address, which is meant for development |
 | `SMTP_USER` | | The login at the email service. Without it, the server doesn't log in there |
 | `SMTP_PASSWORD_FILE` | | A file with the password for it. Keep it readable by its owner only |
@@ -234,6 +234,7 @@ Only the hub thread touches live connections, so nothing needs a lock. It collec
 | `src/main.blood` | Settings and startup |
 | `web/chat.js`, `web/app.js` | The connection and its state; what the page shows |
 | `web/front.js`, `web/front.css` | The front page, which visitors can try without a server or an account |
+| `web/share.png` | What other sites show beside a link to the page. `browser/share.mjs` draws it from the front page |
 | `web/keys.js`, `web/account.js` | What the browser makes of a password and a recovery key; signing up, logging in, recovering |
 | `web/passwords.js`, `web/common-passwords.txt` | What a new password has to be. The Android app uses the same list |
 | `client-crypto/` | The source of `web/argon2id.wasm`, in Rust, and the script that builds it. Only needed to change it |

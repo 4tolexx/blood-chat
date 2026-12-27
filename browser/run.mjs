@@ -354,6 +354,18 @@ const frontChecks = [
     assert.deepEqual(await t.eval("moved"), []);
     await t.close();
   }],
+  ["a shared link has a picture", async () => {
+    await stopServer("SIGTERM");
+    await startServer(false, { ORIGIN: site });
+    const page = await (await fetch(site)).text();
+    const said = Object.fromEntries([...page.matchAll(/<meta (?:property|name)="((?:og|twitter):[a-z:]+)" content="([^"]*)">/g)].map((m) => [m[1], m[2]]));
+    assert.deepEqual(said, { "og:type": "website", "og:url": `${site}/`, "og:title": "Blood chat", "og:description": "Write to someone. Hear back.", "og:image": `${site}/share.png`, "og:image:width": "1200", "og:image:height": "630", "twitter:card": "summary_large_image" });
+    assert.ok(!page.includes("{origin}"));
+    const res = await fetch(said["og:image"]), png = Buffer.from(await res.arrayBuffer());
+    assert.equal(res.headers.get("content-type"), "image/png");
+    assert.deepEqual([png.toString("latin1", 1, 4), png.readUInt32BE(16), png.readUInt32BE(20)], ["PNG", 1200, 630]);
+    assert.ok(png.length < 300_000, `${png.length} bytes`);
+  }],
   ["nothing went wrong unseen on the front page", nothingUnseen],
 ];
 const chatChecks = [

@@ -34,6 +34,7 @@ pub fn load(dir: str, address: str) -> Vec<File> needs { std.sys.Fs } fails { st
         ("/common-passwords.txt", "common-passwords.txt", "text/plain; charset=utf-8"),
         ("/argon2id.wasm", "argon2id.wasm", "application/wasm"),
         ("/icon.svg", "icon.svg", "image/svg+xml"),
+        ("/share.png", "share.png", "image/png"),
         // Browsers keep these for a year. A changed one needs a new number.
         ("/display-1.woff2", "display-1.woff2", FONT),
         ("/text-1.woff2", "text-1.woff2", FONT),
