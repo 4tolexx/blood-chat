@@ -4,6 +4,7 @@ namespace blood_chat.conversations
 pub const MESSAGE: str = "message"
 
 pub const NO_SUCH_USER: str = "no_such_user"
+pub const NO_SUCH_MESSAGE: str = "no_such_message"
 pub const NO_SUCH_CONVERSATION: str = "no_such_conversation"
 pub const NO_REPLY_YET: str = "no_reply_yet"
 pub const STORAGE_FULL: str = "storage_full"
@@ -27,6 +28,13 @@ priv const PAGE_TEXT: u64 = 32_768
 pub struct Room {
     pub person: i64
     pub database: i64
+}
+
+/// The ids of those who are in a conversation now, and whether it is one of two people or a note to oneself.
+@derive(Eq, Show)
+pub struct Circle {
+    pub pair: bool
+    pub people: Vec<i64>
 }
 
 /// Something that happened in a conversation. The first is number 1, and none is left out.
@@ -65,8 +73,8 @@ pub struct Order {
 pub enum Done {
     /// `fresh` is false when this person already did something under the same `client_id`. The rest then
     /// describes that. `met` is set by the message that completes two people who have both written, and
-    /// holds the last number its sender had read there.
-    Stored { conversation: i64, event: Event, fresh: bool, met: Option<i64> }
+    /// holds the last number its sender had read there. `circle` is left out when the caller knew it.
+    Stored { conversation: i64, event: Event, fresh: bool, met: Option<i64>, circle: Option<Circle> }
     Refused { code: str }
 }
 
@@ -81,8 +89,8 @@ pub struct Reading {
 @derive(Eq, Show)
 pub enum Read {
     /// `up_to` is the position now stored, which never moves back. `fresh` says whether it moved, and
-    /// `shared` whether the others in the conversation may know.
-    Stored { reader: str, up_to: i64, fresh: bool, shared: bool }
+    /// `shared` whether the others in the conversation may know. `circle` is left out as in `Done`.
+    Stored { reader: str, up_to: i64, fresh: bool, shared: bool, circle: Option<Circle> }
     NoSuchMessage
 }
 
@@ -187,6 +195,16 @@ priv fn all_members(id: i64) -> Vec<Member> needs { sql.Db } fails { sql.Error }
     all
 }
 
+/// Who is in this conversation now, or `.None` if there is no such one.
+pub fn circle_of(id: i64) -> Option<Circle> needs { sql.Db } fails { sql.Error } {
+    let .Some(c) = conversation(id)? else { return .None }
+    .Some(Circle { pair: c.kind == blood_chat.rules.PAIR, people: members_of(id)? })
+}
+
+priv fn circle_for(id: i64, known: Map<i64, Circle>) -> Option<Circle> needs { sql.Db } fails { sql.Error } {
+    if known.contains(id) { .None } else { circle_of(id)? }
+}
+
 /// Everyone who is in this conversation now.
 pub fn members_of(id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error } {
     let out: Vec<i64> = []
@@ -205,8 +223,9 @@ pub fn written_to(user_id: i64) -> Vec<i64> needs { sql.Db } fails { sql.Error }
 
 /// Stores a whole turn in one transaction, so a busy one waits for the disk once. Either all of it is
 /// stored when this returns, or it fails and none is. `new_ids` holds one random id for each order, for a
-/// conversation that begins with it.
-pub fn save(orders: Vec<Order>, readings: Vec<Reading>, now_ms: i64, room: Room, new_ids: Vec<i64>) -> Batch needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+/// conversation that begins with it. Who is in a conversation is read with it, so that nothing is stored that
+/// can't be delivered, unless it is in `known`.
+pub fn save(orders: Vec<Order>, readings: Vec<Reading>, now_ms: i64, room: Room, new_ids: Vec<i64>, known: Map<i64, Circle>) -> Batch needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
     // An ack promises the message is stored, so the commit has to reach the disk itself. Set each
     // time, because Blood silently replaces a damaged connection with one that has the default.
     sql.sqlite.Sqlite.pragma_exec("synchronous = FULL")?
@@ -215,8 +234,8 @@ pub fn save(orders: Vec<Order>, readings: Vec<Reading>, now_ms: i64, room: Room,
     sql.tx_write({ mut t =>
         provide { sql.InTx(t.id()) } {
             let batch = Batch { done: Vec.with_capacity(orders.len()), read: Vec.with_capacity(readings.len()) }
-            for i in 0..orders.len() { batch.done.push(save_order(orders[i], now_ms, room.person, full, new_ids[i])?) }
-            for r in readings { batch.read.push(save_reading(r)?) }
+            for i in 0..orders.len() { batch.done.push(save_order(orders[i], now_ms, room.person, full, new_ids[i], known)?) }
+            for r in readings { batch.read.push(save_reading(r, known)?) }
             batch
         }
     })?
@@ -240,19 +259,19 @@ priv fn first_sent(o: Order) -> Option<Done> needs { sql.Db } fails { sql.Error 
     let found = sql"SELECT conversation_id, n FROM events INDEXED BY events_by_client WHERE sender_id = $user_id AND client_id = $client_id".query_opt<FirstSent>()?
     let .Some(f) = found else { return .None }
     let .Some(event) = event_at(f.conversation_id, f.n)? else { return .None }
-    .Some(.Stored { conversation: f.conversation_id, event, fresh: false, met: .None })
+    .Some(.Stored { conversation: f.conversation_id, event, fresh: false, met: .None, circle: .None })
 }
 
-priv fn save_order(o: Order, now_ms: i64, most: i64, full: bool, new_id: i64) -> Done needs { sql.Db } fails { sql.Error } {
+priv fn save_order(o: Order, now_ms: i64, most: i64, full: bool, new_id: i64, known: Map<i64, Circle>) -> Done needs { sql.Db } fails { sql.Error } {
     match o.act {
-        .Send { to, body } => save_message(o, to, body, now_ms, most, full, new_id)?
+        .Send { to, body } => save_message(o, to, body, now_ms, most, full, new_id, known)?
     }
 }
 
 /// The two ids in order, which is the same whoever begins.
 priv fn pair_of(a: i64, b: i64) -> str { "${std.num.min(a, b)}:${std.num.max(a, b)}" }
 
-priv fn save_message(o: Order, to: Where, body: str, now_ms: i64, most: i64, full: bool, new_id: i64) -> Done needs { sql.Db } fails { sql.Error } {
+priv fn save_message(o: Order, to: Where, body: str, now_ms: i64, most: i64, full: bool, new_id: i64, known: Map<i64, Circle>) -> Done needs { sql.Db } fails { sql.Error } {
     let user_id = o.user_id
     // It was on its way when they deleted their account.
     if blood_chat.store.has_left(blood_chat.store.username(user_id)?) { return first_or(o, NO_SUCH_USER)? }
@@ -295,7 +314,7 @@ priv fn save_message(o: Order, to: Where, body: str, now_ms: i64, most: i64, ful
     }
     let met = if peer_id == 0 || peer_id == user_id { Option<i64>.None } else { note_writing(id, user_id, peer_id)? }
     let event = Event { n, kind: MESSAGE.clone(), by: blood_chat.store.username(user_id)?, at: now_ms, body: body.clone() }
-    .Stored { conversation: id, event, fresh: true, met }
+    .Stored { conversation: id, event, fresh: true, met, circle: circle_for(id, known)? }
 }
 
 /// Whether this person has written all that a stranger may, and has to wait for an answer.
@@ -338,7 +357,7 @@ priv fn note_writing(id: i64, user_id: i64, peer_id: i64) -> Option<i64> needs {
     if theirs.wrote { .Some(m.read_n) } else { .None }
 }
 
-priv fn save_reading(r: Reading) -> Read needs { sql.Db } fails { sql.Error } {
+priv fn save_reading(r: Reading, known: Map<i64, Circle>) -> Read needs { sql.Db } fails { sql.Error } {
     let id = r.conversation
     let up_to = r.up_to
     let .Some(m) = member(id, r.user_id)? else { return .NoSuchMessage }
@@ -353,7 +372,7 @@ priv fn save_reading(r: Reading) -> Read needs { sql.Db } fails { sql.Error } {
         let row = m.id
         let _ = sql"UPDATE members SET read_n = $up_to WHERE id = $row".exec()?
     }
-    .Stored { reader, up_to: if fresh { up_to } else { m.read_n }, fresh, shared: is_shared(m)? }
+    .Stored { reader, up_to: if fresh { up_to } else { m.read_n }, fresh, shared: is_shared(m)?, circle: circle_for(id, known)? }
 }
 
 /// Whether the others may know what this member has read.
@@ -462,13 +481,13 @@ priv fn event_of(row: EventRow, mut names: Map<i64, str>) -> Event needs { sql.D
 }
 
 /// Up to `limit` events that the user can see: those just before the number `before`, or just after `after`.
-/// With both 0, the newest. `.None` if they were never in this conversation.
-pub fn history(user_id: i64, id: i64, before: i64, after: i64, limit: i64) -> Option<Stretch> needs { sql.Db } fails { sql.Error } {
+/// With neither, the newest. `.None` if they were never in this conversation.
+pub fn history(user_id: i64, id: i64, before: Option<i64>, after: Option<i64>, limit: i64) -> Option<Stretch> needs { sql.Db } fails { sql.Error } {
     let .Some(m) = member(id, user_id)? else { return .None }
     let .Some(c) = conversation(id)? else { return .None }
-    let forward = after > 0
-    let low = std.num.max(m.from_n, after + 1)
-    let high = if before > 0 { std.num.min(m.end(c.last), before - 1) } else { m.end(c.last) }
+    let forward = after is .Some(_)
+    let low = if after is .Some(n) { std.num.max(m.from_n, n + 1) } else { m.from_n }
+    let high = if before is .Some(n) { std.num.min(m.end(c.last), n - 1) } else { m.end(c.last) }
     if low > high { return .Some(Stretch { first: 0, last: 0, events: [] }) }
     let rows = if forward {
         sql"SELECT n, sender_id, kind, body, created_at FROM events INDEXED BY events_by_number WHERE conversation_id = $id AND n >= $low AND n <= $high ORDER BY n LIMIT $limit".query_as<EventRow>()?

@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 const [address = "ws://127.0.0.1:3000/ws", idle = 1000, busy = 100, seconds = 5, pid] = process.argv.slice(2).map((a, i) => (i ? Number(a) : a));
 const base = address.replace(/^ws/, "http").replace(/\/ws$/, "");
 const hex = (n) => randomBytes(n).toString("hex");
+const line = `${address}?protocol=2`;
 const run = hex(4);
 
 async function account() {
@@ -26,7 +27,7 @@ async function account() {
   }
 }
 const connect = (cookie) => new Promise((ok, no) => {
-  const ws = new WebSocket(address, { headers: { cookie } });
+  const ws = new WebSocket(line, { headers: { cookie } });
   ws.onopen = () => ok(ws);
   ws.onerror = () => no(new Error("a connection failed"));
 });
@@ -49,8 +50,8 @@ let delivered = 0, wrong = 0;
 await Promise.all(senders.map(async ({ username, cookie }) => {
   const ws = await connect(cookie);
   await new Promise((ok) => {
-    ws.onmessage = ({ data }) => { const m = JSON.parse(data); if (m.type === "sync_done") ok(); if (m.type === "message" && m.to === username) delivered++; };
-    ws.send(JSON.stringify({ type: "sync", after_id: 0 }));
+    ws.onmessage = ({ data }) => { const m = JSON.parse(data); if (m.type === "sync_done") ok(); if (m.type === "event" && m.event.by !== username) delivered++; };
+    ws.send(JSON.stringify({ type: "sync", after: 0 }));
   });
 }));
 // Someone who never got an answer may send only a few, so each writes to their partner first.

@@ -23,191 +23,38 @@ priv fn up_to(version: u64) needs { sql.Db } fails { sql.Error } {
     let _ = sql.migrate(all.view_of()[..version])?
 }
 
-/// More than any of these tests stores.
-priv const LOTS: Room = Room { person: 1_000_000, database: 1_000_000_000 }
-
-priv fn draft(sender_id: i64, client_id: str, to: str, body: str) -> Draft {
-    Draft { sender_id, client_id: client_id.clone(), to: to.clone(), body: body.clone() }
+/// Stores messages from one person to another, written as "ada>ben text". What begins gets the ids from 1001 on.
+priv fn write(all: Vec<str>, from: str = "m") -> Vec<blood_chat.conversations.Done> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    let orders: Vec<blood_chat.conversations.Order> = []
+    let ids: Vec<i64> = []
+    for i in 0..all.len() {
+        let line = all[i].clone()
+        let gap = line.find(" ") ?? 0
+        let names = line.split(" ")[0].split(">")
+        orders.push(blood_chat.conversations.Order {
+            user_id: std.num.parse_i64(names[0]) ?? 0,
+            client_id: "$from$i",
+            act: .Send { to: .Person(names[1].clone()), body: line[gap + 1..].clone() },
+        })
+        ids.push(1001 + i.to_i64())
+    }
+    blood_chat.conversations.save(orders, [], 10, blood_chat.conversations.Room { person: 1_000_000, database: 1_000_000_000 }, ids, Map.new())?.done
 }
 
-priv fn ids(messages: Vec<Message>) -> Vec<i64> {
-    let out: Vec<i64> = []
-    for m in messages { out.push(m.id) }
+/// The number something was stored under, or why it wasn't.
+priv fn place(d: blood_chat.conversations.Done) -> str {
+    match d {
+        .Stored { event, fresh, .. } => if fresh { "${event.n}" } else { "${event.n} again" }
+        .Refused(code) => code.clone()
+    }
+}
+
+priv fn texts(user_id: i64, conversation: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
+    let out: Vec<str> = []
+    if blood_chat.conversations.history(user_id, conversation, .None, .None, 1000)? is .Some(s) {
+        for e in s.events { out.push("${e.n} ${e.by} ${e.body}") }
+    }
     out
-}
-
-test "a resend answers the first message, and an unknown recipient stores nothing" {
-    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
-        three_users()?
-        let first = save([draft(1, "a", "ben", "hi"), draft(1, "b", "nobody", "hi"), draft(1, "a", "cy", "changed")], [], 10, LOTS)?.sent
-        assert first[0] == .Stored { id: 1, recipient_id: 2, sender: "ada", created_at: 10, fresh: true, met: .None }
-        assert first[1] == .NoSuchUser
-        assert first[2] == .Stored { id: 1, recipient_id: 2, sender: "ada", created_at: 10, fresh: false, met: .None }
-        // Another sender may use the same client id.
-        assert save([draft(2, "a", "ada", "yo")], [], 20, LOTS)?.sent[0] is .Stored { fresh: true, .. }
-        assert messages_after(1, 0, 10)?.len() == 2
-    }
-}
-
-test "a batch that fails part way stores nothing at all" {
-    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
-        three_users()?
-        sql.exec_script("CREATE TRIGGER no_boom BEFORE INSERT ON messages WHEN NEW.body = 'boom' BEGIN SELECT RAISE(ABORT, 'boom'); END")?
-        assert (try save([draft(1, "a", "ben", "hi"), draft(1, "b", "ben", "boom")], [], 10, LOTS)) is .Err(_)
-        assert messages_after(1, 0, 10)?.len() == 0
-        // The connection is still usable, and the resend is stored.
-        assert save([draft(1, "a", "ben", "hi")], [], 11, LOTS)?.sent[0] is .Stored { fresh: true, .. }
-    }
-}
-
-test "history holds what a user sent and received, in order, once, and nobody else's" {
-    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
-        three_users()?
-        let _ = save([
-            draft(1, "a", "ben", "1"), draft(2, "a", "ada", "2"), draft(2, "b", "cy", "3"),
-            draft(1, "b", "ada", "4"), draft(3, "a", "ada", "5"), draft(1, "c", "cy", "6"),
-        ], [], 10, LOTS)?
-        assert ids(messages_after(1, 0, 10)?) == [1, 2, 4, 5, 6]
-        assert ids(messages_after(1, 2, 2)?) == [4, 5]
-        assert ids(messages_after(3, 0, 10)?) == [3, 5, 6]
-        assert messages_after(2, 0, 1)?[0] == Message { id: 1, sender: "ada", recipient: "ben", body: "1", created_at: 10 }
-    }
-}
-
-test "messages are saved at full durability, even on a connection that lost the setting" {
-    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
-        three_users()?
-        sql.sqlite.Sqlite.pragma_exec("synchronous = NORMAL")?
-        assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 1
-        let _ = save([draft(1, "a", "ben", "hi")], [], 10, LOTS)?
-        assert sql.sqlite.Sqlite.pragma_i64("synchronous")? == 2
-    }
-}
-
-priv fn reading(user_id: i64, sender: str, up_to: i64) -> Reading { Reading { user_id, sender: sender.clone(), up_to } }
-
-test "a read position only moves forward, and only to a message that person really sent" {
-    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
-        three_users()?
-        let _ = save([draft(1, "a", "ben", "1"), draft(1, "b", "ben", "2"), draft(1, "c", "cy", "3"), draft(2, "a", "ben", "4")], [], 10, LOTS)?
-        let got = save([], [reading(2, "ada", 2), reading(2, "ada", 1), reading(2, "ada", 3), reading(2, "cy", 2), reading(2, "ada", 99), reading(1, "ada", 1), reading(2, "ben", 4)], 11, LOTS)?.read
-        assert got[0] == .Stored { sender_id: 1, reader: "ben", up_to: 2, fresh: true, mutual: false }
-        assert got[1] == .Stored { sender_id: 1, reader: "ben", up_to: 2, fresh: false, mutual: false }
-        for i in 2..got.len() { assert got[i] == .NoSuchMessage }
-    }
-}
-
-test "two people meet when the second one writes, and only then" {
-    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
-        three_users()?
-        let sent = save([draft(1, "a", "ben", "1"), draft(1, "b", "ben", "2"), draft(1, "c", "ada", "a note")], [reading(2, "ada", 1)], 10, LOTS)?.sent
-        for s in sent { assert s is .Stored { met: .None, .. } }
-        assert page_after(2, 0, 10, 10, true)?.peers == [Peer { id: 1, username: "ada", mutual: false, read: 1, read_by_peer: 0 }]
-
-        let back = save([draft(2, "a", "ada", "3"), draft(2, "b", "ada", "4"), draft(2, "a", "ada", "3")], [], 11, LOTS)?.sent
-        assert back[0] is .Stored { met: .Some(1), .. }
-        assert back[1] is .Stored { met: .None, .. }
-        assert back[2] is .Stored { met: .None, .. }
-        assert page_after(1, 0, 10, 10, true)?.peers == [Peer { id: 2, username: "ben", mutual: true, read: 0, read_by_peer: 1 }]
-    }
-}
-
-test "conversations come with the last page only, and a limit keeps the ones read latest" {
-    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
-        three_users()?
-        let _ = save([draft(1, "a", "ben", "1"), draft(3, "a", "ben", "2"), draft(2, "a", "ada", "3")], [reading(2, "ada", 1), reading(2, "cy", 2)], 10, LOTS)?
-        assert page_after(2, 0, 3, 10, true)?.peers.len() == 0
-        assert page_after(2, 0, 4, 10, true)?.peers.len() == 2
-        let again = page_after(2, 0, 4, 10, false)?
-        assert again.messages.len() == 3 && again.peers.len() == 0 && again.wrote.len() == 0
-        let page = page_after(2, 0, 4, 1, true)?
-        assert page.peers.len() == 1 && page.peers[0].username == "cy"
-        // Whoever Ben wrote to is always listed whole: it decides who learns that he is online.
-        assert page.wrote == [1]
-    }
-}
-
-test "conversations from before status existed are found again" {
-    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
-        from_before(2, ["ada", "ben", "cy"])?
-        sql.exec_script("INSERT INTO messages(sender_id, recipient_id, client_id, body, created_at) VALUES (1,2,'a','x',0),(1,2,'b','x',0),(2,1,'a','x',0),(1,3,'c','x',0),(1,1,'d','x',0)")?
-        up_to(4)?
-        // Migration 5 refuses a database with accounts, and is not what this is about.
-        sql.exec_script(STRANGERS)?
-        let peers = page_after(1, 0, 10, 10, true)?.peers
-        assert peers.len() == 2
-        for p in peers { assert p.mutual == (p.username == "ben") && p.read == 0 }
-    }
-}
-
-test "a person's messages stop at their share of the space, and a resend is still answered" {
-    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
-        three_users()?
-        let most = 2 * (MESSAGE_COST + 2)
-        let sent = save([draft(1, "a", "ben", "hi"), draft(1, "a", "ben", "hi"), draft(1, "b", "ben", "é"), draft(1, "c", "ben", "x"), draft(1, "b", "ben", "é"), draft(2, "a", "ada", "yo")], [], 10, Room { person: most, database: LOTS.database })?.sent
-        assert sent[0] is .Stored { fresh: true, .. }
-        assert sent[1] is .Stored { fresh: false, .. }
-        let .Stored { id: first, .. } = sent[2] else { return assert false }
-        assert sent[3] == .Full
-        assert sent[4] is .Stored { id, fresh: false, .. } && id == first
-        assert sent[5] is .Stored { fresh: true, .. }
-        assert messages_after(1, 0, 10)?.len() == 3
-    }
-}
-
-/// What became of `n` messages, sent one after another with client ids from `prefix`.
-priv fn try_sending(sender_id: i64, to: str, prefix: str, n: u64, room: Room) -> Vec<Saved> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
-    let drafts: Vec<Draft> = []
-    for i in 0..n { drafts.push(draft(sender_id, "$prefix$i", to, "x")) }
-    save(drafts, [], 10, room)?.sent
-}
-
-priv fn stored(sent: Vec<Saved>) -> u64 {
-    let n: u64 = 0
-    for s in sent { if s is .Stored { fresh: true, .. } { n += 1 } }
-    n
-}
-
-test "a stranger may write a few messages, and without end once there is an answer" {
-    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
-        three_users()?
-        let first = try_sending(1, "ben", "a", 7, LOTS)?
-        assert stored(first) == 5 && first[5] == .NoReplyYet && first[6] == .NoReplyYet
-        assert try_sending(1, "ben", "a", 1, LOTS)?[0] is .Stored { id: 1, fresh: false, .. }
-        // Neither reading nor writing to someone else is an answer.
-        let _ = save([draft(2, "a", "cy", "x")], [reading(2, "ada", 1)], 10, LOTS)?
-        assert stored(try_sending(1, "ben", "b", 2, LOTS)?) == 0
-        assert stored(try_sending(1, "cy", "c", 1, LOTS)?) == 1
-        assert stored(try_sending(1, "ada", "d", 9, LOTS)?) == 9
-        assert stored(try_sending(2, "ada", "e", 9, LOTS)?) == 9
-        assert stored(try_sending(1, "ben", "f", 20, LOTS)?) == 20
-    }
-}
-
-test "someone who wrote before strangers were limited may write five more" {
-    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
-        from_before(4, [])?
-        up_to(5)?
-        // `add_account` needs the tables of today.
-        sql.exec_script("INSERT INTO users(username, created_at) VALUES ('ada', 0), ('ben', 0); INSERT INTO talks(user_id, peer_id, wrote, last_read_id) VALUES (1, 2, 1, 0)")?
-        migrate()?
-        assert stored(try_sending(1, "ben", "a", 7, LOTS)?) == 5
-        assert stored(try_sending(2, "ada", "b", 7, LOTS)?) == 7
-        assert stored(try_sending(1, "ben", "c", 7, LOTS)?) == 7
-    }
-}
-
-test "a full database refuses messages, but answers a resend and keeps what was read" {
-    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
-        three_users()?
-        assert stored(try_sending(1, "ben", "a", 1, LOTS)?) == 1
-        let full = Room { person: LOTS.person, database: size()? }
-        let batch = save([draft(1, "a0", "ben", "x"), draft(1, "b", "ben", "x")], [reading(2, "ada", 1)], 10, full)?
-        assert batch.sent[0] is .Stored { id: 1, fresh: false, .. }
-        assert batch.sent[1] == .ServerFull
-        assert batch.read[0] is .Stored { fresh: true, .. }
-        assert stored(try_sending(1, "ben", "b", 1, Room { person: LOTS.person, database: full.database + 1 })?) == 1
-    }
 }
 
 test "messages from before the limit count towards it" {
@@ -215,7 +62,7 @@ test "messages from before the limit count towards it" {
         from_before(3, ["ada", "ben"])?
         sql.exec_script("INSERT INTO messages(sender_id, recipient_id, client_id, body, created_at) VALUES (1,2,'a','é',0),(1,2,'b','xyz',0)")?
         up_to(4)?
-        assert sql.scalar<i64>("SELECT bytes FROM space WHERE user_id = 1", [])? == 2 * MESSAGE_COST + 5
+        assert sql.scalar<i64>("SELECT bytes FROM space WHERE user_id = 1", [])? == 2 * 200 + 5
         assert sql.scalar<i64>("SELECT count(*) FROM space", [])? == 1
     }
 }
@@ -456,9 +303,10 @@ test "the owner sees their live sessions, the last used first" {
 /// How many rows mention the user, in every table that can, but `users` itself.
 priv fn traces(user_id: i64) -> Vec<str> needs { sql.Db } fails { sql.Error } {
     let out: Vec<str> = []
-    for table in ["passwords", "email_passwords", "recovery_keys", "old_recovery_keys", "emails", "asked_emails", "mail_queue", "mail_tokens", "identities", "sessions", "space", "talks", "leftovers"] {
+    for table in ["passwords", "email_passwords", "recovery_keys", "old_recovery_keys", "emails", "asked_emails", "mail_queue", "mail_tokens", "identities", "sessions", "space", "leftovers"] {
         if sql.scalar<i64>("SELECT count(*) FROM $table WHERE user_id = $user_id", [])? > 0 { out.push(table.clone()) }
     }
+    if sql.scalar<i64>("SELECT count(*) FROM members WHERE user_id = $user_id AND wrote + unanswered + read_n + hides <> 0", [])? > 0 { out.push("members") }
     out
 }
 
@@ -471,21 +319,98 @@ test "a deleted account leaves its messages to others, and nothing else but a la
         recover(1, password(6), recovery(7), 1, WAS_RESET, 0)?
         add_session([1], 1, 0, 1000)?
         add_session([2], 2, 0, 1000)?
-        let _ = save([draft(1, "a", "ben", "hi"), draft(1, "b", "ada", "a note"), draft(2, "a", "ada", "yo"), draft(2, "b", "cy", "hey")], [], 10, LOTS)?
+        let _ = write(["1>ben hi", "1>ada a note", "2>ada yo", "2>cy hey"])?
+        assert traces(1)?.contains("members")
         delete_account(1, [42], 20)?
         assert traces(1)? == ["mail_queue", "leftovers"]
         assert waiting()? == ["deleted ada@x.org"]
         assert !has_user("ada")? && has_user("deleted-1")? && is_gone([42])? && !is_gone([43])?
         assert session_user([1], 0)? is .None && session_user([2], 0)?.is_some()
         // What was on its way comes too late, and nobody can write to them.
-        assert save([draft(1, "c", "ben", "wait")], [], 21, LOTS)?.sent[0] == .NoSuchUser
-        assert save([draft(2, "c", "ada", "hello?")], [], 21, LOTS)?.sent[0] == .NoSuchUser
+        assert write(["1>ben wait", "2>ada hello?"], "late")? == [.Refused("no_such_user"), .Refused("no_such_user")]
         assert clear_leftovers(100)? && !clear_leftovers(100)?
-        assert ids(messages_after(2, 0, 9)?) == [1, 3, 4]
-        assert messages_after(2, 0, 9)?[0].sender == "deleted-1"
-        assert sql.scalar<i64>("SELECT count(*) FROM messages", [])? == 3
+        assert texts(2, 1001)? == ["1 deleted-1 hi", "2 ben yo"] && texts(2, 1004)? == ["1 ben hey"]
+        assert sql.scalar<i64>("SELECT count(*) FROM events", [])? == 3 && sql.scalar<i64>("SELECT count(*) FROM conversations", [])? == 2
         // Their name counts as nobody's status any more.
-        for p in page_after(2, 0, 9, 9, true)?.peers { assert !p.mutual }
+        for c in blood_chat.conversations.list(2, 0, 9)? { for m in c.members { assert !m.mutual } }
+        // What was stored before gets its ack again.
+        assert place(write(["2>nobody x", "2>nobody x", "2>ada yo"])?[2]) == "2 again"
+    }
+}
+
+test "reading that arrives after an account ended leaves nothing of it" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_users()?
+        let _ = write(["1>ben hi"])?
+        delete_account(2, [42], 20)?
+        let late = blood_chat.conversations.Reading { user_id: 2, conversation: 1001, up_to: 1 }
+        assert blood_chat.conversations.save([], [late], 30, blood_chat.conversations.Room { person: 1000, database: 1_000_000_000 }, [], Map.new())?.read[0] == .NoSuchMessage
+        assert traces(2)? == ["leftovers"]
+    }
+}
+
+test "a conversation goes once everyone in it has left, however little is done in one turn" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_users()?
+        let all: Vec<str> = []
+        for i in 0..5u64 {
+            all.push("1>ben hi $i")
+            all.push("2>ada yo $i")
+            all.push("2>cy hey $i")
+        }
+        let _ = write(all)?
+        delete_account(1, [1], 20)?
+        while clear_leftovers(3)? {}
+        assert texts(2, 1001)?.len() == 10
+        delete_account(2, [2], 30)?
+        // Ten messages, three at a time.
+        assert clear_leftovers(3)? && sql.scalar<i64>("SELECT count(*) FROM events", [])? == 12
+        while clear_leftovers(3)? {}
+        assert sql.scalar<i64>("SELECT count(*) FROM events", [])? == 5 && texts(3, 1003)?.len() == 5
+        assert sql.scalar<i64>("SELECT count(*) FROM members WHERE conversation_id = 1001", [])? == 0
+        assert sql.scalar<i64>("SELECT count(*) FROM conversations", [])? == 1
+    }
+}
+
+test "conversations from before are carried over whole" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        up_to(11)?
+        for name in ["ada", "ben", "cy", "deleted-4"] { let _ = sql"INSERT INTO users(username, created_at) VALUES($name, 0)".exec()? }
+        sql.exec_script("""
+            INSERT INTO messages(id, sender_id, recipient_id, client_id, body, created_at) VALUES
+                (3,1,2,'m0','hi',30), (4,2,3,'m0','hey',40), (5,2,1,'m1','yo',50), (6,1,1,'m1','a note',60), (9,1,2,'m2','é',90),
+                (10,3,1,'c1','1',100), (11,3,1,'c2','2',110), (12,3,1,'c3','3',120), (13,3,1,'c4','4',130), (14,3,1,'c5','5',140),
+                (20,4,1,'d1','bye',200);
+            INSERT INTO talks(user_id, peer_id, wrote, last_read_id, unanswered) VALUES
+                (1,2,1,5,2), (2,1,1,9,1), (2,3,1,0,1), (3,1,1,0,5), (1,3,0,12,0), (1,4,0,20,0);
+            INSERT INTO space(user_id, bytes) VALUES (1, 77);
+            INSERT INTO leftovers(user_id, after_id) VALUES (4, 9);
+            """)?
+        migrate()?
+        let of = Map.new<str, blood_chat.conversations.Summary>()
+        for c in blood_chat.conversations.list(1, 0, 9)? {
+            for m in c.members { if m.user != "ada" || c.members.len() == 1 { of.insert(m.user.clone(), c.clone()) } }
+        }
+        assert of.len() == 4
+        let ben = of.get("ben")?
+        assert texts(1, ben.id)? == ["1 ada hi", "2 ben yo", "3 ada é"] && ben.last == 3 && ben.read == 2 && ben.unread == 0
+        for m in ben.members { if m.user == "ben" { assert m.read == 3 && m.mutual } }
+        assert (ben.newest ?? return assert false).at == 90
+        assert texts(1, of.get("ada")?.id)? == ["1 ada a note"]
+        assert of.get("cy")?.read == 3 && of.get("cy")?.unread == 2
+        assert texts(1, of.get("deleted-4")?.id)? == ["1 deleted-4 bye"]
+        assert texts(3, of.get("ben")?.id)? == [] && blood_chat.conversations.list(3, 0, 9)?.len() == 2
+        // Nobody can guess how many there are, and JavaScript can hold the ids.
+        for c in blood_chat.conversations.list(1, 0, 9)? { assert c.id > 1000 && c.id < 9_007_199_254_740_992 }
+        // It goes on where it was: the limits, and what was sent before.
+        let next = write(["1>ben hi", "2>cy more", "3>ada 6"], "new")?
+        assert place(next[0]) == "4" && place(next[1]) == "2" && place(next[2]) == "no_reply_yet"
+        assert place(write(["1>ben hi"])?[0]) == "1 again"
+        assert sql.scalar<i64>("SELECT bytes FROM space WHERE user_id = 1", [])? == 77 + 200 + 2
+        assert sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE name IN ('messages', 'talks', 'numbered')", [])? == 0
+        // The one who had left is looked through again, and Ada still has their message.
+        while clear_leftovers(9)? {}
+        assert sql.scalar<i64>("SELECT count(*) FROM events", [])? == 13
     }
 }
 
@@ -502,51 +427,6 @@ test "an address that was just replaced hears of the end of the account, too" {
     }
 }
 
-test "a message that is stored gets its ack again after its recipient has left" {
-    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
-        three_users()?
-        let first = save([draft(1, "a", "ben", "hi")], [], 10, LOTS)?.sent[0].clone()
-        assert first is .Stored { id: 1, fresh: true, .. }
-        delete_account(2, [42], 20)?
-        assert save([draft(1, "a", "ben", "hi")], [], 30, LOTS)?.sent[0] == .Stored { id: 1, recipient_id: 2, sender: "ada", created_at: 10, fresh: false, met: .None }
-        assert save([draft(1, "b", "ben", "hi")], [], 30, LOTS)?.sent[0] == .NoSuchUser
-        // Someone else's `client_id` is not theirs.
-        assert save([draft(3, "a", "ben", "hi")], [], 30, LOTS)?.sent[0] == .NoSuchUser
-    }
-}
-
-test "reading that arrives after an account ended leaves nothing of it" {
-    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
-        three_users()?
-        let _ = save([draft(1, "a", "ben", "hi")], [], 10, LOTS)?
-        delete_account(2, [42], 20)?
-        assert save([], [Reading { user_id: 2, sender: "ada", up_to: 1 }], 30, LOTS)?.read[0] == .NoSuchMessage
-        assert traces(2)? == ["leftovers"]
-    }
-}
-
-test "messages go once both of their people have left, however few are looked at in one turn" {
-    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
-        three_users()?
-        let many: Vec<Draft> = []
-        for i in 0..7u64 {
-            many.push(draft(1, "x$i", "ben", "hi"))
-            many.push(draft(2, "x$i", "ada", "yo"))
-            many.push(draft(2, "y$i", "cy", "hey"))
-        }
-        let stored = sql.scalar<i64>("SELECT 0", [])?
-        for s in save(many, [], 10, LOTS)?.sent { if s is .Stored { .. } { stored += 1 } }
-        delete_account(1, [1], 20)?
-        for _ in 0..20u64 { let _ = clear_leftovers(2)? }
-        assert sql.scalar<i64>("SELECT count(*) FROM messages", [])? == stored
-        delete_account(2, [2], 30)?
-        for _ in 0..20u64 { let _ = clear_leftovers(2)? }
-        assert sql.scalar<i64>("SELECT count(*) FROM messages WHERE recipient_id = 3", [])? == sql.scalar<i64>("SELECT count(*) FROM messages", [])?
-        assert sql.scalar<i64>("SELECT count(*) FROM leftovers", [])? == 0
-        assert messages_after(3, 0, 99)?.len() > 0
-    }
-}
-
 test "an account goes when its address stays unconfirmed, unless it has another, has chatted or was written to" {
     provide { sql.sqlite.Memory, std.sys.Clock.Test } {
         migrate()?
@@ -554,7 +434,7 @@ test "an account goes when its address stays unconfirmed, unless it has another,
         for name in ["new", "moved", "chatty", "later", "ben"] { let _ = add_account(name, .Some(password(1)), recovery(2), .None, 0)? }
         let _ = set_address(2, "moved@x.org", 0)?
         for (id, at) in [(1i64, 10i64), (2, 11), (3, 12), (4, 30)] { ask_to_confirm(id, "u$id@x.org", .None, at)? }
-        let _ = save([draft(3, "a", "ben", "hi")], [], 13, LOTS)?
+        let _ = write(["3>ben hi"])?
         assert delete_unconfirmed(9, 9)? == []
         assert delete_unconfirmed(20, 1)? == ["new"]
         assert delete_unconfirmed(20, 9)? == []

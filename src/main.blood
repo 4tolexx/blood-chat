@@ -206,7 +206,7 @@ priv fn serve(port: u16, origin: Option<str>, database: str, max_database: i64, 
 
 /// The hub thread. It has its own database connection, because one can't be shared between threads.
 priv fn run_hub(handover: std.sync.Channel<std.sys.Poller>, inbox: std.sync.Channel<blood_chat.hub.Mail>, database: str, max_database: i64, limits: blood_chat.hub.Limits)
-    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError }
+    needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError }
 {
     // However this ends, the HTTP side has to hear of it.
     defer inbox.close()

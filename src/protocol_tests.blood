@@ -8,15 +8,23 @@ priv fn code_of(text: str) -> str {
 }
 
 test "requests are read, and unknown keys are ignored" {
-    assert parse("{\"type\":\"send\",\"client_id\":\"a1\",\"to\":\"ben\",\"body\":\"hi\"}") == .Ok(.Send { client_id: "a1", to: "ben", body: "hi" })
-    assert parse("{\"after_id\":7,\"type\":\"sync\",\"later\":true}") == .Ok(.Sync { after_id: 7 })
-    assert parse("{\"type\":\"typing\",\"to\":\"ben\"}") == .Ok(.Typing { to: "ben" })
-    assert parse("{\"type\":\"read\",\"from\":\"ben\",\"up_to\":7}") == .Ok(.Read { sender: "ben", up_to: 7 })
+    assert parse("{\"type\":\"send\",\"client_id\":\"a1\",\"to\":\"ben\",\"body\":\"hi\"}") == .Ok(.Send { client_id: "a1", to: .Some("ben"), conversation: .None, body: "hi" })
+    assert parse("{\"type\":\"send\",\"client_id\":\"a1\",\"conversation\":7,\"body\":\"hi\"}") == .Ok(.Send { client_id: "a1", to: .None, conversation: .Some(7), body: "hi" })
+    assert parse("{\"after\":7,\"type\":\"sync\",\"later\":true}") == .Ok(.Sync { after: 7 })
+    assert parse("{\"type\":\"history\",\"conversation\":7}") == .Ok(.History { conversation: 7, before: .None, after: .None, limit: .None })
+    assert parse("{\"type\":\"history\",\"conversation\":7,\"before\":9,\"limit\":100}") == .Ok(.History { conversation: 7, before: .Some(9), after: .None, limit: .Some(100) })
+    assert parse("{\"type\":\"typing\",\"conversation\":7}") == .Ok(.Typing { conversation: 7 })
+    assert parse("{\"type\":\"read\",\"conversation\":7,\"up_to\":3}") == .Ok(.Read { conversation: 7, up_to: 3 })
+    assert parse("{\"type\":\"ping\"}") == .Ok(.Ping)
 }
 
 test "anything else is refused with a code" {
-    for bad in ["", "hi", "[]", "{}", "{\"type\":\"nope\"}", "{\"type\":\"sync\"}", "{\"type\":\"sync\",\"after_id\":-1}",
-        "{\"type\":\"typing\"}", "{\"type\":\"read\",\"from\":\"ben\"}", "{\"type\":\"sync\",\"after_id\":\"1\"}", "{\"type\":\"send\",\"client_id\":\"a\",\"to\":\"ben\"}"] {
+    for bad in ["", "hi", "[]", "{}", "{\"type\":\"nope\"}", "{\"type\":\"sync\"}", "{\"type\":\"sync\",\"after\":-1}",
+        "{\"type\":\"typing\"}", "{\"type\":\"read\",\"conversation\":7}", "{\"type\":\"sync\",\"after\":\"1\"}", "{\"type\":\"send\",\"client_id\":\"a\",\"to\":\"ben\"}",
+        // One place to send to, not two and not none.
+        "{\"type\":\"send\",\"client_id\":\"a\",\"body\":\"hi\"}", "{\"type\":\"send\",\"client_id\":\"a\",\"to\":\"ben\",\"conversation\":7,\"body\":\"hi\"}",
+        "{\"type\":\"history\"}", "{\"type\":\"history\",\"conversation\":7,\"before\":3,\"after\":1}", "{\"type\":\"history\",\"conversation\":7,\"before\":-3}",
+        "{\"type\":\"history\",\"conversation\":7,\"after\":-3}", "{\"type\":\"history\",\"conversation\":7,\"limit\":0}", "{\"type\":\"history\",\"conversation\":7,\"limit\":101}"] {
         assert code_of(bad) == BAD_MESSAGE
     }
     assert code_of("{\"type\":\"send\",\"client_id\":\"\",\"to\":\"ben\",\"body\":\"hi\"}") == BAD_CLIENT_ID
@@ -26,15 +34,25 @@ test "anything else is refused with a code" {
     assert code_of("{\"type\":\"send\",\"client_id\":\"a\",\"to\":\"ben\",\"body\":\"${"x".repeat(4096)}\"}") == "accepted"
 }
 
+priv fn hello(n: i64) -> blood_chat.conversations.Event {
+    blood_chat.conversations.Event { n, kind: "message", by: "ada", at: 99, body: "a \"b\"\n" }
+}
+
 test "replies have the documented shape" {
-    assert Reply.Ack { client_id: "a1", id: 7, created_at: 99 }.encode() == "{\"type\":\"ack\",\"client_id\":\"a1\",\"id\":7,\"created_at\":99}"
-    assert Reply.Message { id: 7, sender: "ada", recipient: "ben", body: "a \"b\"\n", created_at: 99 }.encode()
-        == "{\"type\":\"message\",\"id\":7,\"from\":\"ada\",\"to\":\"ben\",\"body\":\"a \\\"b\\\"\\n\",\"created_at\":99}"
-    assert Reply.SyncDone { last_id: 7, more: true }.encode() == "{\"type\":\"sync_done\",\"last_id\":7,\"more\":true}"
-    assert Reply.Typing { sender: "ada" }.encode() == "{\"type\":\"typing\",\"from\":\"ada\"}"
-    assert Reply.Read { reader: "ben", sender: "ada", up_to: 7 }.encode() == "{\"type\":\"read\",\"by\":\"ben\",\"from\":\"ada\",\"up_to\":7}"
+    let event = "{\"n\":2,\"kind\":\"message\",\"by\":\"ada\",\"at\":99,\"body\":\"a \\\"b\\\"\\n\"}"
+    assert Reply.Ack { client_id: "a1", conversation: 7, n: 2, created_at: 99 }.encode() == "{\"type\":\"ack\",\"client_id\":\"a1\",\"conversation\":7,\"n\":2,\"created_at\":99}"
+    assert Reply.Event { conversation: 7, event: hello(2) }.encode() == "{\"type\":\"event\",\"conversation\":7,\"event\":$event}"
+    assert Reply.History { conversation: 7, first: 2, last: 2, events: [hello(2)] }.encode() == "{\"type\":\"history\",\"conversation\":7,\"first\":2,\"last\":2,\"events\":[$event]}"
+    assert Reply.Conversation {
+        id: 7, kind: "pair", name: "", role: "member", first: 1, last: 2, read: 0, hides: 0,
+        members: [Person { user: "ada", role: "member", read: 0, online: .Some(false) }, Person { user: "ben", role: "member", read: 0, online: .None }], unread: 1, newest: .Some(hello(2)),
+    }.encode() == "{\"type\":\"conversation\",\"id\":7,\"kind\":\"pair\",\"name\":\"\",\"role\":\"member\",\"first\":1,\"last\":2,\"read\":0,\"hides\":0,\"members\":[{\"user\":\"ada\",\"role\":\"member\",\"read\":0,\"online\":false},{\"user\":\"ben\",\"role\":\"member\",\"read\":0}],\"unread\":1,\"newest\":$event}"
+    assert Reply.SyncDone { last: 7, more: true }.encode() == "{\"type\":\"sync_done\",\"last\":7,\"more\":true}"
+    assert Reply.Typing { conversation: 7, by: "ada" }.encode() == "{\"type\":\"typing\",\"conversation\":7,\"by\":\"ada\"}"
+    assert Reply.Read { conversation: 7, by: "ben", up_to: 3 }.encode() == "{\"type\":\"read\",\"conversation\":7,\"by\":\"ben\",\"up_to\":3}"
     assert Reply.Presence { user: "ada", online: false }.encode() == "{\"type\":\"presence\",\"user\":\"ada\",\"online\":false}"
     assert Reply.Account { changed: "email" }.encode() == "{\"type\":\"account\",\"changed\":\"email\"}"
+    assert Reply.Pong.encode() == "{\"type\":\"pong\"}"
     assert refusal(TRY_AGAIN, "a1").encode() == "{\"type\":\"error\",\"code\":\"try_again\",\"client_id\":\"a1\"}"
     assert refusal(BAD_MESSAGE, "").encode() == "{\"type\":\"error\",\"code\":\"bad_message\"}"
 }

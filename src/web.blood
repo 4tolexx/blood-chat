@@ -429,6 +429,8 @@ priv struct UserView {
     id: i64
     username: str
     must_confirm: bool
+    /// The version of the chat protocol, so that a page from before an update can tell.
+    protocol: i64 = blood_chat.protocol.VERSION
 }
 
 @derive(std.Json)
@@ -518,6 +520,8 @@ priv fn respond(
     if route == ROUTE_WAYS { return .Reply(http.Response.json(200, WaysView { email: site.offers.email, logins: names_of(site), signups: site.offers.signups })) }
     if route == ROUTE_WS {
         if move upgrade_refusal(req) is .Some(res) { return .Reply(move res) }
+        let query = http.parse_query_pairs(std.bytes.to_str(req.query()) ?? "") ?? []
+        if field(query, "protocol") != "${blood_chat.protocol.VERSION}" { return .Reply(refuse(426, "update_needed", "this app is too old for the server")) }
     }
     let address = client_address(req.header("X-Forwarded-For"))
     if route >= ROUTE_BACK {
@@ -555,7 +559,7 @@ priv fn respond(
             Turndown.AddressInUse => refuse(409, "address_in_use", "an account has this address; log in to it and connect the service there")
             Turndown.ConnectedAlready => refuse(409, "connected_already", "that login has another account, or this account another login there")
             Turndown.OtherLogin => refuse(409, "other_login", "that login doesn't belong to this account")
-            Turndown.NoSuchUser => refuse(404, blood_chat.protocol.NO_SUCH_USER, "nobody has that name")
+            Turndown.NoSuchUser => refuse(404, blood_chat.conversations.NO_SUCH_USER, "nobody has that name")
             Turndown.SignupsClosed => refuse(403, "signups_closed", "this server takes no new accounts")
             blood_chat.auth.Refusal.BadUsername => refuse(422, "bad_username", "use 3 to 32 letters, digits or underscores")
             blood_chat.auth.Refusal.BadKeys => refuse(422, "bad_keys", "a salt, secret, sealed key or setting is not allowed")

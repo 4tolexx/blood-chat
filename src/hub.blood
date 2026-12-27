@@ -1,36 +1,32 @@
 /// Who is connected and who gets what. `Hub` is pure: it turns one turn's events into work for the
 /// database, and the database's answers into messages to send. `Live` runs it against `sql.Db`.
 ///
-/// Two rules keep every client's history free of gaps:
+/// Two rules keep a client from missing anything without knowing it:
 /// - nothing is acked or delivered until the whole turn is stored;
-/// - a connection gets live messages only once its `sync` has reached the end, so messages always
-///   arrive in id order and a client can safely remember the last id it saw.
+/// - a connection hears everything new from its first `sync` on. What was stored before that is counted in
+///   the list it gets, so by the numbers it can tell what it still has to ask for.
 ///
 /// Presence, typing and read positions pass only between two people who have both written to each
 /// other. Otherwise a stranger could send one message and then watch when someone is online.
 namespace blood_chat.chat
 
-/// Messages in one page of history.
+/// Conversations in one page of the list.
 priv const PAGE_ROWS: i64 = 100
 /// A page ends early once this many bytes are ready, so one fits in a connection's send buffer.
 priv const PAGE_BYTES: u64 = 65_536
-/// Conversations whose status follows the last page. With the longest names they take about 160 KB, so
-/// that with a full page they still fit in a connection's send buffer. Later changes have no such limit.
-priv const MAX_PEERS: i64 = 500
 /// What one person's messages may take in the database: about 300,000 short ones.
 priv const MAX_STORED: i64 = 100_000_000
+/// Conversations whose people are remembered.
+priv const MAX_ROOMS: u64 = 10_000
 
 @derive(Copy)
 priv struct Seat {
     user_id: i64
-    /// Its history has been sent to the end, so new messages may follow.
+    /// It has had a page of the list, so it hears what happens from now on, and its user is online.
     live: bool = false
-    /// Its history reached the end at least once. From then on it hears all news about status, also while
-    /// it reads old messages again, so it never needs the whole list a second time.
-    present: bool = false
 }
 
-/// Someone who is online: at least one of their connections is `present`.
+/// Someone who is online: at least one of their connections is `live`.
 priv struct Person {
     username: str
     /// Everyone they have written to. Two people share their status when each is in the other's.
@@ -43,46 +39,72 @@ pub struct Hub {
     priv online: Map<i64, Person>
     /// The ids of those who are online, by username.
     priv names: Map<str, i64>
+    /// Who is in the conversations that something happened in lately.
+    priv rooms: Map<i64, blood_chat.conversations.Circle>
     priv page_rows: i64
     /// The database has no room for messages, and the log says so.
     priv full: bool = false
 }
 
-/// What a turn needs from the database. `asked` lines up with `drafts`, and `readers` with `readings`.
+/// What a turn needs from the database. `asked` lines up with `orders`, and `readers` with `readings`.
 pub struct Work {
-    pub drafts: Vec<blood_chat.store.Draft>
+    pub orders: Vec<blood_chat.conversations.Order>
     pub asked: Vec<blood_chat.hub.ConnId>
-    pub readings: Vec<blood_chat.store.Reading>
+    pub readings: Vec<blood_chat.conversations.Reading>
     pub readers: Vec<blood_chat.hub.ConnId>
     pub syncs: Vec<Sync>
+    pub stretches: Vec<Asked>
+    pub typing: Vec<Typing>
     pub out: Vec<blood_chat.hub.Send>
 }
 
+/// Wants the page of the list that comes after this conversation.
 @derive(Copy)
 pub struct Sync {
     pub conn: blood_chat.hub.ConnId
     pub user_id: i64
-    pub after_id: i64
+    pub after: i64
 }
 
-pub fn Hub.new(page_rows: i64) -> Hub { Hub { seats: Map.new(), users: Map.new(), online: Map.new(), names: Map.new(), page_rows } }
+/// Wants a stretch of a conversation.
+pub struct Asked {
+    pub conn: blood_chat.hub.ConnId
+    pub user_id: i64
+    pub conversation: i64
+    pub before: Option<i64>
+    pub after: Option<i64>
+    pub limit: i64
+}
 
-/// How many messages to read for one page: one more than it holds, to see whether that was all.
+/// Someone is writing in a conversation whose people aren't known yet.
+@derive(Copy)
+pub struct Typing {
+    pub user_id: i64
+    pub conversation: i64
+}
+
+/// One page of a user's list, with everyone they have ever written to.
+pub struct Page {
+    pub username: str
+    pub wrote: Vec<i64>
+    pub list: Vec<blood_chat.conversations.Summary>
+}
+
+pub fn Hub.new(page_rows: i64) -> Hub { Hub { seats: Map.new(), users: Map.new(), online: Map.new(), names: Map.new(), rooms: Map.new(), page_rows } }
+
+/// How many conversations to read for one page: one more than it holds, to see whether that was all.
 pub fn Hub.rows_to_read(h: Hub) -> i64 { h.page_rows + 1 }
 
-/// Whether live messages reach this connection.
+/// Whether live events reach this connection.
 pub fn Hub.is_live(h: Hub, conn: blood_chat.hub.ConnId) -> bool {
     if h.seats.lookup(conn) is .Some(seat) { seat.live } else { false }
 }
 
-/// Whether this connection counts its user as online.
-pub fn Hub.is_present(h: Hub, conn: blood_chat.hub.ConnId) -> bool {
-    if h.seats.lookup(conn) is .Some(seat) { seat.present } else { false }
-}
-
 /// Step one: read the turn's events and collect the work.
 pub fn Hub.take(mut h: Hub, events: Vec<blood_chat.hub.Event>) -> Work {
-    let work = Work { drafts: [], asked: [], readings: [], readers: [], syncs: [], out: [] }
+    // Only here, because what the turn stores leaves out the people of a conversation that is known.
+    if h.rooms.len() > MAX_ROOMS { h.rooms = Map.new() }
+    let work = Work { orders: [], asked: [], readings: [], readers: [], syncs: [], stretches: [], typing: [], out: [] }
     for ev in events {
         match ev {
             .Opened { conn, owner } => h.join(conn, owner)
@@ -98,98 +120,115 @@ pub fn Hub.take(mut h: Hub, events: Vec<blood_chat.hub.Event>) -> Work {
 priv fn Hub.request(h: Hub, mut work: Work, conn: blood_chat.hub.ConnId, user_id: i64, text: str) {
     match move blood_chat.protocol.parse(text) {
         .Err(refusal) => work.out.push(only(conn, refusal))
-        .Ok(.Send { client_id, to, body }) => {
+        .Ok(.Send { client_id, to, conversation, body }) => {
+            let place: blood_chat.conversations.Where = if conversation is .Some(id) { .Id(id) } else { .Person(blood_chat.auth.clean_username(to ?? "") ?? "") }
             work.asked.push(conn)
-            work.drafts.push(blood_chat.store.Draft {
-                sender_id: user_id,
-                client_id,
-                to: blood_chat.auth.clean_username(to) ?? "",
-                body,
-            })
+            work.orders.push(blood_chat.conversations.Order { user_id, client_id, act: .Send { to: place, body } })
         }
-        .Ok(.Sync { after_id }) => {
-            // One page per turn, or a burst of requests could queue megabytes of history.
-            for s in work.syncs {
-                if s.conn == conn {
-                    work.out.push(only(conn, blood_chat.protocol.refusal(blood_chat.protocol.SLOW_DOWN, "")))
-                    return
-                }
-            }
-            work.syncs.push(Sync { conn, user_id, after_id })
+        .Ok(.Sync { after }) => if work.may_read(conn) { work.syncs.push(Sync { conn, user_id, after }) }
+        .Ok(.History { conversation, before, after, limit }) => if work.may_read(conn) {
+            work.stretches.push(Asked { conn, user_id, conversation, before, after, limit: limit ?? blood_chat.protocol.USUAL_HISTORY })
         }
-        .Ok(.Typing { to }) => h.typing(user_id, blood_chat.auth.clean_username(to) ?? "", mut work.out)
-        .Ok(.Read { sender, up_to }) => {
+        .Ok(.Typing { conversation }) => {
+            let t = Typing { user_id, conversation }
+            if h.rooms.contains(conversation) { h.tell_typing(t, mut work.out) } else { work.typing.push(t) }
+        }
+        .Ok(.Read { conversation, up_to }) => {
             work.readers.push(conn)
-            // The name of a deleted account isn't a username, and is only compared with the one that is stored.
-            work.readings.push(blood_chat.store.Reading { user_id, sender: blood_chat.auth.clean_username(sender) ?? sender.clone(), up_to })
+            work.readings.push(blood_chat.conversations.Reading { user_id, conversation, up_to })
         }
+        .Ok(.Ping) => work.out.push(only(conn, .Pong))
     }
 }
 
+/// Whether this connection may have another page in this turn. A burst of requests could otherwise queue
+/// megabytes.
+priv fn Work.may_read(mut w: Work, conn: blood_chat.hub.ConnId) -> bool {
+    let first = true
+    for s in w.syncs { if s.conn == conn { first = false } }
+    for s in w.stretches { if s.conn == conn { first = false } }
+    if !first { w.out.push(only(conn, blood_chat.protocol.refusal(blood_chat.protocol.SLOW_DOWN, ""))) }
+    first
+}
+
 /// Step two: answer what the turn stored. `saved` is `.None` when nothing could be.
-pub fn Hub.saved(mut h: Hub, work: Work, saved: Option<blood_chat.store.Batch>, mut out: Vec<blood_chat.hub.Send>) {
-    for i in 0..work.drafts.len() {
-        let d = work.drafts[i]
+pub fn Hub.saved(mut h: Hub, work: Work, saved: Option<blood_chat.conversations.Batch>, mut out: Vec<blood_chat.hub.Send>) {
+    for i in 0..work.orders.len() {
+        let o = work.orders[i]
         let conn = work.asked[i]
         let .Some(batch) = saved else {
-            out.push(only(conn, blood_chat.protocol.refusal(blood_chat.protocol.TRY_AGAIN, d.client_id)))
+            out.push(only(conn, blood_chat.protocol.refusal(blood_chat.protocol.TRY_AGAIN, o.client_id)))
             continue
         }
-        match batch.sent[i] {
-            .NoSuchUser => out.push(only(conn, blood_chat.protocol.refusal(blood_chat.protocol.NO_SUCH_USER, d.client_id)))
-            .NoReplyYet => out.push(only(conn, blood_chat.protocol.refusal(blood_chat.protocol.NO_REPLY_YET, d.client_id)))
-            .ServerFull => out.push(only(conn, blood_chat.protocol.refusal(blood_chat.protocol.SERVER_FULL, d.client_id)))
-            .Full => out.push(only(conn, blood_chat.protocol.refusal(blood_chat.protocol.STORAGE_FULL, d.client_id)))
-            .Stored { id, recipient_id, sender, created_at, fresh, met } => {
-                out.push(only(conn, .Ack { client_id: d.client_id.clone(), id, created_at }))
-                if fresh {
-                    let to = h.audience(d.sender_id, recipient_id, conn)
-                    if to.len() > 0 {
-                        let m = blood_chat.protocol.Reply.Message { id, sender: sender.clone(), recipient: d.to.clone(), body: d.body.clone(), created_at }
-                        out.push(blood_chat.hub.Send { to, text: m.encode() })
-                    }
-                }
-                if met is .Some(read) { h.meet(d.sender_id, sender, recipient_id, d.to, read, mut out) }
+        match batch.done[i] {
+            .Refused(code) => out.push(only(conn, blood_chat.protocol.refusal(code, o.client_id)))
+            .Stored { conversation, event, fresh, met, circle } => {
+                h.learn(conversation, circle)
+                out.push(only(conn, .Ack { client_id: o.client_id.clone(), conversation, n: event.n, created_at: event.at }))
+                if !fresh { continue }
+                let news = blood_chat.protocol.Reply.Event { conversation, event: event.clone() }
+                h.tell(h.people(conversation), .Some(conn), move news, mut out)
+                if met is .Some(read) { h.meet(conversation, o.user_id, event.by, read, mut out) }
             }
         }
     }
     for i in 0..work.readings.len() {
-        let user_id = work.readings[i].user_id
+        let r = work.readings[i]
         let conn = work.readers[i]
         let .Some(batch) = saved else {
             out.push(only(conn, blood_chat.protocol.refusal(blood_chat.protocol.TRY_AGAIN, "")))
             continue
         }
         match batch.read[i] {
-            .NoSuchMessage => out.push(only(conn, blood_chat.protocol.refusal(blood_chat.protocol.NO_SUCH_MESSAGE, "")))
-            .Stored { sender_id, reader, up_to, fresh, mutual } => {
+            .NoSuchMessage => out.push(only(conn, blood_chat.protocol.refusal(blood_chat.conversations.NO_SUCH_MESSAGE, "")))
+            .Stored { reader, up_to, fresh, shared, circle } => {
+                h.learn(r.conversation, circle)
                 let to: Vec<blood_chat.hub.ConnId> = [conn]
                 if fresh {
-                    h.add_present(mut to, user_id, .Some(conn))
-                    if mutual { h.add_present(mut to, sender_id, .None) }
+                    h.add_live(mut to, r.user_id, .Some(conn))
+                    if shared { for id in h.people(r.conversation) { if id != r.user_id { h.add_live(mut to, id, .None) } } }
                 }
-                let news = blood_chat.protocol.Reply.Read { reader: reader.clone(), sender: work.readings[i].sender.clone(), up_to }
+                let news = blood_chat.protocol.Reply.Read { conversation: r.conversation, by: reader.clone(), up_to }
                 out.push(blood_chat.hub.Send { to, text: news.encode() })
             }
         }
     }
 }
 
-/// Two people have now both written, so each learns how things stand with the other. `read` is the last
-/// id the newly arrived writer had read from the one who wrote first, who can't have read anything yet.
-priv fn Hub.meet(mut h: Hub, a: i64, a_name: str, b: i64, b_name: str, read: i64, mut out: Vec<blood_chat.hub.Send>) {
-    h.note_wrote(a, b)
-    h.note_wrote(b, a)
-    if h.online.contains(a) { h.tell([b], .Presence { user: a_name.clone(), online: true }, mut out) }
-    if h.online.contains(b) { h.tell([a], .Presence { user: b_name.clone(), online: true }, mut out) }
-    if read > 0 { h.tell([b], .Read { reader: a_name.clone(), sender: b_name.clone(), up_to: read }, mut out) }
+priv fn Hub.learn(mut h: Hub, conversation: i64, circle: Option<blood_chat.conversations.Circle>) {
+    if circle is .Some(c) { h.rooms.insert(conversation, c.clone()) }
+}
+
+/// Who is in a conversation that is known.
+priv fn Hub.people(h: Hub, conversation: i64) -> Vec<i64> {
+    if h.rooms.get_view(conversation) is .Some(c) { c.people.clone() } else { [] }
+}
+
+/// Two people have now both written, so each learns how things stand with the other. `a` has just written, and
+/// had read up to `read` before. The other wrote first and can't have read anything yet.
+priv fn Hub.meet(mut h: Hub, conversation: i64, a: i64, a_name: str, read: i64, mut out: Vec<blood_chat.hub.Send>) {
+    for b in h.people(conversation) {
+        if b == a { continue }
+        h.note_wrote(a, b)
+        h.note_wrote(b, a)
+        if h.online.contains(a) { h.tell([b], .None, .Presence { user: a_name.clone(), online: true }, mut out) }
+        if h.online.get_view(b) is .Some(other) { h.tell([a], .None, .Presence { user: other.username.clone(), online: true }, mut out) }
+        if read > 0 { h.tell([b], .None, .Read { conversation, by: a_name.clone(), up_to: read }, mut out) }
+    }
 }
 
 priv fn Hub.note_wrote(mut h: Hub, user_id: i64, peer_id: i64) {
-    // Someone offline gets the whole list when they arrive.
+    // Someone offline gets this with the list when they arrive.
     let .Some(p) = h.online.remove(user_id) else { return }
     p.wrote.insert(peer_id)
     h.online.insert(user_id, move p)
+}
+
+/// Whether both are online and have written to each other.
+priv fn Hub.share(h: Hub, a: i64, b: i64) -> bool {
+    let .Some(x) = h.online.get_view(a) else { return false }
+    let .Some(y) = h.online.get_view(b) else { return false }
+    x.wrote.contains(b) && y.wrote.contains(a)
 }
 
 /// Those online who share their status with this user, who has written to `wrote`.
@@ -201,30 +240,31 @@ priv fn Hub.sharing(h: Hub, user_id: i64, wrote: Set<i64>) -> Vec<i64> {
     out
 }
 
-/// News about status for these people, on every connection that has caught up once.
-priv fn Hub.tell(h: Hub, users: [i64], move news: blood_chat.protocol.Reply, mut out: Vec<blood_chat.hub.Send>) {
+/// News for these people, on every live connection but `skip`.
+priv fn Hub.tell(h: Hub, users: Vec<i64>, skip: Option<blood_chat.hub.ConnId>, move news: blood_chat.protocol.Reply, mut out: Vec<blood_chat.hub.Send>) {
     let to: Vec<blood_chat.hub.ConnId> = []
-    for u in users { h.add_present(mut to, u, .None) }
+    for u in users { h.add_live(mut to, u, skip) }
     if to.len() > 0 { out.push(blood_chat.hub.Send { to, text: news.encode() }) }
 }
 
-priv fn Hub.typing(h: Hub, user_id: i64, to: str, mut out: Vec<blood_chat.hub.Send>) {
-    let .Some(me) = h.online.get_view(user_id) else { return }
-    let .Some(peer_id) = h.names.lookup(to) else { return }
-    let .Some(peer) = h.online.get_view(peer_id) else { return }
-    if !me.wrote.contains(peer_id) || !peer.wrote.contains(user_id) { return }
-    h.tell([peer_id], .Typing { sender: me.username.clone() }, mut out)
+/// The same as `Work.typing` asks for, once the database has said who is in the conversation.
+pub fn Hub.typed(mut h: Hub, t: Typing, circle: Option<blood_chat.conversations.Circle>, mut out: Vec<blood_chat.hub.Send>) {
+    h.learn(t.conversation, circle)
+    h.tell_typing(t, mut out)
 }
 
-/// Every live connection of both people, except the one that sent the message: it gets the ack.
-priv fn Hub.audience(h: Hub, sender_id: i64, recipient_id: i64, from_conn: blood_chat.hub.ConnId) -> Vec<blood_chat.hub.ConnId> {
-    let to: Vec<blood_chat.hub.ConnId> = []
-    h.add_live(mut to, sender_id, .Some(from_conn))
-    if recipient_id != sender_id { h.add_live(mut to, recipient_id, .Some(from_conn)) }
-    to
+priv fn Hub.tell_typing(h: Hub, t: Typing, mut out: Vec<blood_chat.hub.Send>) {
+    let .Some(me) = h.online.get_view(t.user_id) else { return }
+    let .Some(room) = h.rooms.get_view(t.conversation) else { return }
+    if !room.people.contains(t.user_id) { return }
+    let to: Vec<i64> = []
+    for id in room.people.view_of() {
+        if id != t.user_id && (!room.pair || h.share(t.user_id, id)) { to.push(id) }
+    }
+    h.tell(to, .None, .Typing { conversation: t.conversation, by: me.username.clone() }, mut out)
 }
 
-/// A user's connections that new messages may reach.
+/// A user's connections that anything new may reach.
 priv fn Hub.add_live(h: Hub, mut to: Vec<blood_chat.hub.ConnId>, user_id: i64, skip: Option<blood_chat.hub.ConnId>) {
     let .Some(conns) = h.users.get_view(user_id) else { return }
     for c in conns.view_of() {
@@ -232,73 +272,70 @@ priv fn Hub.add_live(h: Hub, mut to: Vec<blood_chat.hub.ConnId>, user_id: i64, s
     }
 }
 
-/// A user's connections that news about status may reach.
-priv fn Hub.add_present(h: Hub, mut to: Vec<blood_chat.hub.ConnId>, user_id: i64, skip: Option<blood_chat.hub.ConnId>) {
-    let .Some(conns) = h.users.get_view(user_id) else { return }
-    for c in conns.view_of() {
-        if !(skip is .Some(s) && s == c) && h.is_present(c) { to.push(c) }
-    }
-}
-
-/// Step three: answer one sync. It comes after the sends, so `page` already holds this turn's
-/// messages. It holds up to `rows_to_read` messages; `.None` means the read failed.
-pub fn Hub.synced(mut h: Hub, sync: Sync, move page: Option<blood_chat.store.Page>, mut out: Vec<blood_chat.hub.Send>) {
+/// Step three: answer one sync. It comes after `saved`, so `page` already knows of this turn's events, which
+/// therefore don't come live as well. It holds up to `rows_to_read` conversations; `.None` means the read failed.
+pub fn Hub.synced(mut h: Hub, sync: Sync, move page: Option<Page>, mut out: Vec<blood_chat.hub.Send>) {
     // It may have closed later in the same turn.
     if !h.seats.contains(sync.conn) { return }
     let .Some(found) = page else {
-        h.set_live(sync.conn, false)
         out.push(only(sync.conn, blood_chat.protocol.refusal(blood_chat.protocol.TRY_AGAIN, "")))
         return
     }
-    let blood_chat.store.Page { username, messages, peers, wrote } = move found
-    let last_id = sync.after_id
+    let Page { username, wrote, list } = move found
+    h.arrive(sync.conn, sync.user_id, move username, wrote, mut out)
+    let last = sync.after
     let sent: u64 = 0
     let bytes: u64 = 0
-    let total = messages.len()
-    for m in move messages {
+    for c in list {
         if sent == h.page_rows.to_u64() || bytes >= PAGE_BYTES { break }
-        let blood_chat.store.Message { id, sender, recipient, body, created_at } = move m
-        let text = blood_chat.protocol.Reply.Message { id, sender, recipient, body, created_at }.encode()
+        let text = h.describe(c).encode()
         bytes += text.len()
         out.push(blood_chat.hub.Send { to: [sync.conn], text })
-        last_id = id
+        last = c.id
         sent += 1
     }
-    let more = sent < total
-    if !more && !h.is_present(sync.conn) {
-        h.send_status(sync.conn, username, peers, mut out)
-        h.arrive(sync.user_id, move username, wrote, mut out)
-    }
-    h.set_live(sync.conn, !more)
-    out.push(only(sync.conn, .SyncDone { last_id, more }))
+    out.push(only(sync.conn, .SyncDone { last, more: sent < list.len() }))
 }
 
-/// Everything that isn't history: what was read on both sides, and who is online.
-priv fn Hub.send_status(h: Hub, conn: blood_chat.hub.ConnId, me: str, peers: Vec<blood_chat.store.Peer>, mut out: Vec<blood_chat.hub.Send>) {
-    for p in peers {
-        if p.read > 0 { out.push(only(conn, .Read { reader: me.clone(), sender: p.username.clone(), up_to: p.read })) }
-        if !p.mutual { continue }
-        if p.read_by_peer > 0 { out.push(only(conn, .Read { reader: p.username.clone(), sender: me.clone(), up_to: p.read_by_peer })) }
+priv fn Hub.describe(h: Hub, c: blood_chat.conversations.Summary) -> blood_chat.protocol.Reply {
+    let members: Vec<blood_chat.protocol.Person> = Vec.with_capacity(c.members.len())
+    for m in c.members {
         // Offline is said too: a client may still believe what it heard on its last connection.
-        out.push(only(conn, .Presence { user: p.username.clone(), online: h.online.contains(p.id) }))
+        let online: Option<bool> = if m.mutual { .Some(h.names.contains(m.user)) } else { .None }
+        members.push(blood_chat.protocol.Person { user: m.user.clone(), role: m.role.clone(), read: m.read, online })
+    }
+    .Conversation {
+        id: c.id, kind: c.kind.clone(), name: c.name.clone(), role: c.role.clone(), first: c.first, last: c.last,
+        read: c.read, hides: c.hides, members, unread: c.unread, newest: c.newest.clone(),
     }
 }
 
-/// The first of a user's connections to catch up puts them online.
-priv fn Hub.arrive(mut h: Hub, user_id: i64, move username: str, written_to: Vec<i64>, mut out: Vec<blood_chat.hub.Send>) {
+/// Step four: answer one request for history. The outer `.None` means that the read failed, and the inner one
+/// that this user is in no such conversation.
+pub fn Hub.told(h: Hub, a: Asked, move found: Option<Option<blood_chat.conversations.Stretch>>, mut out: Vec<blood_chat.hub.Send>) {
+    if !h.seats.contains(a.conn) { return }
+    let .Some(stretch) = found else {
+        out.push(only(a.conn, blood_chat.protocol.refusal(blood_chat.protocol.TRY_AGAIN, "")))
+        return
+    }
+    let .Some(s) = stretch else {
+        out.push(only(a.conn, blood_chat.protocol.refusal(blood_chat.conversations.NO_SUCH_CONVERSATION, "")))
+        return
+    }
+    let blood_chat.conversations.Stretch { first, last, events } = move s
+    out.push(only(a.conn, .History { conversation: a.conversation, first, last, events }))
+}
+
+/// This connection hears what happens from now on. The first of a user's puts them online.
+priv fn Hub.arrive(mut h: Hub, conn: blood_chat.hub.ConnId, user_id: i64, move username: str, written_to: Vec<i64>, mut out: Vec<blood_chat.hub.Send>) {
+    h.seats.insert(conn, Seat { user_id, live: true })
     if h.online.contains(user_id) { return }
     let wrote: Set<i64> = Set.with_capacity(written_to.len())
     for id in written_to { wrote.insert(id) }
     let friends = h.sharing(user_id, wrote)
-    h.tell(friends, .Presence { user: username.clone(), online: true }, mut out)
+    h.tell(friends, .None, .Presence { user: username.clone(), online: true }, mut out)
     h.names.insert(username.clone(), user_id)
     h.online.insert(user_id, Person { username, wrote })
-}
-
-priv fn Hub.set_live(mut h: Hub, conn: blood_chat.hub.ConnId, live: bool) {
-    let .Some(seat) = h.seats.lookup(conn) else { return }
-    let user_id = seat.user_id
-    h.seats.insert(conn, Seat { user_id, live, present: seat.present || live })
 }
 
 priv fn Hub.join(mut h: Hub, conn: blood_chat.hub.ConnId, user_id: i64) {
@@ -311,18 +348,18 @@ priv fn Hub.leave(mut h: Hub, conn: blood_chat.hub.ConnId, mut out: Vec<blood_ch
     let user_id = seat.user_id
     let conns = h.users.remove(user_id) ?? []
     let rest: Vec<blood_chat.hub.ConnId> = []
-    let present = false
+    let still_live = false
     for c in conns {
         if c == conn { continue }
         rest.push(c)
-        if h.is_present(c) { present = true }
+        if h.is_live(c) { still_live = true }
     }
     if rest.len() > 0 { h.users.insert(user_id, move rest) }
-    if present { return }
+    if still_live { return }
     let .Some(p) = h.online.remove(user_id) else { return }
     h.names.remove(p.username)
     let friends = h.sharing(user_id, p.wrote)
-    h.tell(friends, .Presence { user: p.username, online: false }, mut out)
+    h.tell(friends, .None, .Presence { user: p.username, online: false }, mut out)
 }
 
 priv fn only(conn: blood_chat.hub.ConnId, reply: blood_chat.protocol.Reply) -> blood_chat.hub.Send {
@@ -330,43 +367,78 @@ priv fn only(conn: blood_chat.hub.ConnId, reply: blood_chat.protocol.Reply) -> b
 }
 
 /// The chat application, as the connection loop sees it. `max_database` is in bytes.
-pub layer Live(max_database: i64): blood_chat.hub.App needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Stdio } {
+pub layer Live(max_database: i64): blood_chat.hub.App needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
     let state: Shared<Mutex<Hub>> = Shared.new_mutex(Hub.new(PAGE_ROWS))
 
     fn turn(events: Vec<blood_chat.hub.Event>) -> Vec<blood_chat.hub.Send> {
-        state.with_mutex { mut h => run_turn(mut h, events, blood_chat.store.Room { person: MAX_STORED, database: max_database }) }
+        state.with_mutex { mut h => run_turn(mut h, events, blood_chat.conversations.Room { person: MAX_STORED, database: max_database }) }
     }
 }
 
-priv fn run_turn(mut h: Hub, events: Vec<blood_chat.hub.Event>, room: blood_chat.store.Room) -> Vec<blood_chat.hub.Send>
-    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Stdio }
+priv fn run_turn(mut h: Hub, events: Vec<blood_chat.hub.Event>, room: blood_chat.conversations.Room) -> Vec<blood_chat.hub.Send>
+    needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random, std.sys.Stdio }
 {
     let work = h.take(events)
     let out: Vec<blood_chat.hub.Send> = std.mem.replace(mut work.out, [])
-    if work.drafts.len() + work.readings.len() > 0 {
-        let saved = or_log("saving", try blood_chat.store.save(work.drafts, work.readings, std.time.wall_ns() / 1_000_000, room))
-        if saved is .Some(batch) && h.room_changed(batch.sent) is .Some(line) { std.sys.Stdio.eprintln(line) }
+    if work.orders.len() + work.readings.len() > 0 {
+        let saved: Option<blood_chat.conversations.Batch> = .None
+        if or_log("making ids", try new_ids(work.orders.len())) is .Some(ids) {
+            saved = or_log("saving", try blood_chat.conversations.save(work.orders, work.readings, std.time.wall_ns() / 1_000_000, room, ids, h.rooms))
+        }
+        if saved is .Some(batch) && h.room_changed(batch.done) is .Some(line) { std.sys.Stdio.eprintln(line) }
         h.saved(work, saved, mut out)
     }
+    for t in work.typing {
+        // Learned from another one in this turn, perhaps.
+        if or_log("reading who is in a conversation", try blood_chat.conversations.circle_of(t.conversation)) is .Some(circle) { h.typed(t, circle, mut out) }
+    }
     for s in work.syncs {
-        let page = or_log("reading messages", try blood_chat.store.page_after(s.user_id, s.after_id, h.rows_to_read(), MAX_PEERS, !h.is_present(s.conn)))
+        let page = or_log("reading the list", try read_page(s, h.rows_to_read(), h.is_live(s.conn)))
         h.synced(s, move page, mut out)
+    }
+    for a in work.stretches {
+        let found = or_log("reading history", try blood_chat.conversations.history(a.user_id, a.conversation, a.before, a.after, a.limit))
+        h.told(a, move found, mut out)
     }
     out
 }
 
+/// `known` says that this connection is live, so that its user's name and whom they wrote to aren't needed.
+priv fn read_page(s: Sync, rows: i64, known: bool) -> Page needs { sql.Db } fails { sql.Error } {
+    let list = blood_chat.conversations.list(s.user_id, s.after, rows)?
+    if known { return Page { username: "", wrote: [], list } }
+    Page { username: blood_chat.store.username(s.user_id)?, wrote: blood_chat.conversations.written_to(s.user_id)?, list }
+}
+
+/// An id for each conversation that may begin. A random one doesn't tell how many there are.
+priv fn new_ids(n: u64) -> Vec<i64> needs { std.sys.Random } fails { std.os.Errno } {
+    let bytes = std.sys.Random.bytes(8 * n)?
+    let out: Vec<i64> = Vec.with_capacity(n)
+    for i in 0..n { out.push(new_id(bytes.view_of()[8 * i..8 * i + 8])) }
+    out
+}
+
+/// From 1 to 2^53 - 1, which a JavaScript number can hold.
+priv fn new_id(bytes: [u8]) -> i64 {
+    let id: u64 = 0
+    for i in 0..7u64 { id = (id << 8) | bytes[i].to_u64() }
+    ((id & 0x1F_FFFF_FFFF_FFFF) | 1).to_i64()
+}
+
 /// What to log after a turn: once that the database is full, and once that it no longer is.
-pub fn Hub.room_changed(mut h: Hub, sent: Vec<blood_chat.store.Saved>) -> Option<str> {
+pub fn Hub.room_changed(mut h: Hub, done: Vec<blood_chat.conversations.Done>) -> Option<str> {
     let was = h.full
-    for s in sent {
-        // Anything else says nothing about the room.
-        if s is .ServerFull { h.full = true } else if s is .Stored { fresh: true, .. } { h.full = false }
+    for d in done {
+        match d {
+            .Refused(code) => if code == blood_chat.conversations.SERVER_FULL { h.full = true }
+            .Stored { fresh, .. } => if fresh { h.full = false }
+        }
     }
     if h.full == was { return .None }
     .Some(if h.full { "error: the database has reached MAX_DATABASE_MB, so new messages are refused" } else { "the database has room for messages again" })
 }
 
-priv fn or_log<T>(what: str, move r: Result<T, sql.Error>) -> Option<T> needs { std.sys.Stdio } {
+priv fn or_log<T, E: Show>(what: str, move r: Result<T, E>) -> Option<T> needs { std.sys.Stdio } {
     match move r {
         .Ok(v) => .Some(move v)
         .Err(e) => {

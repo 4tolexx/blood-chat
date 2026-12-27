@@ -21,7 +21,7 @@ priv fn into(user_id: i64, client_id: str, conversation: i64, body: str) -> Orde
 priv fn turn(first_id: i64, orders: Vec<Order>, readings: Vec<Reading>, room: Room = LOTS) -> Batch needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
     let ids: Vec<i64> = []
     for i in 0..orders.len() { ids.push(first_id + i.to_i64()) }
-    save(orders, readings, 10, room, ids)?
+    save(orders, readings, 10, room, ids, Map.new())?
 }
 
 priv fn does(orders: Vec<Order>) -> Vec<Done> needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } { turn(1001, orders, [])?.done }
@@ -56,7 +56,7 @@ priv fn numbers(events: Vec<Event>) -> Vec<i64> {
 
 /// Everything one person can read of a conversation.
 priv fn all_of(user_id: i64, conversation: i64) -> Vec<Event> needs { sql.Db } fails { sql.Error } {
-    let .Some(s) = history(user_id, conversation, 0, 0, 1000)? else { return [] }
+    let .Some(s) = history(user_id, conversation, .None, .None, 1000)? else { return [] }
     s.events
 }
 
@@ -65,7 +65,7 @@ test "two people have one conversation, whoever begins, and numbers start again 
         three_people()?
         let done = does([to(1, "a", "ben", "hi"), to(2, "a", "ada", "yo"), to(1, "b", "cy", "hey"), into(2, "b", 1001, "how are you?"), to(3, "a", "cy", "a note"), to(3, "b", "cy", "another")])?
         assert places(done) == ["1001/1", "1001/2", "1003/1", "1001/3", "1005/1", "1005/2"]
-        assert done[0] == .Stored { conversation: 1001, event: Event { n: 1, kind: "message", by: "ada", at: 10, body: "hi" }, fresh: true, met: .None }
+        assert done[0] == .Stored { conversation: 1001, event: Event { n: 1, kind: "message", by: "ada", at: 10, body: "hi" }, fresh: true, met: .None, circle: .Some(Circle { pair: true, people: [1, 2] }) }
         assert bodies(all_of(1, 1001)?) == ["hi", "yo", "how are you?"] && all_of(2, 1001)? == all_of(1, 1001)?
         assert bodies(all_of(3, 1005)?) == ["a note", "another"]
         assert members_of(1001)? == [1, 2] && members_of(1005)? == [3] && members_of(7)? == []
@@ -107,7 +107,7 @@ test "nobody reads or writes in a conversation they aren't in" {
     provide { sql.sqlite.Memory, std.sys.Clock.Test } {
         three_people()?
         let _ = does([to(1, "a", "ben", "hi")])?
-        assert history(3, 1001, 0, 0, 10)? is .None && history(3, 77, 0, 0, 10)? is .None
+        assert history(3, 1001, .None, .None, 10)? is .None && history(3, 77, .None, .None, 10)? is .None
         assert does([into(3, "a", 1001, "let me in"), into(3, "b", 77, "anyone?")])? == [refused("no_such_conversation"), refused("no_such_conversation")]
         assert turn(1, [], [Reading { user_id: 3, conversation: 1001, up_to: 1 }])?.read[0] == .NoSuchMessage
         assert list(3, 0, 10)?.len() == 0
@@ -137,14 +137,14 @@ test "history goes both ways and says what it covers" {
         three_people()?
         let _ = does([to(1, "a", "ben", "1"), to(2, "a", "ada", "2")])?
         let _ = many(1, "ben", "n", 228)?
-        assert span(history(2, 1001, 0, 0, 50)?) == (181, 230, 50)
-        assert span(history(2, 1001, 231, 0, 100)?) == (131, 230, 100)
-        assert span(history(2, 1001, 9999, 0, 100)?) == (131, 230, 100)
-        assert span(history(2, 1001, 31, 0, 100)?) == (1, 30, 30)
-        assert span(history(2, 1001, 0, 200, 100)?) == (201, 230, 30)
-        assert span(history(2, 1001, 0, 3, 2)?) == (4, 5, 2)
-        assert span(history(2, 1001, 1, 0, 100)?) == (0, 0, 0) && span(history(2, 1001, 0, 230, 100)?) == (0, 0, 0)
-        let .Some(s) = history(2, 1001, 5, 0, 3)? else { return assert false }
+        assert span(history(2, 1001, .None, .None, 50)?) == (181, 230, 50)
+        assert span(history(2, 1001, .Some(231), .None, 100)?) == (131, 230, 100)
+        assert span(history(2, 1001, .Some(9999), .None, 100)?) == (131, 230, 100)
+        assert span(history(2, 1001, .Some(31), .None, 100)?) == (1, 30, 30)
+        assert span(history(2, 1001, .None, .Some(200), 100)?) == (201, 230, 30)
+        assert span(history(2, 1001, .None, .Some(3), 2)?) == (4, 5, 2)
+        assert span(history(2, 1001, .Some(1), .None, 100)?) == (0, 0, 0) && span(history(2, 1001, .None, .Some(230), 100)?) == (0, 0, 0)
+        let .Some(s) = history(2, 1001, .Some(5), .None, 3)? else { return assert false }
         assert numbers(s.events) == [2, 3, 4] && bodies(s.events) == ["2", "n0", "n1"]
     }
 }
@@ -155,8 +155,8 @@ test "a page of history ends early when its messages are long, from whichever en
         let orders: Vec<Order> = []
         for i in 0..20u64 { orders.push(to(1, "n$i", "ada", "x".repeat(4096))) }
         let _ = does(orders)?
-        assert span(history(1, 1001, 0, 0, 100)?) == (13, 20, 8)
-        assert span(history(1, 1001, 0, 2, 100)?) == (3, 10, 8)
+        assert span(history(1, 1001, .None, .None, 100)?) == (13, 20, 8)
+        assert span(history(1, 1001, .None, .Some(2), 100)?) == (3, 10, 8)
     }
 }
 
@@ -217,11 +217,11 @@ test "a read position only moves forward, and only to a number that is there" {
         three_people()?
         let _ = does([to(1, "a", "ben", "1"), to(1, "b", "ben", "2"), to(1, "c", "ben", "3")])?
         let got = turn(1, [], [reads(2, 2), reads(2, 1), reads(2, 4), reads(2, 0), reads(2, -1), reads(3, 1)])?.read
-        assert got[0] == .Stored { reader: "ben", up_to: 2, fresh: true, shared: false }
-        assert got[1] == .Stored { reader: "ben", up_to: 2, fresh: false, shared: false }
+        assert got[0] == .Stored { reader: "ben", up_to: 2, fresh: true, shared: false, circle: .Some(Circle { pair: true, people: [1, 2] }) }
+        assert got[1] == .Stored { reader: "ben", up_to: 2, fresh: false, shared: false, circle: .Some(Circle { pair: true, people: [1, 2] }) }
         for i in 2..got.len() { assert got[i] == .NoSuchMessage }
         let _ = does([into(2, "a", 1001, "yes")])?
-        assert turn(1, [], [reads(1, 4)])?.read[0] == .Stored { reader: "ada", up_to: 4, fresh: true, shared: true }
+        assert turn(1, [], [reads(1, 4)])?.read[0] == .Stored { reader: "ada", up_to: 4, fresh: true, shared: true, circle: .Some(Circle { pair: true, people: [1, 2] }) }
     }
 }
 
@@ -282,5 +282,33 @@ test "a full database refuses messages, but answers a resend and keeps what was 
         // Nothing of a refused first message stays.
         assert list(3, 0, 10)?.len() == 0
         assert stored(turn(2001, [to(1, "b", "ben", "x")], [], Room { person: LOTS.person, database: full.database + 1 })?.done) == 1
+    }
+}
+
+test "a client that has nothing yet can ask from the beginning" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let _ = many(1, "ben", "n", 4)?
+        assert span(history(1, 5001, .None, .Some(0), 2)?) == (1, 2, 2) && span(history(1, 5001, .Some(0), .None, 2)?) == (0, 0, 0)
+    }
+}
+
+priv fn circle_in(d: Done) -> Option<Circle> {
+    match d {
+        .Stored { circle, .. } => circle.clone()
+        .Refused(_) => .None
+    }
+}
+
+test "who is in a conversation is read only when nobody knows it yet" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let known: Map<i64, Circle> = Map.new()
+        let first = save([to(1, "a", "ben", "hi"), to(1, "b", "ada", "a note")], [], 10, LOTS, [1001, 1002], known)?.done
+        assert circle_in(first[1]) == .Some(Circle { pair: true, people: [1] })
+        known.insert(1001, Circle { pair: true, people: [1, 2] })
+        let next = save([to(1, "c", "ben", "hi")], [], 10, LOTS, [1003], known)?.done
+        assert places(next) == ["1001/2"] && circle_in(next[0]) is .None
+        assert circle_of(1001)? == .Some(Circle { pair: true, people: [1, 2] }) && circle_of(77)? is .None
     }
 }

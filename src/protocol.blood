@@ -1,47 +1,81 @@
 /// The messages of `PROTOCOL.md`: JSON text frames, each with a `type`.
 namespace blood_chat.protocol
 
+/// The version this server speaks. A client names it when it connects.
+pub const VERSION: i64 = 2
+
 pub const MAX_BODY: u64 = 4096
 pub const MAX_CLIENT_ID: u64 = 64
+/// Events in one page of history, at most and unless a client asks for another number.
+priv const MAX_HISTORY: i64 = 100
+pub const USUAL_HISTORY: i64 = 50
 
 pub const BAD_MESSAGE: str = "bad_message"
 pub const BAD_CLIENT_ID: str = "bad_client_id"
 pub const BAD_BODY: str = "bad_body"
-pub const NO_SUCH_USER: str = "no_such_user"
-pub const NO_SUCH_MESSAGE: str = "no_such_message"
-pub const NO_REPLY_YET: str = "no_reply_yet"
-pub const STORAGE_FULL: str = "storage_full"
-pub const SERVER_FULL: str = "server_full"
 pub const TRY_AGAIN: str = "try_again"
 pub const SLOW_DOWN: str = "slow_down"
 
 @derive(std.Json, Eq, Show)
 @std.Json(tag: "type", rename_all: "snake_case")
 pub enum Request {
-    /// Store `body` for the user named `to`. `client_id` is the sender's own name for this message.
-    Send { client_id: str, to: str, body: str }
-    /// Ask for everything after `after_id`, then for live messages.
-    Sync { after_id: i64 }
-    /// The user is writing to `to`. Never answered.
-    Typing { to: str }
-    /// The user has read everything `sender` sent them, up to the message `up_to`.
-    Read { @std.Json(rename: "from") sender: str, up_to: i64 }
+    /// Store `body` in this conversation, or in the one with the user named `to`. `client_id` is the sender's own
+    /// name for this message.
+    Send { client_id: str, to: Option<str>, conversation: Option<i64>, body: str }
+    /// Ask for the conversations that come after the conversation `after` in the list, and for live events.
+    Sync { after: i64 }
+    /// Ask for events just before the number `before` or just after `after`, or else for the newest.
+    History { conversation: i64, before: Option<i64>, after: Option<i64>, limit: Option<i64> }
+    /// The user is writing in this conversation. Never answered.
+    Typing { conversation: i64 }
+    /// The user has read everything in this conversation up to the number `up_to`.
+    Read { conversation: i64, up_to: i64 }
+    /// Asks for a sign of life.
+    Ping
+}
+
+/// Someone in a conversation. `online` is there only when whoever gets this may know.
+@derive(std.Json, Eq, Show)
+pub struct Person {
+    pub user: str
+    pub role: str
+    pub read: i64
+    @std.Json(omit_empty: true)
+    pub online: Option<bool>
 }
 
 @derive(std.Json, Eq, Show)
 @std.Json(tag: "type", rename_all: "snake_case")
 pub enum Reply {
-    /// The message is stored under `id`.
-    Ack { client_id: str, id: i64, created_at: i64 }
-    Message { id: i64, @std.Json(rename: "from") sender: str, @std.Json(rename: "to") recipient: str, body: str, created_at: i64 }
-    /// The page ended at `last_id`. With `more`, ask again from there.
-    SyncDone { last_id: i64, more: bool }
-    Typing { @std.Json(rename: "from") sender: str }
-    /// `reader` has read everything `sender` sent them, up to the message `up_to`.
-    Read { @std.Json(rename: "by") reader: str, @std.Json(rename: "from") sender: str, up_to: i64 }
+    /// It is stored under the number `n`.
+    Ack { client_id: str, conversation: i64, n: i64, created_at: i64 }
+    Event { conversation: i64, event: blood_chat.conversations.Event }
+    /// Every number from `first` to `last`. Both are 0 when there is nothing.
+    History { conversation: i64, first: i64, last: i64, events: Vec<blood_chat.conversations.Event> }
+    /// How a conversation stands.
+    Conversation {
+        id: i64
+        kind: str
+        name: str
+        role: str
+        first: i64
+        last: i64
+        read: i64
+        hides: i64
+        members: Vec<Person>
+        unread: i64
+        @std.Json(omit_empty: true)
+        newest: Option<blood_chat.conversations.Event>
+    }
+    /// The page ended with the conversation `last`. With `more`, ask again from there.
+    SyncDone { last: i64, more: bool }
+    Typing { conversation: i64, by: str }
+    /// `by` has read everything in this conversation up to the number `up_to`.
+    Read { conversation: i64, by: str, up_to: i64 }
     Presence { user: str, online: bool }
     /// A way into the account changed: its `recovery` key or its `email` address.
     Account { changed: str }
+    Pong
     /// `client_id` names the `send` that failed, and is left out for anything else.
     Error { code: str, @std.Json(omit_empty: true) client_id: str }
 }
@@ -52,12 +86,19 @@ pub fn Reply.encode(r: Reply) -> str { std.json.encode(r) }
 pub fn parse(text: str) -> Result<Request, Reply> {
     let .Ok(req) = (try std.json.decode<Request>(text)) else { return .Err(refusal(BAD_MESSAGE, "")) }
     match req {
-        .Send { client_id, body, .. } => {
+        .Send { client_id, to, conversation, body } => {
             if client_id.len() == 0 || client_id.len() > MAX_CLIENT_ID { return .Err(refusal(BAD_CLIENT_ID, "")) }
+            if to.is_some() == conversation.is_some() { return .Err(refusal(BAD_MESSAGE, "")) }
             if body.len() == 0 || body.len() > MAX_BODY { return .Err(refusal(BAD_BODY, client_id)) }
         }
-        .Sync { after_id } => if after_id < 0 { return .Err(refusal(BAD_MESSAGE, "")) }
-        .Typing { .. } | .Read { .. } => {}
+        .Sync { after } => if after < 0 { return .Err(refusal(BAD_MESSAGE, "")) }
+        .History { before, after, limit, .. } => {
+            let many = limit ?? USUAL_HISTORY
+            if (before.is_some() && after.is_some()) || (before ?? 0) < 0 || (after ?? 0) < 0 || many < 1 || many > MAX_HISTORY {
+                return .Err(refusal(BAD_MESSAGE, ""))
+            }
+        }
+        .Typing { .. } | .Read { .. } | .Ping => {}
     }
     .Ok(move req)
 }

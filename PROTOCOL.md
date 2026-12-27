@@ -18,7 +18,7 @@ Bodies are JSON and need `Content-Type: application/json`. Bytes are written as 
 | `POST /forgot` | `{"username"}`, a username or an email address | 204. A link for a new password is on its way, if that account has a confirmed address |
 | `POST /device` | the same | 204. The same for a link that lets a browser try the password again |
 | `POST /logout` | none | 204, clears the cookie |
-| `GET /me` | none | 200, `{"id","username","must_confirm"}` |
+| `GET /me` | none | 200, `{"id","username","must_confirm","protocol"}`. `protocol` is the version of the chat protocol below |
 | `GET /email` | none, but a session | 200, `{"email","asked","password","logins"}`: the confirmed address, and one that waits to be confirmed. Each can be `""`. Then whether the account has a password, and the services it is connected to |
 | `POST /person` | `{"username"}`, and a session | 200, `{"username"}`: someone has this name. Otherwise a 404 `no_such_user`. Ask before opening a conversation with someone new |
 | `GET /sessions` | none, but a session | 200, `{"sessions":[{"id","browser","address","first_used","last_used","current"}]}`: see "Sessions" |
@@ -147,61 +147,85 @@ For the password, Argon2id gives `92599c67f23f1d9dce9b6f0cfb5a9b18ce110336de0079
 
 ## Chat, over a WebSocket
 
-Connect to `GET /ws` with the session cookie. Every message is one JSON text frame with a `type`. Ignore fields you don't know.
+Connect to `GET /ws?protocol=2` with the session cookie. Every message is one JSON text frame with a `type`. Ignore fields and types you don't know. Without `protocol=2` the answer is a 426 `update_needed`. `/me` says which version the server speaks, as `"protocol":2`, so a client can tell that it needs an update before it connects.
 
 | Direction | Message |
 |---|---|
-| Client to server | `send{client_id,to,body}` |
-| | `sync{after_id}` |
-| | `read{from,up_to}` |
-| | `typing{to}` |
-| Server to client | `ack{client_id,id,created_at}` |
-| | `message{id,from,to,body,created_at}` |
-| | `sync_done{last_id,more}` |
-| | `read{by,from,up_to}` |
+| Client to server | `sync{after}` |
+| | `history{conversation,before?,after?,limit?}` |
+| | `send{client_id,to,body}` or `send{client_id,conversation,body}` |
+| | `read{conversation,up_to}` |
+| | `typing{conversation}` |
+| | `ping` |
+| Server to client | `conversation{id,kind,name,role,first,last,read,hides,members,unread,newest?}` |
+| | `sync_done{last,more}` |
+| | `history{conversation,first,last,events}` |
+| | `event{conversation,event}` |
+| | `ack{client_id,conversation,n,created_at}` |
+| | `read{conversation,by,up_to}` |
 | | `presence{user,online}` |
-| | `typing{from}` |
+| | `typing{conversation,by}` |
 | | `account{changed}` |
+| | `pong` |
 | | `error{code,client_id?}` |
 
-`id` is a positive integer that grows with each message on the server, so ids seen by one user have gaps. `created_at` is Unix time in milliseconds. `from` and `to` are usernames, or `deleted-` and a number for someone who deleted their account.
+### Conversations and events
 
-### Receiving
+Everything happens in a conversation. `kind` is `pair` for two people, or for one person's notes to themselves. Skip a conversation of a kind you don't know, and say that your client needs an update. Two people have one conversation, which begins with the first message. Its `id` is a random number from 1 to 2^53 - 1.
 
-1. After connecting, send `sync` with the last id you saw, or 0. It covers messages you received and messages you sent.
-2. The server sends a page of `message`s in id order, then `sync_done`. If `more` is true, send `sync` again with `last_id`.
-3. After a `sync_done` where `more` is false, new messages arrive as they are stored, also in id order.
+What happens in a conversation is an event: `{"n","kind","by","at","body"}`. Its number `n` is 1 for the first, 2 for the second, and so on, without a gap. `by` is a username, or `deleted-` and a number for someone who deleted their account. `at` is Unix time in milliseconds. `kind` is `message`. Count an event of a kind you don't know, but don't show it.
 
-No new messages arrive before step 3, so you can always save the highest `message` id you have seen, or `last_id`, as the point to continue from. Before step 3, do not count an `ack` id for this: older messages may still be on their way.
+An event never changes, so you can keep what you have.
 
-A repeated `sync` can send messages again. Use `id` to recognise them.
+### The list
+
+After connecting, send `sync` with `after` 0. The server sends a page of `conversation`s, then `sync_done`. If `more` is true, send `sync` again with `after` set to `last`. They come in no useful order: sort them by the time of `newest`.
+
+- `first` and `last` are the numbers of the first and the last event that you can see.
+- `read` is the last number you have read, and `unread` how many messages of others came after it. 100 means 100 or more.
+- `hides` is how many messages you took out of your own view.
+- `newest` is the newest message. It is left out when there is none among the last 20 events.
+- `members` holds everyone in the conversation, you included, as `{"user","role","read","online"?}`. Their `read` is 0, and `online` is left out, when you may not know: see "Live status".
+
+**From your first `sync` on, every new event reaches you** as it is stored, in the order of its number, also for conversations that the list hasn't come to yet. So nothing is missed: what isn't sent to you is counted in `last`.
+
+### Missing events
+
+Compare the numbers. When `last`, or the number of an event or of an `ack`, is more than one past the last you have, ask for what is between with `history`:
+
+- `history{conversation}` gives the newest events.
+- With `before` it gives those just before that number, and with `after` those just after it. Not both. `after` 0 begins with the first.
+- `limit` is 1 to 100, and 50 without it.
+
+The answer holds the events from `first` to `last`, oldest first and with none left out. It can be shorter than `limit` when the messages are long, so ask again from where it ends. When there is nothing, `first` and `last` are 0.
+
+A connection may ask for one page at a time, with `sync` or `history`. Wait for the answer before you ask for the next, or it may get a `slow_down`.
 
 ### Sending
 
+- Say where it goes with the username `to` or with the id `conversation`, not with both. `to` begins the conversation if there is none.
 - `client_id` is your own name for the message, 1 to 64 bytes, unique among everything you ever send. A random UUID is a good choice.
 - `body` is 1 to 4096 bytes of UTF-8.
-- `ack` means the server has stored the message safely. It does not mean the recipient has it.
+- `ack` means the server has stored the message safely, as event `n` of `conversation`. It does not mean the other person has it.
 - If no `ack` comes, for example because the connection dropped, send the same message again with the same `client_id`. If it was already stored you get the first `ack` again and nobody receives it twice.
 - To someone who has never written to you, you may send 5 messages. After that a `send` gets `no_reply_yet`, until they write to you. Then there is no such limit any more. Reading is not an answer. Notes to yourself aren't limited.
-- The connection that sent a message gets the `ack` only. Your other connections get the `message`.
+- The connection that sent a message gets the `ack` only. Your other connections get the `event`.
 
 ### Live status
 
-Status passes only between two people who have **both written to each other**. Until then, neither is told whether the other is online, is typing or has read anything. So nobody can watch a stranger by sending them one message.
+Between two people, status passes only once they have **both written to each other**. Until then, neither is told whether the other is online, is typing or has read anything. So nobody can watch a stranger by sending them one message.
 
-**Read positions.** `read{from,up_to}` says that you have read everything `from` sent you, up to the message with the id `up_to`, which must be one of theirs to you. The server stores the position, and it never moves back.
+**Read positions.** `read{conversation,up_to}` says that you have read everything up to the number `up_to`. The server stores the position, and it never moves back.
 
-- The answer is `read{by,from,up_to}`: `by` has read what `from` wrote, up to `up_to`. The connection that asked always gets the position now stored.
-- When the position moved, your other connections get the same message, and so does `from`.
+- The answer is `read{conversation,by,up_to}`: `by` has read everything up to `up_to`. The connection that asked always gets the position now stored.
+- When the position moved, your other connections get the same message, and so does the other person.
 - If no answer comes, or the answer is `try_again`, send it again.
 
-**Presence.** `presence{user,online}` says whether `user` is online: at least one of their connections has finished a `sync` and is still open. A connection that is lost without closing counts for up to a minute. Someone who reloads a page is gone for a moment only, so a client should wait about 3 seconds before it shows that a person went offline.
+**Presence.** `presence{user,online}` says whether `user` is online: at least one of their connections has had an answer to `sync` and is still open. A connection that is lost without closing counts for up to a minute. Someone who reloads a page is gone for a moment only, so a client should wait about 3 seconds before it shows that a person went offline.
 
-**Typing.** Send `typing{to}` when the person starts to write, and again every 3 seconds while they go on. It is never answered or stored. On `typing{from}`, show that `from` is writing for 5 seconds, or until a `message` from them arrives.
+**Typing.** Send `typing{conversation}` when the person starts to write, and again every 3 seconds while they go on. It is never answered or stored. On `typing{conversation,by}`, show that `by` is writing for 5 seconds, or until a message from them arrives.
 
-**Catching up.** Just before the first `sync_done` of a connection where `more` is false, the server sends the status as it stands: your own read positions, and for everyone you share status with, theirs and their `presence`. A position that is not mentioned is 0. This list comes once for each connection. After that, changes arrive as they happen, also while a later `sync` is under way. The first list covers up to 500 conversations, those with the newest read messages first. Later changes reach everyone they concern.
-
-When your connection ends, you no longer know who is online.
+The list says how things stand when it is sent. After that, changes arrive as they happen. A change can come before the conversation it is about: read positions never move back, and for `online` the later of the two is right. When your connection ends, you no longer know who is online.
 
 ### Changes to the account
 
@@ -220,13 +244,14 @@ An `error` never closes the connection. `client_id` is present when the error is
 | `no_reply_yet` | `to` has never written to the sender, who has sent all that a stranger may. It works once they have answered |
 | `storage_full` | The sender's messages take up all the space one person may have. Sending again doesn't help |
 | `server_full` | The server has no room for more messages. Only whoever runs it can change that |
-| `no_such_message` | `up_to` is not a message that `from` sent to you |
+| `no_such_conversation` | You aren't in a conversation with this id |
+| `no_such_message` | `up_to` is not the number of an event that you can see |
 | `try_again` | The server could not store or read just now. Send the same request again, a `send` with the same `client_id` |
-| `slow_down` | A second `sync` arrived before the first was answered |
+| `slow_down` | A second `sync` or `history` arrived before the first was answered |
 
 ### Limits
 
-- **Silence.** The server sends a WebSocket ping after 30 seconds without a word, and drops the connection after 60. WebSocket libraries answer pings by themselves. Most of them don't show pings to the client, so a client that has heard nothing for a minute should send a `sync` to see whether its connection still works.
+- **Silence.** The server sends a WebSocket ping after 30 seconds without a word, and drops the connection after 60. WebSocket libraries answer pings by themselves. Most of them don't show pings to the client, so a client that has heard nothing for a minute should send a `ping`. The answer is a `pong`.
 - **Speed.** One connection may send 500 frames at once and 20 a second in the long run. Each piece of a message is a frame. The server reads anything beyond that later. Nothing is lost, but answers take longer.
 - **Storage.** The messages one person has sent may take 100 MB, each counted as its text and 200 bytes more. After that a `send` gets `storage_full`. A resend of a stored message still gets its `ack`.
 - **Connections.** One person may have 20 at a time. More are closed with 1013. One person may also open 120 at once and then one a second. Beyond that the upgrade gets a 429.

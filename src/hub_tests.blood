@@ -1,58 +1,109 @@
 namespace blood_chat.chat
 
-test "a user's last connection to close leaves nothing behind" {
-    let h = Hub.new(PAGE_ROWS)
-    let phone = blood_chat.hub.ConnId { slot: 0, serial: 1 }
-    let laptop = blood_chat.hub.ConnId { slot: 1, serial: 2 }
-    let _ = h.take([.Opened { conn: phone, owner: 7 }, .Opened { conn: laptop, owner: 7 }])
-    let _ = h.take([.Closed { conn: phone }])
-    assert h.users.lookup(7) == .Some([laptop])
-    let _ = h.take([.Closed { conn: laptop }, .Closed { conn: laptop }])
-    assert h.users.len() == 0 && h.seats.len() == 0 && h.online.len() == 0 && h.names.len() == 0
+priv fn conn(slot: u64) -> blood_chat.hub.ConnId { blood_chat.hub.ConnId { slot, serial: slot } }
+
+priv fn pair_with(id: i64, peer: str) -> blood_chat.conversations.Summary {
+    blood_chat.conversations.Summary {
+        id, kind: "pair", name: "", role: "member", first: 1, last: 1, read: 0, hides: 0, unread: 0, newest: .None,
+        members: [blood_chat.conversations.MemberView { user: peer.clone(), role: "member", read: 0, mutual: true }],
+    }
 }
 
-test "a page stops early when its messages are large, and asks for more" {
-    let h = Hub.new(PAGE_ROWS)
-    let conn = blood_chat.hub.ConnId { slot: 0, serial: 1 }
-    let _ = h.take([.Opened { conn, owner: 7 }])
-    let rows: Vec<blood_chat.store.Message> = []
-    for id in 1..=40 { rows.push(blood_chat.store.Message { id: id.to_i64(), sender: "ada", recipient: "ben", body: "x".repeat(4096), created_at: 0 }) }
+/// Connects and takes the first page of the list.
+priv fn arrives(mut h: Hub, slot: u64, user_id: i64, username: str, wrote: Vec<i64>, list: Vec<blood_chat.conversations.Summary> = []) -> Vec<blood_chat.hub.Send> {
+    let _ = h.take([.Opened { conn: conn(slot), owner: user_id }])
     let out: Vec<blood_chat.hub.Send> = []
-    h.synced(Sync { conn, user_id: 7, after_id: 0 }, .Some(blood_chat.store.Page { username: "ben", messages: rows, peers: [], wrote: [] }), mut out)
-    assert out.len() == 17
-    assert out[16].text == "{\"type\":\"sync_done\",\"last_id\":16,\"more\":true}"
-    assert !h.is_live(conn)
-}
-
-/// Catches up, with a history too long for its page to mention any conversation.
-priv fn arrives(mut h: Hub, slot: u64, user_id: i64, username: str, wrote: Vec<i64>) -> Vec<blood_chat.hub.Send> {
-    let conn = blood_chat.hub.ConnId { slot, serial: slot }
-    let _ = h.take([.Opened { conn, owner: user_id }])
-    let out: Vec<blood_chat.hub.Send> = []
-    h.synced(Sync { conn, user_id, after_id: 0 }, .Some(blood_chat.store.Page { username: username.clone(), messages: [], peers: [], wrote: wrote.clone() }), mut out)
+    h.synced(Sync { conn: conn(slot), user_id, after: 0 }, .Some(Page { username: username.clone(), wrote: wrote.clone(), list: list.clone() }), mut out)
     out
 }
 
-test "a change of presence reaches everyone who shares it, listed at the start or not" {
+test "a user's last connection to close leaves nothing behind" {
+    let h = Hub.new(PAGE_ROWS)
+    let _ = h.take([.Opened { conn: conn(1), owner: 7 }, .Opened { conn: conn(2), owner: 7 }])
+    let _ = h.take([.Closed { conn: conn(1) }])
+    assert h.users.lookup(7) == .Some([conn(2)])
+    let _ = h.take([.Closed { conn: conn(2) }, .Closed { conn: conn(2) }])
+    assert h.users.len() == 0 && h.seats.len() == 0 && h.online.len() == 0
+}
+
+test "a page of the list stops early when it is large, and asks for more" {
+    let h = Hub.new(PAGE_ROWS)
+    let list: Vec<blood_chat.conversations.Summary> = []
+    for id in 1..=40i64 {
+        let s = pair_with(id, "ben")
+        s.newest = .Some(blood_chat.conversations.Event { n: 1, kind: "message", by: "ben", at: 0, body: "x".repeat(4096) })
+        list.push(move s)
+    }
+    let out = arrives(mut h, 1, 7, "ada", [], list)
+    assert out.len() == 17
+    assert out[16].text == "{\"type\":\"sync_done\",\"last\":16,\"more\":true}"
+    // What is stored from now on isn't in this page, so it has to come by itself.
+    assert h.is_live(conn(1))
+}
+
+test "the list says who is online, and a change reaches everyone who shares it, listed or not" {
     let h = Hub.new(PAGE_ROWS)
     let _ = arrives(mut h, 1, 1, "ada", [2, 3])
     let _ = arrives(mut h, 3, 3, "cy", [])
-    let ben = arrives(mut h, 2, 2, "ben", [1])
-    assert ben[0] == blood_chat.hub.Send { to: [blood_chat.hub.ConnId { slot: 1, serial: 1 }], text: "{\"type\":\"presence\",\"user\":\"ben\",\"online\":true}" }
-    let gone = h.take([.Closed { conn: blood_chat.hub.ConnId { slot: 1, serial: 1 } }]).out
-    assert gone == [blood_chat.hub.Send { to: [blood_chat.hub.ConnId { slot: 2, serial: 2 }], text: "{\"type\":\"presence\",\"user\":\"ada\",\"online\":false}" }]
+    let ben = arrives(mut h, 2, 2, "ben", [1], [pair_with(12, "ada"), pair_with(13, "dan")])
+    assert ben[0] == blood_chat.hub.Send { to: [conn(1)], text: "{\"type\":\"presence\",\"user\":\"ben\",\"online\":true}" }
+    assert ben[1].text.contains("\"user\":\"ada\",\"role\":\"member\",\"read\":0,\"online\":true") && ben[2].text.contains("\"online\":false")
+    let gone = h.take([.Closed { conn: conn(1) }]).out
+    assert gone == [blood_chat.hub.Send { to: [conn(2)], text: "{\"type\":\"presence\",\"user\":\"ada\",\"online\":false}" }]
 }
 
-priv fn stored(fresh: bool) -> blood_chat.store.Saved { .Stored { id: 1, recipient_id: 2, sender: "ada", created_at: 0, fresh, met: .None } }
+test "a connection gets one page a turn, whatever it asks for" {
+    let h = Hub.new(PAGE_ROWS)
+    let sync = "{\"type\":\"sync\",\"after\":0}"
+    let history = "{\"type\":\"history\",\"conversation\":7}"
+    for two in ["ss", "sh", "hs", "hh"] {
+        let a = if two.starts_with("s") { "$sync" } else { "$history" }
+        let b = if two.ends_with("s") { "$sync" } else { "$history" }
+        let work = h.take([.Opened { conn: conn(1), owner: 1 }, .Opened { conn: conn(2), owner: 2 }, .Text { conn: conn(1), body: a.clone() }, .Text { conn: conn(1), body: b.clone() }, .Text { conn: conn(2), body: a.clone() }])
+        assert work.syncs.len() + work.stretches.len() == 2
+        assert work.out == [blood_chat.hub.Send { to: [conn(1)], text: "{\"type\":\"error\",\"code\":\"slow_down\"}" }]
+    }
+}
+
+priv fn stored(fresh: bool) -> blood_chat.conversations.Done {
+    .Stored { conversation: 7, event: blood_chat.conversations.Event { n: 1, kind: "message", by: "ada", at: 0, body: "x" }, fresh, met: .None, circle: .None }
+}
 
 test "a full database is logged once, until a message is stored again" {
     let h = Hub.new(PAGE_ROWS)
+    let full: blood_chat.conversations.Done = .Refused("server_full")
     assert h.room_changed([stored(true)]) is .None
-    assert h.room_changed([stored(false), .ServerFull]) is .Some(_)
+    assert h.room_changed([stored(false), full.clone()]) is .Some(_)
     // None of these says that there is room, and someone could send them without end.
-    assert h.room_changed([.ServerFull]) is .None
-    assert h.room_changed([.NoReplyYet, .Full, .NoSuchUser, stored(false)]) is .None
+    assert h.room_changed([full]) is .None
+    assert h.room_changed([.Refused("no_reply_yet"), .Refused("storage_full"), .Refused("no_such_user"), stored(false)]) is .None
     assert h.room_changed([]) is .None
     assert h.room_changed([stored(true)]) == .Some("the database has room for messages again")
     assert h.room_changed([stored(true)]) is .None
+}
+
+test "ids for new conversations fit in JavaScript's numbers, and are never 0" {
+    assert new_id([0, 0, 0, 0, 0, 0, 0, 0]) == 1
+    assert new_id([255, 255, 255, 255, 255, 255, 255, 255]) == 9_007_199_254_740_991
+}
+
+test "typing reaches only someone who has written back, and an unknown conversation is looked up" {
+    let h = Hub.new(PAGE_ROWS)
+    let _ = arrives(mut h, 1, 1, "ada", [2, 3])
+    let _ = arrives(mut h, 2, 2, "ben", [1])
+    let _ = arrives(mut h, 3, 3, "cy", [])
+    let says = "{\"type\":\"typing\",\"conversation\":7}"
+    let news = [blood_chat.hub.Send { to: [conn(2)], text: "{\"type\":\"typing\",\"conversation\":7,\"by\":\"ada\"}" }]
+    let work = h.take([.Text { conn: conn(1), body: says.clone() }])
+    assert work.out == [] && work.typing.len() == 1
+    let out: Vec<blood_chat.hub.Send> = []
+    h.typed(work.typing[0], .Some(blood_chat.conversations.Circle { pair: true, people: [1, 2] }), mut out)
+    assert out == news
+    // Known from now on.
+    assert h.take([.Text { conn: conn(1), body: says.clone() }]).out == news
+    // Cy isn't in it, and hasn't answered Ada in theirs.
+    assert h.take([.Text { conn: conn(3), body: says.clone() }]).out == []
+    out.clear()
+    h.typed(Typing { user_id: 1, conversation: 8 }, .Some(blood_chat.conversations.Circle { pair: true, people: [1, 3] }), mut out)
+    assert out == []
 }
