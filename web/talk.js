@@ -1,7 +1,7 @@
 // The list of conversations and the one that is open: draws what `Chat` knows, and passes on what the person writes.
 // Text from people only ever goes in through `textContent`.
 import { isPerson } from "/account.js";
-import { clock, dayOf, el, face, icon, isGone, longDay, nameFor, shortTime, vessels } from "/look.js";
+import { clock, dayOf, el, face, fly, icon, isGone, longDay, move, nameFor, rise, settle, shortTime, slide, vessels } from "/look.js";
 import { problem } from "/words.js";
 
 const $ = (id) => document.getElementById(id);
@@ -80,8 +80,9 @@ export function openFromAddress() {
   $("messages").replaceChildren();
   $("body").value = drafts.get(open) ?? "";
   fitComposer();
+  drawn = null;
   draw();
-  $("scroll").scrollTop = $("scroll").scrollHeight;
+  toEnd();
   if (open && !isGone(open) && matchMedia("(pointer: fine)").matches) $("body").focus();
   if (open && !isGone(open)) leaveIfNobody(open);
 }
@@ -144,9 +145,12 @@ $("composer").onsubmit = (e) => {
   $("body").value = "";
   fitComposer();
   chat.send(open, body);
-  $("scroll").scrollTop = $("scroll").scrollHeight;
+  toEnd();
   $("body").focus();
+  move($("send").querySelector("svg"), ...fly);
 };
+// The keyboard of a phone stays open.
+$("send").onmousedown = (e) => e.preventDefault();
 
 $("body").onkeydown = (e) => {
   // On a touch keyboard Enter is the only way to start a new line.
@@ -166,8 +170,19 @@ function fitComposer() {
   const box = $("body");
   box.style.height = "auto";
   box.style.height = `${box.scrollHeight + box.offsetHeight - box.clientHeight}px`;
-  $("too-long").textContent = tooLong() > 0 ? "This is too long to send as one message. Split it up." : "";
+  const over = tooLong() > 0;
+  $("send").disabled = over || !box.value.trim();
+  $("too-long").textContent = over ? "This is too long to send as one message. Split it up." : "";
 }
+
+// Staying at the end of the conversation, unless someone has gone up to read what is there.
+
+const atEnd = () => { const s = $("scroll"); return s.scrollHeight - s.scrollTop - s.clientHeight < 60; };
+let stays = true, room = 0;
+function toEnd() { $("scroll").scrollTop = $("scroll").scrollHeight; stays = true; }
+// The room gets smaller when a keyboard opens or the field grows. That scrolls too, but nobody has gone up.
+$("scroll").onscroll = () => { if ($("scroll").clientHeight === room) stays = atEnd(); };
+new ResizeObserver(() => { room = $("scroll").clientHeight; if (stays) toEnd(); }).observe($("scroll"));
 
 // Drawing.
 
@@ -215,20 +230,23 @@ function drawTalks() {
   document.title = unread ? `(${unread}) Blood chat` : "Blood chat";
 }
 
+/** What the last drawing showed: whose conversation, whether its history was complete, and its last message. */
+let drawn = null;
 function drawMessages() {
   if (!open) return;
   $("peer-face").replaceChildren(face(open, chat.online.get(open)));
   $("peer-status").textContent = chat.typing.has(open) ? "Writing…" : chat.online.has(open) ? (chat.online.get(open) ? "Online" : "Offline") : "";
   const all = chat.talks.get(open) ?? [];
   const list = all.slice(-shown);
-  const scroll = $("scroll");
-  const atEnd = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 60;
+  const stay = atEnd();
   $("earlier").hidden = all.length <= shown;
   $("empty").hidden = all.length > 0 || !chat.live;
   $("empty").textContent = isGone(open) ? "Nothing here." : `Nothing here yet. Write the first message to ${open}.`;
 
   // Elements stay with their message, so an outline can fill in and a screen reader hears only news.
-  const read = all.findLast((m) => m.mine && m.id <= (chat.readByPeer.get(open) ?? 0));
+  const upTo = chat.readByPeer.get(open) ?? 0, read = all.findLast((m) => m.mine && m.id <= upTo);
+  // Only news moves: what comes after the last message, while the history before it was complete.
+  const news = drawn?.peer === open && drawn.live && chat.live ? list.slice(list.indexOf(drawn.last) + 1).filter((m) => !m.el) : [];
   const wanted = new Set(list.map((m) => (m.el ??= bubble(m))));
   for (const old of [...$("messages").children]) if (!wanted.has(old)) old.remove();
   list.forEach((m, i) => {
@@ -238,10 +256,13 @@ function drawMessages() {
     m.el.className = [m.mine ? "out" : "in", !m.id && !m.failed && "waiting", m.failed && "failed", starts && "starts", ends && "ends"].filter(Boolean).join(" ");
     m.el.querySelector(".day").textContent = newDay ? longDay(m.at) : "";
     m.el.querySelector(".sr").textContent = starts ? (m.mine ? "You: " : `${nameFor(open)}: `) : "";
-    m.el.querySelector(".note").textContent = note(m, ends, m === read);
+    drawNote(m, ends || m === read, m.id <= upTo);
     if ($("messages").children[i] !== m.el) $("messages").insertBefore(m.el, $("messages").children[i] ?? null);
   });
-  if (atEnd) scroll.scrollTop = scroll.scrollHeight;
+  $("writing").hidden = !chat.typing.has(open);
+  if (stay) toEnd();
+  for (const m of news) move(m.el.querySelector("p"), ...(m.mine && !m.id ? rise($("composer").getBoundingClientRect().top - m.el.getBoundingClientRect().top) : slide(m.mine)));
+  drawn = { peer: open, live: chat.live, last: list.at(-1) };
 }
 
 function bubble(m) {
@@ -251,15 +272,25 @@ function bubble(m) {
     el("div", { className: "note" }));
 }
 
-function note(m, ends, read) {
+/** Below a message: why it wasn't sent, or when it was, and with a tick that the server has it, or two that it was read. */
+function drawNote(m, shows, read) {
+  const place = m.el.querySelector(".note"), text = note(m, shows), state = text && m.mine && m.id ? (read ? "read" : "sent") : null;
+  const words = state ? { read: " Read", sent: " Sent" }[state] : "", before = place.textContent;
+  if (before === text + words) return;
+  place.replaceChildren(text);
+  if (!state) return;
+  const tick = icon(state);
+  place.append(tick, el("span", { className: "sr" }, words));
+  if (before === `${text} Sent`) move(tick, ...settle);
+}
+
+function note(m, shows) {
   if (m.failed === "no_such_user") return `Not sent. Nobody here is called ${m.to}.`;
   if (m.failed === "no_reply_yet") return `Not sent. You can write more once ${m.to} has answered.`;
   if (m.failed === "server_full") return "Not sent. This server has no room for more messages.";
   if (m.failed === "storage_full") return "Not sent. You have used all your space on this server.";
   if (m.failed) return "Not sent. The server refused this message.";
-  if (!m.id) return ends ? "Sending…" : "";
-  if (read) return `${clock.format(m.at)} · Read`;
-  return ends ? clock.format(m.at) : "";
+  return !shows ? "" : m.id ? clock.format(m.at) : "Sending…";
 }
 
 function sameRun(a, b) {

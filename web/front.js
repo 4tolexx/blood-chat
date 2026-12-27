@@ -1,5 +1,5 @@
 // What people see without a login: the front page, and the form that takes its place. Knows nothing about accounts.
-import { LINES, calm, move as glide, vessels as drawVessels } from "/look.js";
+import { LINES, calm, fly, move as glide, rise, slide, vessels as drawVessels } from "/look.js";
 
 const $ = (id) => document.getElementById(id);
 /** The lines run beside the card on a wide screen, and below it on a narrow one: the width in front.css. */
@@ -92,9 +92,7 @@ function put(list, kind, text, from) {
   if (list.children.length > KEPT) list.firstElementChild.remove();
   round(list);
   list.scrollTop = list.scrollHeight;
-  const rise = from && from.getBoundingClientRect().top - li.getBoundingClientRect().top;
-  move(li, from ? [{ transform: `translate(-1.5rem, ${rise}px) scale(.94)`, opacity: .3 }, { transform: "none", opacity: 1 }]
-    : [{ transform: "translateX(-1.2rem) scale(.9)", opacity: 0 }, { transform: "none", opacity: 1 }], { duration: from ? 380 : 300, easing: "cubic-bezier(.2, .9, .3, 1.1)" });
+  move(li, ...(from ? rise(from.getBoundingClientRect().top - li.getBoundingClientRect().top) : slide(false)));
   return li;
 }
 /** An outline fills in once the message is sent. */
@@ -120,8 +118,6 @@ function toAda(text, answer, from) {
     const writing = put($("talk0"), "in writing", "");
     writing.ariaHidden = "true";
     writing.append(document.createElement("i"));
-    // Like a heart: strong, weak, rest.
-    move(writing.firstChild, [{ transform: "scale(.7)" }, { transform: "scale(1.3)", offset: .14 }, { transform: "scale(.8)", offset: .28 }, { transform: "scale(1.08)", offset: .4 }, { transform: "scale(.7)", offset: .6 }, { transform: "scale(.7)" }], { duration: 1050, iterations: Infinity, easing: "ease-in-out" });
     $("ada").textContent = "Writing…";
     await wait(unanswered === 1 ? 1100 : 500);
     writing.remove();
@@ -139,8 +135,7 @@ $("to-ada").onsubmit = (e) => {
   $("line").value = "";
   send.disabled = true;
   $("line").focus();
-  // The plane leaves, and the next one comes in.
-  move(send.firstElementChild, [{ transform: "none" }, { transform: "translate(2.4rem, -.5rem)", offset: .45 }, { transform: "translate(-2.4rem, .3rem)", offset: .46 }, { transform: "none" }], { duration: 480, easing: "ease-in-out" });
+  move(send.firstElementChild, ...fly);
   toAda(text, answerTo(text), $("line"));
 };
 

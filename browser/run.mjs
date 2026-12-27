@@ -84,7 +84,12 @@ cdp.onmessage = ({ data }) => {
   } else tabs.get(m.sessionId)?.event(m);
 };
 function call(method, params = {}, sessionId) {
-  return new Promise((done, fail) => { waiting.set(++calls, { done, fail }); cdp.send(JSON.stringify({ id: calls, method, params, sessionId })); });
+  return new Promise((done, fail) => {
+    waiting.set(++calls, { done, fail });
+    cdp.send(JSON.stringify({ id: calls, method, params, sessionId }));
+    // A question to a page that is just being replaced can stay without an answer.
+    setTimeout(() => fail(new Error(`Chrome didn't answer: ${method} ${JSON.stringify(params).slice(0, 200)}`)), 20_000).unref();
+  });
 }
 
 let addresses = 0;
@@ -732,7 +737,21 @@ const chatChecks = [
     await ada.enter();
     assert.match(await ada.text("#too-long"), /too long/);
     assert.equal(await ada.eval("document.getElementById('body').value.length"), 1400);
+    assert.ok(await ada.eval("document.getElementById('send').disabled"));
     await ada.eval("document.getElementById('body').value = ''; document.getElementById('body').oninput()");
+  }],
+  ["the button sends", async () => {
+    const off = () => ada.eval("document.getElementById('send').disabled"), before = await ada.count("#messages .out");
+    assert.deepEqual([await off(), await ada.text("#send .sr")], [true, "Send"]);
+    await ada.type("#body", "  ");
+    assert.ok(await off(), "sends nothing but spaces");
+    await ada.type("#body", "By the button");
+    assert.ok(!(await off()));
+    await ada.shot("ready-to-send");
+    await ada.click("#send");
+    await ben.until("the message", "[...document.querySelectorAll('#messages .body')].at(-1).textContent === 'By the button'");
+    await ada.until("it here as well", `document.querySelectorAll("#messages .out").length === ${before + 1}`);
+    assert.deepEqual([await off(), await ada.eval("document.activeElement.id")], [true, "body"]);
   }],
   ["no conversation opens with someone who doesn't exist", async () => {
     await ada.type("#find-name", "nobody_here");
@@ -776,7 +795,7 @@ const chatChecks = [
   }],
   ["reloading shows the same conversation", async () => {
     const before = await ada.texts("#messages .body");
-    assert.equal(before.length, 5);
+    assert.equal(before.length, 6);
     await ada.call("Page.reload");
     await ada.until("a new page", "performance.now() < 4000 && !document.getElementById('app').hidden");
     await ada.ready();
@@ -928,6 +947,86 @@ const chatChecks = [
     await ada.ready();
   }],
   ...together(
+  ["one tick is sent, two are read", async () => {
+    const [moe, pam] = [await Tab.open(await profile()), await Tab.open(await profile(), { width: 390, height: 760, dark: true })];
+    await moe.signUp("moe"); await pam.signUp("pam");
+    const open = async (t, name) => { await t.eval(`location.hash = "${name}"`); await t.until("the conversation", `document.getElementById('peer').textContent === "${name}"`); };
+    const shows = (what, expected) => moe.until(what, `JSON.stringify([...document.querySelectorAll("#messages .out .note")].map((n) => n.querySelector("use")?.getAttribute("href").slice(3) ?? null)) === '${JSON.stringify(expected)}'`);
+    await open(moe, "pam");
+    await moe.shot("empty");
+    await moe.say("Hello Pam");
+    await shows("one tick", ["sent"]);
+    assert.match(await moe.eval("document.querySelector('#messages .out .note').textContent"), /\d Sent$/);
+    // Pam reads it, but as long as Moe is a stranger he doesn't learn that.
+    await open(pam, "moe");
+    await pam.until("it is read", "document.querySelector('#messages .in') && !document.querySelector('.count')");
+    await sleep(300);
+    assert.deepEqual(await ticks(moe), ["sent"], "a stranger was told that it was read");
+    await pam.say("Hello Moe");
+    await shows("two ticks", ["read"]);
+    assert.match(await moe.eval("document.querySelector('#messages .out .note').textContent"), /\d Read$/);
+    await moe.shot("read");
+    // Read up to the middle of a run: the time stands there too.
+    await pam.eval("location.hash = ''");
+    await pam.until("the list", "document.getElementById('people').checkVisibility()");
+    await moe.say("One"); await moe.say("Two");
+    await shows("the last one sent", ["read", null, "sent"]);
+    // What doesn't get out has none, and a reload changes nothing about that.
+    await moe.eval("WebSocket.prototype.send = () => {}");
+    await moe.say("Three");
+    await shows("no tick while it waits", ["read", null, null, null]);
+    const { identifier } = await moe.call("Page.addScriptToEvaluateOnNewDocument", { source: "window.WebSocket = class { send() {} close() {} };" });
+    await moe.call("Page.reload");
+    await moe.until("a new page", "performance.now() < 4000 && document.querySelectorAll('#messages .waiting').length === 1");
+    assert.deepEqual(await ticks(moe), [null], "a tick on what still waits");
+    await moe.call("Page.removeScriptToEvaluateOnNewDocument", { identifier });
+    await moe.call("Page.reload");
+    await shows("all of it sent", ["read", null, null, "sent"]);
+    await open(pam, "moe");
+    await shows("all of it read", ["read", null, null, "read"]);
+    await pam.shot("phone-conversation-dark");
+    await moe.close(); await pam.close();
+  }],
+  ["the page doesn't jump for whoever reads old messages, and only what is new moves", async () => {
+    const roy = await Tab.open(await profile(), { width: 390, height: 760, before: "{ window.moved = []; const honest = Element.prototype.animate; Element.prototype.animate = function (...how) { if (this.closest('#messages')) moved.push(this.textContent); return honest.apply(this, how); }; }" });
+    await roy.signUp("roy");
+    const sam = await noBrowser("sam");
+    await greet(roy, "sam");
+    await sam.send("roy", Array.from({ length: 60 }, (_, i) => `Note ${i + 1}`));
+    await roy.eval("location.hash = 'sam'");
+    await roy.until("the newest", "[...document.querySelectorAll('#messages .body')].at(-1)?.textContent === 'Note 60'");
+    const place = () => roy.eval("(() => { const s = document.getElementById('scroll'); return [s.scrollTop, s.scrollHeight - s.scrollTop - s.clientHeight < 2]; })()");
+    assert.ok((await place())[1]);
+    assert.deepEqual(await roy.eval("moved"), [], "a history moves");
+    // At the end, what is new comes into view.
+    sam.write("roy");
+    await roy.until("the sign of writing", "document.getElementById('writing').checkVisibility()");
+    assert.ok((await place())[1], "the sign of writing is below what is seen");
+    assert.equal(await roy.eval("document.getElementById('writing').ariaHidden"), "true");
+    await roy.shot("phone-writing");
+    await sam.send("roy", ["Here I am"]);
+    await roy.until("the message", "[...document.querySelectorAll('#messages .body')].at(-1).textContent === 'Here I am'");
+    assert.ok((await place())[1], "a new message is below what is seen");
+    assert.ok(!(await roy.visible("#writing")));
+    assert.deepEqual(await roy.eval("moved.filter((text) => !text.includes('Here I am'))"), []);
+    assert.equal(await roy.eval("moved.length"), 1);
+    // The field grows, and the end stays above it.
+    await roy.type("#body", "One\nTwo\nThree\nFour");
+    await roy.until("the end again", "(() => { const s = document.getElementById('scroll'); return s.scrollHeight - s.scrollTop - s.clientHeight < 2; })()");
+    await roy.eval("document.getElementById('body').value = ''; document.getElementById('body').oninput()");
+    // Further up, nothing moves under the eyes. The field has to have its height again first.
+    await sleep(100);
+    await roy.eval("document.getElementById('scroll').scrollTop = 400");
+    sam.write("roy");
+    await roy.until("the sign again", "!document.getElementById('writing').hidden");
+    assert.deepEqual(await place(), [400, false]);
+    await sam.send("roy", ["And another"]);
+    await roy.until("the message", "[...document.querySelectorAll('#messages .body')].at(-1).textContent === 'And another'");
+    assert.deepEqual(await place(), [400, false]);
+    for (const size of SIZES) { await roy.size(size); await roy.fits(`a conversation at ${size}`); await roy.shot(`conversation-${size[0]}`); }
+    sam.leave();
+    await roy.close();
+  }],
   ["someone whose last tab closes is shown offline", async () => {
     await ada.click("#talks a[href='#ben']");
     await ada.until("online", "document.getElementById('peer-status').textContent === 'Online'");
@@ -942,6 +1041,7 @@ const chatChecks = [
     await ivy.until("the conversation", "document.getElementById('peer').textContent === 'jay'");
     for (let i = 1; i <= 6; i++) await ivy.say(`Hello ${i}`);
     await ivy.until("the reason", "[...document.querySelectorAll('#messages li')].at(-1)?.innerText.includes('You can write more once jay has answered')");
+    assert.deepEqual((await ticks(ivy)).slice(-1), [null], "a tick on a message that wasn't sent");
     await ivy.shot("no-reply-yet");
     await jay.until("five messages", "document.querySelector('.count')?.textContent === '5'");
     await jay.eval("location.hash = 'ivy'");
@@ -970,7 +1070,7 @@ const chatChecks = [
       await una.shot(`list-${size[0]}`);
     }
     await una.size([320, 568]);
-    assert.deepEqual(await una.eval("[...document.querySelectorAll('#talks a')].map((a) => { const n = a.querySelector('strong').textContent, f = a.querySelector('.face'); return [n, f.textContent, f.ariaHidden]; })").then((all) => all.sort()), [["Deleted account", "", "true"], [long, "a", "true"], ["talker", "t", "true"]]);
+    assert.deepEqual(await una.eval("[...document.querySelectorAll('#talks a')].map((a) => { const n = a.querySelector('strong').textContent, f = a.querySelector('.face'); return [n, f.textContent, f.ariaHidden]; })").then((all) => all.sort()), [["Deleted account", "", "true"], [long, "a", "true"], ["talker (online)", "t", "true"]]);
     await una.click(`#talks a[href='#${long}']`);
     await una.until("the conversation", `document.getElementById('peer').textContent === '${long}'`);
     await una.fits("a conversation with a long name");
@@ -1032,9 +1132,10 @@ async function noBrowser(username) {
   const secret = "ab".repeat(32), sealed_key = "cd".repeat(60), headers = { "Content-Type": "application/json", "X-Forwarded-For": `10.0.0.${++addresses}` };
   const made = await fetch(`${site}/register`, { method: "POST", headers, body: JSON.stringify({ username, password: { salt: "ef".repeat(16), memory_kib: 65536, passes: 3, secret, sealed_key }, recovery: { secret, sealed_key } }) });
   const cookie = made.headers.get("set-cookie").split(";")[0], ws = new WebSocket(`${site.replace("http", "ws")}/ws`, { headers: { cookie } });
-  await new Promise((r) => (ws.onopen = r));
-  let acks = 0;
-  ws.onmessage = ({ data }) => { if (JSON.parse(data).type === "ack") acks++; };
+  let acks = 0, live = false;
+  ws.onopen = () => ws.send(JSON.stringify({ type: "sync", after_id: 0 }));
+  ws.onmessage = ({ data }) => { const { type } = JSON.parse(data); if (type === "ack") acks++; if (type === "sync_done") live = true; };
+  await until(`${username} to be online`, () => live);
   return {
     async send(to, bodies) {
       const all = acks + bodies.length;
@@ -1042,11 +1143,15 @@ async function noBrowser(username) {
       await until(`${bodies.length} acks`, () => acks === all);
     },
     remove: () => fetch(`${site}/delete`, { method: "POST", headers: { ...headers, cookie }, body: JSON.stringify({ secret }) }).then((r) => r.status),
+    write: (to) => ws.send(JSON.stringify({ type: "typing", to })),
     leave: () => ws.close(),
   };
 }
 /** Writes to someone first, so that they are no stranger, without opening the conversation. */
 const greet = (tab, to) => tab.eval(`new Promise((done) => { const ws = new WebSocket("/ws"); ws.onopen = () => ws.send(JSON.stringify({ type: "send", client_id: "to-${to}", to: "${to}", body: "Hello ${to}" })); ws.onmessage = ({ data }) => { if (JSON.parse(data).type === "ack") { ws.close(); done(); } }; })`);
+
+/** For each of my messages the tick it has: "sent", "read" or null. */
+const ticks = (tab) => tab.eval('[...document.querySelectorAll("#messages .out .note")].map((n) => n.querySelector("use")?.getAttribute("href").slice(3) ?? null)');
 
 /** That no password and no key is in the database. `there` is what must be, or this would look in the wrong place. */
 async function nothingSecret(username, there, accounts, keys) {
@@ -1566,7 +1671,7 @@ try {
     const said = await t.eval("['account-error', 'account-done', 'settings-error', 'settings-done', 'sessions-error', 'delete-error', 'recovery-error', 'link-title', 'link-text', 'link-error', 'inbox-title', 'inbox-text', 'inbox-error', 'inbox-done', 'status'].map((id) => document.getElementById(id).textContent).filter(Boolean).join(' / ')").catch(() => null);
     if (said === null) continue; // Closed.
     console.log(`      tab ${++n} said: ${said}`);
-    await t.shot(`failed-${n}`);
+    await t.shot(`failed-${n}`).catch(() => {});
   }
 } finally {
   if (server?.exitCode === null) await stopServer("SIGTERM");

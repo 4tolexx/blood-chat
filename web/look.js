@@ -48,6 +48,14 @@ export function move(node, frames, how) {
   return calm.matches ? Promise.resolve() : node.animate(frames, how).finished.catch(() => {});
 }
 
+/** A message comes in from its side, or rises from the field that it was written in. */
+export const rise = (px) => [[{ transform: `translate(-1.5rem, ${px}px) scale(.94)`, opacity: .3 }, { transform: "none", opacity: 1 }], { duration: 380, easing: "cubic-bezier(.2, .9, .3, 1.1)" }];
+export const slide = (mine) => [[{ transform: `translateX(${mine ? "" : "-"}1.2rem) scale(.9)`, opacity: 0 }, { transform: "none", opacity: 1 }], { duration: 300, easing: "cubic-bezier(.2, .9, .3, 1.1)" }];
+/** The plane leaves, and the next one comes in. */
+export const fly = [[{ transform: "none" }, { transform: "translate(2.4rem, -.5rem)", offset: .45 }, { transform: "translate(-2.4rem, .3rem)", offset: .46 }, { transform: "none" }], { duration: 480, easing: "ease-in-out" }];
+/** A tick turns into two. */
+export const settle = [[{ scale: .6, opacity: .3 }, { scale: 1.15, offset: .6 }, { scale: 1, opacity: 1 }], { duration: 260 }];
+
 // The vessels: red on the way out, blue on the way back, and one turns into the other in the bend.
 
 export const LINES = 7;

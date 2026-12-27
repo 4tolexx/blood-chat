@@ -29,6 +29,8 @@
   <symbol id="i-no-signal" viewBox="0 0 24 24"><path d="M4.5 4.5l15 15M8.3 15.2a5.5 5.5 0 0 1 6.4-.9M5.2 11.6a10 10 0 0 1 3.9-2.3M13 8.7a10 10 0 0 1 5.8 2.9M12 19h.01"/></symbol>
   <symbol id="i-find" viewBox="0 0 24 24"><circle cx="10.8" cy="10.8" r="5.8"/><path d="m15.2 15.2 4.3 4.3"/></symbol>
   <symbol id="i-back" viewBox="0 0 24 24"><path d="M14.5 5.5 8 12l6.5 6.5"/></symbol>
+  <symbol id="i-sent" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7.5"/></symbol>
+  <symbol id="i-read" viewBox="0 0 24 24"><path d="m1.5 12.5 4.5 4.5 9.5-9.5M11.5 16.5l.5.5 9.5-9.5"/></symbol>
   <symbol id="i-pen" viewBox="0 0 24 24"><path d="m5 19 .9-3.9L16.3 4.7a1.7 1.7 0 0 1 2.4 0l.6.6a1.7 1.7 0 0 1 0 2.4L8.9 18.1z"/></symbol>
   <symbol id="i-reply" viewBox="0 0 24 24"><path d="M9.5 6l-5 5 5 5M5 11h8.5a6 6 0 0 1 6 6v1"/></symbol>
   <symbol id="i-laptop" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="10" rx="2"/><path d="M2.8 19h18.4"/></symbol>
@@ -184,12 +186,15 @@
       <button id="earlier" type="button" class="plain" hidden>Show earlier messages</button>
       <p id="empty" hidden></p>
       <ol id="messages" role="log" aria-label="Messages"></ol>
+      <p id="writing" class="writing" aria-hidden="true" hidden><i></i></p>
     </div>
     <p id="gone" hidden>This account was deleted. You can read what was written, but nobody gets an answer any more.</p>
     <form id="composer">
       <label for="body" class="sr">Message</label>
-      <textarea id="body" rows="1" placeholder="Message" enterkeyhint="send"></textarea>
-      <button id="send">Send</button>
+      <div class="write">
+        <textarea id="body" rows="1" placeholder="Message" enterkeyhint="send"></textarea>
+        <button id="send" class="send" disabled><span class="sr">Send</span><svg class="icon" aria-hidden="true"><use href="#i-plane"/></svg></button>
+      </div>
       <p id="too-long" class="error" role="alert"></p>
     </form>
   </main>

@@ -30,7 +30,6 @@
 .lines .in:not(.ends) { border-bottom-left-radius: .35rem; }
 .lines .waiting { background: transparent; color: var(--ink); }
 .lines .writing { display: grid; place-items: center; min-width: 4rem; min-height: 2.75rem; }
-.writing i { width: .75rem; height: .75rem; border-radius: 50%; background: var(--on-vessel); }
 /* Always as high, or the buttons below would move away from under the finger. */
 #door .lines { height: 11.5rem; overflow: hidden auto; scrollbar-width: thin; }
 /* At the bottom, as long as there is room above. Aligned to the end, the oldest couldn't be scrolled to. */
@@ -38,13 +37,6 @@
 #away .lines { height: 16rem; }
 #five .lines { height: 18.5rem; }
 
-/* A field to write in, with its button inside. The button is red, because what you send is red. */
-.write { display: flex; margin: 0 .8rem .8rem; background: var(--field); border: 1.5px solid transparent; border-radius: 1.6rem; transition: border-color .15s, background-color .15s; }
-.write:focus-within { border-color: var(--ink); background: var(--surface); }
-.write input { flex: 1; min-width: 0; padding: .6rem .25rem .6rem 1.2rem; background: none; border: 0; }
-button.send { flex: none; display: grid; place-items: center; width: 2.75rem; padding: 0; margin: .15rem; border-radius: 50%; background: var(--artery); color: var(--on-vessel); overflow: hidden; }
-button.send:disabled { opacity: 1; background: none; color: var(--quiet); }
-.send .icon { width: 1.6rem; height: 1.6rem; fill: currentColor; stroke-width: 1.4; }
 
 /* Three things to try */
 #does { display: grid; gap: 5rem; padding-block: 4rem 5.5rem; }
