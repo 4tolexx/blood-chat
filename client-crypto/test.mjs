@@ -3,7 +3,7 @@
 // The recipe is worked out a second time here with Node's own cryptography, and Argon2id is compared
 // with a hash that OpenSSL made, so a mistake would have to be made twice.
 import assert from "node:assert/strict";
-import { createDecipheriv, createHash, hkdfSync } from "node:crypto";
+import { createDecipheriv, createHash, createPrivateKey, createPublicKey, hkdfSync, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as keys from "../web/keys.js";
@@ -24,7 +24,43 @@ function openBySelf(unlock, sealed, label) {
 }
 const lies = (work, about) => assert.rejects(work, (e) => e instanceof keys.BadServer && e.message.includes(about), about);
 
+// The bytes of encrypted conversations, as `mls/known.json` has them and the Rust tests expect them.
+const bytes = (h) => Buffer.from(h, "hex");
+const u64 = (n) => { const b = Buffer.alloc(8); b.writeBigUInt64BE(BigInt(n)); return b; };
+/** A length of one or two bytes, as MLS writes it, and then the bytes. */
+function sized(b) {
+  b = Buffer.from(b); assert.ok(b.length < 16384);
+  return Buffer.concat([b.length < 64 ? Buffer.from([b.length]) : Buffer.from([0x40 | (b.length >> 8), b.length & 255]), b]);
+}
+function identityOf(accountKey) {
+  const seed = hkdfSync("sha256", accountKey, "", "blood-chat v1 identity", 32);
+  const secret = createPrivateKey({ key: Buffer.concat([bytes("302e020100300506032b657004220420"), Buffer.from(seed)]), format: "der", type: "pkcs8" });
+  return { secret, open: createPublicKey(secret).export({ format: "der", type: "spki" }).subarray(-32) };
+}
+const signedBy = (who, label, b) => Buffer.concat([sized(b), sign(null, Buffer.concat([Buffer.from(label), b]), who.secret)]);
+/** Signal's numeric fingerprint, version 0, with the username for the phone number. */
+function safetyCode(...people) {
+  return people.map(({ name, identity }) => {
+    const key = bytes(identity), sha = (...parts) => createHash("sha512").update(Buffer.concat(parts)).digest();
+    let h = sha(Buffer.from([0, 0]), key, Buffer.from(name), key);
+    for (let i = 1; i < 5200; i++) h = sha(h, key);
+    return [0, 5, 10, 15, 20, 25].map((at) => String(h.readUIntBE(at, 5) % 100000).padStart(5, "0")).join("");
+  }).sort().join("");
+}
+
 const tests = {
+  async "signed lists, notices and safety codes are the known bytes"() {
+    const known = JSON.parse(readFileSync(join(import.meta.dirname, "mls/known.json"), "utf8"));
+    const who = identityOf(bytes(known.account_key)), { list, leaving } = known;
+    assert.equal(hex(who.open), known.identity);
+    const devices = list.devices.map((d) => Buffer.concat([bytes(d.key), Buffer.from([d.sleeping ? 1 : 0]), u64(d.made_at)]));
+    const listed = Buffer.concat([sized(list.name), who.open, u64(list.version), sized(Buffer.concat(devices))]);
+    assert.equal(hex(signedBy(who, "blood-chat v1 device list", listed)), list.signed);
+    const left = Buffer.concat([sized(bytes(leaving.group)), sized(leaving.name), u64(leaving.since)]);
+    assert.equal(hex(signedBy(who, "blood-chat v1 leaving", left)), leaving.signed);
+    assert.ok(known.safety.length >= 2);
+    for (const { a, b, code } of known.safety) assert.equal(safetyCode(a, b), code);
+  },
   async "a password becomes what PROTOCOL.md says"() {
     const got = await keys.fromPassword("correct horse", SETTINGS);
     assert.equal(got.secret, hex(derive(Buffer.from(HASH, "hex"), "blood-chat v1 password login")));
