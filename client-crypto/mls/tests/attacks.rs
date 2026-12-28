@@ -7,22 +7,27 @@ use crate::roster::*;
 use crate::safety::*;
 use std::collections::BTreeSet;
 
-const GROUP: &[u8] = b"group one";
-const NOW: u64 = 7;
+pub(crate) const GROUP: &[u8] = b"group one";
+pub(crate) const NOW: u64 = 7;
 
 /// The same name always gives the same identity. "ben!" is another one, for a ben who began anew or was made up.
-fn identity(of: &str) -> Identity {
+pub(crate) fn identity(of: &str) -> Identity {
     let mut key = [9; 32];
     key[..of.len()].copy_from_slice(of.as_bytes());
     Identity::from_account_key(&key)
 }
-fn key(name: &str, n: u8) -> [u8; 32] {
+/// The secret key of device `n`, so that `groups.rs` can play the same people with real devices.
+pub(crate) fn secret(name: &str, n: u8) -> [u8; 32] {
     let mut key = [n; 32];
     key[..name.len()].copy_from_slice(name.as_bytes());
     key
 }
+pub(crate) fn key(name: &str, n: u8) -> [u8; 32] {
+    thread_local!(static KNOWN: std::cell::RefCell<std::collections::HashMap<(String, u8), [u8; 32]>> = Default::default());
+    KNOWN.with_borrow_mut(|k| *k.entry((name.into(), n)).or_insert_with(|| ed25519_dalek::SigningKey::from_bytes(&secret(name, n)).verifying_key().to_bytes()))
+}
 /// The last device is the sleeping one.
-fn list(name: &str, version: u64, devices: &[u8]) -> DeviceList {
+pub(crate) fn list(name: &str, version: u64, devices: &[u8]) -> DeviceList {
     let last = devices.last().copied();
     DeviceList {
         name: name.into(),
@@ -31,7 +36,7 @@ fn list(name: &str, version: u64, devices: &[u8]) -> DeviceList {
         devices: devices.iter().map(|&n| Entry { key: key(name, n), sleeping: Some(n) == last, made_at: 1000 }).collect(),
     }
 }
-fn signed(l: &DeviceList) -> SignedList { sign(&identity(&l.name), l) }
+pub(crate) fn signed(l: &DeviceList) -> SignedList { sign(&identity(&l.name), l) }
 /// As `ben` with an identity that isn't the one the group knows.
 fn anew(name: &str, version: u64, devices: &[u8]) -> (DeviceList, SignedList) {
     let other = identity(&format!("{name}!"));
@@ -49,7 +54,7 @@ fn leaving(name: &str, group: &[u8], since: u64) -> SignedNotice {
 fn text(s: &str) -> String { s.into() }
 
 #[derive(Clone)]
-struct Case { by: By, before: Side, after: Side, lists: Vec<SignedList>, notices: Vec<SignedNotice>, others: bool }
+pub(crate) struct Case { pub by: By, pub before: Side, pub after: Side, pub lists: Vec<SignedList>, pub notices: Vec<SignedNotice>, pub others: bool }
 
 impl Case {
     fn new(by: &str, roster: Roster) -> Case {
@@ -130,7 +135,7 @@ fn pair(by: &str) -> Case {
     Case::new(by, Roster { kind: Kind::Pair, name: "".into(), people: vec![person("ada", false, 0), person("ben", false, 0)], asked: vec![], admins_only: false })
 }
 
-fn good() -> Vec<(&'static str, Case, Vec<Happened>)> {
+pub(crate) fn good() -> Vec<(&'static str, Case, Vec<Happened>)> {
     use Happened::*;
     let (ada, ben, cyd, dee, eve) = (text("ada"), text("ben"), text("cyd"), text("dee"), text("eve"));
     vec![
@@ -171,7 +176,7 @@ fn good() -> Vec<(&'static str, Case, Vec<Happened>)> {
     ]
 }
 
-fn attacks() -> Vec<(&'static str, Check, Case)> {
+pub(crate) fn attacks() -> Vec<(&'static str, Check, Case)> {
     use Refusal::*;
     let three = |name| list(name, 2, &[1, 3, 2]);
     // As many people as fit, and dee is asked.
@@ -316,9 +321,9 @@ fn every_check_is_needed() {
 }
 
 /// Small numbers from a seed, so that a failure can be repeated.
-struct Dice(u64);
+pub(crate) struct Dice(pub u64);
 impl Dice {
-    fn roll(&mut self, below: usize) -> usize {
+    pub fn roll(&mut self, below: usize) -> usize {
         self.0 ^= self.0 << 13; self.0 ^= self.0 >> 7; self.0 ^= self.0 << 17;
         (self.0 % below as u64) as usize
     }

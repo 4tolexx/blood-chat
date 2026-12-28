@@ -3,14 +3,16 @@
 // The recipe is worked out a second time here with Node's own cryptography, and Argon2id is compared
 // with a hash that OpenSSL made, so a mistake would have to be made twice.
 import assert from "node:assert/strict";
-import { createDecipheriv, createHash, createPrivateKey, createPublicKey, hkdfSync, sign } from "node:crypto";
+import { createDecipheriv, createHash, createPrivateKey, createPublicKey, hkdfSync, randomBytes, sign } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import * as keys from "../web/keys.js";
+import * as mls from "../web/mls.js";
 import { prepareList, problemWith } from "../web/passwords.js";
 
 const wasm = readFileSync(join(import.meta.dirname, "../web/argon2id.wasm"));
 await keys.prepare(`data:application/wasm;base64,${wasm.toString("base64")}`);
+mls.initSync({ module: readFileSync(join(import.meta.dirname, "../web/mls.wasm")) });
 const hex = (b) => Buffer.from(b).toString("hex");
 
 // openssl kdf -keylen 32 -kdfopt pass:'correct horse' -kdfopt salt:0123456789abcdef -kdfopt memcost:65536 -kdfopt iter:3 -kdfopt lanes:1 ARGON2ID
@@ -48,7 +50,65 @@ function safetyCode(...people) {
   }).sort().join("");
 }
 
+/** A browser that saves its state after each call and begins again from it, as if the tab had closed. */
+class Tab {
+  constructor(name, sleeping = false) { this.name = name; this.account = identityKey(name); this.saved = new Map(); this.device = mls.Device.make(name, this.account, sleeping); this.save(); }
+  save() {
+    const { put, gone } = this.device.changed();
+    for (const k of gone) this.saved.delete(hex(k));
+    for (const [k, v] of put) this.saved.set(hex(k), v);
+  }
+  on(work) {
+    const out = work(this.device);
+    this.save(); this.device.free();
+    this.device = mls.Device.load([...this.saved].map(([k, v]) => [new Uint8Array(bytes(k)), v]), this.name, this.account);
+    return out;
+  }
+}
+const identityKey = (name) => new Uint8Array(createHash("sha256").update(name).digest());
+const listOf = (version, ...tabs) => tabs[0].device.list(version, tabs.map((t) => ({ key: t.device.key, sleeping: t.device.sleeping, made_at: 1798416000 })));
+const says = (body, count = 1) => ({ kind: "message", id: new Uint8Array(randomBytes(16)), body, count });
+const troubled = (work, name, message) => assert.throws(work, (e) => e instanceof Error && e.name === name && (message === undefined || e.message === message), `${name} ${message}`);
+
 const tests = {
+  async "encrypted conversations work from JavaScript"() {
+    const [ada, ada2, ben, ben2] = [new Tab("ada"), new Tab("ada", true), new Tab("ben"), new Tab("ben", true)];
+    const lists = [listOf(1, ada, ada2), listOf(4, ben, ben2)];
+    const last = (t) => t.on((d) => d.packages(2)).last;
+    const c = ada.on((d) => d.create("group", "Family \u{1f600}", [lists[0]], [last(ada2)]));
+    assert.deepEqual([c.epoch, c.happened, c.group.length], [0, [], 16]);
+    ada.on((d) => d.settle(c.group, true)); assert.equal(ada2.on((d) => d.join(c.welcome)).epoch, 1);
+    // Ask, come in from outside, finish, talk.
+    const ask = ada.on((d) => d.change(c.group, { do: "ask", user: "ben" }, [lists[1]], [], [])); ada.on((d) => d.settle(c.group, true));
+    const enter = ben.on((d) => d.enter(ask.info, lists[1])); ben.on((d) => d.settle(c.group, true));
+    assert.deepEqual(ben.on((d) => d.needs(c.group, { do: "even" }, [], [])).map(hex), [hex(ben2.device.key)]);
+    troubled(() => ben.device.change(c.group, { do: "even" }, [], [], []), "Missing", "key package");
+    const even = ben.on((d) => d.change(c.group, { do: "even" }, [], [last(ben2)], [])); ben.on((d) => d.settle(c.group, true)); ben2.on((d) => d.join(even.welcome));
+    for (const t of [ada, ada2]) {
+      if (t === ada2) assert.deepEqual(t.on((d) => d.takeIn(c.group, ask.commit)), [{ what: "asked", by: "ada", who: "ben", name: undefined }]);
+      assert.equal(t.on((d) => d.takeIn(c.group, enter.commit))[0].what, "entered"); assert.equal(t.on((d) => d.takeIn(c.group, even.commit))[0].what, "joined");
+    }
+    const quote = { id: new Uint8Array(16).fill(7), n: 2 ** 53 - 1, from: 0, to: 3 }, sent = { ...says("gr\u00fc\u00dfe \u{1f44b}", 41), quote };
+    const sealed = ben.on((d) => d.seal(c.group, sent));
+    for (const t of [ada, ada2, ben2]) assert.deepEqual(t.on((d) => d.open(c.group, sealed)), { by: "ben", key: ben.device.key, content: { ...sent, target: null } });
+    troubled(() => ada.device.open(c.group, sealed), "Unusable"); troubled(() => ben.device.change(c.group, { do: "rename", name: "Mine" }, [], [], []), "Refused", "Admin");
+    // What a caller gets wrong is an error, and never a guess.
+    for (const bad of [{ ...sent, id: new Uint8Array(15) }, { ...sent, count: -1 }, { ...sent, count: 1.5 }, { ...sent, kind: "note" }, { ...sent, body: 7 }, { ...sent, quote: { ...quote, from: 2 ** 32 } }]) troubled(() => ada.device.seal(c.group, bad), "TypeError");
+    troubled(() => ada.device.change(c.group, { do: "add" }, [], [], []), "TypeError"); troubled(() => mls.Device.make("ada", new Uint8Array(31), false), "TypeError");
+    // Ben leaves, and ada's browser finishes it.
+    const notice = ben.device.leaving(c.group), gone = ada.on((d) => d.change(c.group, { do: "even" }, [], [], [notice])); ada.on((d) => d.settle(c.group, true));
+    assert.deepEqual(gone.happened.map((h) => [h.what, h.who]), [["gone", "ben"]]);
+    const r = ada.device.roster(c.group);
+    assert.deepEqual([r.kind, r.name, r.admins_only, r.people.map((p) => p.name), r.asked, r.devices.length, r.epoch], ["group", "Family \u{1f600}", false, ["ada"], [], 2, 5]);
+    ben.on((d) => d.leave(c.group)); troubled(() => ben.device.roster(c.group), "Missing", "group");
+  },
+  async "lists and safety codes from JavaScript are the known ones"() {
+    const known = JSON.parse(readFileSync(join(import.meta.dirname, "mls/known.json"), "utf8"));
+    const l = mls.openList(new Uint8Array(bytes(known.list.signed)));
+    assert.deepEqual([l.name, hex(l.identity), l.version, l.devices.map((d) => ({ ...d, key: hex(d.key) }))], [known.list.name, known.identity, known.list.version, known.list.devices]);
+    const bad = bytes(known.list.signed); bad[20] ^= 1; troubled(() => mls.openList(new Uint8Array(bad)), "Refused", "Signature");
+    for (const { a, b, code } of known.safety) assert.equal(mls.safetyCode(b.name, new Uint8Array(bytes(b.identity)), a.name, new Uint8Array(bytes(a.identity))), code);
+  },
   async "signed lists, notices and safety codes are the known bytes"() {
     const known = JSON.parse(readFileSync(join(import.meta.dirname, "mls/known.json"), "utf8"));
     const who = identityOf(bytes(known.account_key)), { list, leaving } = known;
@@ -141,6 +201,7 @@ const tests = {
   },
 };
 
+console.log(`mls.wasm: ${readFileSync(join(import.meta.dirname, "../web/mls.wasm")).length} bytes`);
 console.log(`argon2id.wasm: ${wasm.length} bytes, SHA-256 ${createHash("sha256").update(wasm).digest("hex").slice(0, 16)}…`);
 let failed = 0;
 for (const [name, run] of Object.entries(tests)) {

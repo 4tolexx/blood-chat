@@ -273,7 +273,7 @@ Only the hub thread touches live connections, so nothing needs a lock. It collec
 | `web/share.png` | What other sites show beside a link to the page. `browser/share.mjs` draws it from the front page |
 | `web/keys.js`, `web/account.js` | What the browser makes of a password and a recovery key; signing up, logging in, recovering |
 | `web/passwords.js`, `web/common-passwords.txt` | What a new password has to be. The Android app uses the same list |
-| `client-crypto/` | The source of `web/argon2id.wasm`, in Rust, and the script that builds it. Only needed to change it |
+| `client-crypto/` | The source of `web/argon2id.wasm` and `web/mls.wasm`, in Rust, and the script that builds them. Only needed to change them |
 | `android/core/` | The Android app without its screens: keys, accounts, the connection, what is sent and when. Plain Kotlin, so its tests need no phone |
 | `android/app/` | Its screens, its database and the key store |
 
@@ -283,13 +283,14 @@ Only the hub thread touches live connections, so nothing needs a lock. It collec
 ./check.sh            # every check, under a minute. Needs Node 22 and Chrome
 ```
 
-There are six kinds:
+There are seven kinds:
 
 - **Unit tests** in `src/*_tests.blood`: `blood test`.
 - **Models** in `src/*_model_tests.blood`. They describe the rules for delivery and for status, try every order of events in a small setup, and check that the real hub does the same. For groups, they take random walks through people coming and going.
 - **`conformance/run.mjs`** talks to a running server and knows only `PROTOCOL.md`, so it can test a server in any language. `conformance/mailbox.mjs` stands in for the email service and `conformance/google.mjs` for Google. No test ever uses the real ones.
 - **`conformance/autobahn/run.mjs`** runs the Autobahn test suite against the server's WebSocket code, in 20 seconds. It isn't part of `check.sh`, because it needs Docker and an image of 1 GB: `docker pull crossbario/autobahn-testsuite`.
-- **`client-crypto/test.mjs`** checks `web/keys.js` against a second implementation. With the same Rust version, `client-crypto/build.sh --check` also makes sure that `web/argon2id.wasm` is what its source builds.
+- **`client-crypto/test.mjs`** checks `web/keys.js` against a second implementation. With the same Rust version, `client-crypto/build.sh --check` also makes sure that `web/argon2id.wasm`, `web/mls.wasm` and `web/mls.js` are what their source builds.
+- **`client-crypto/mls/check.sh`** tests the encrypted groups, which the page doesn't use yet: attacks by members and by the server, a random world of people and devices, damaged bytes, and the official MLS test vectors. Needs Rust, and a network the first time.
 - **`browser/run.mjs`** drives the page in Chrome: the front page as a visitor, the chat between two people and in groups, and everything about email and Google.
 
 `bench/load.mjs` measures a running server, with people in pairs or, with the word `groups`, in groups of 50.
