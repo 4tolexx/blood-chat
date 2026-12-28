@@ -27,7 +27,8 @@ export function end() {
 }
 
 const people = (n) => (n === 1 ? "1 person" : `${n} people`);
-const isolated = (name) => `\u2068${name}\u2069`;
+/** Without the marks for a direction that a name can hold itself, because one of them would end ours. */
+const isolated = (name) => `\u2068${name.replace(/[\u202a-\u202e\u2066-\u2069]/g, "")}\u2069`;
 /** Below the name of a group: how many are in it. */
 export const count = (talk) => (talk.inside ? people(talk.members.size) : "");
 export const asks = (talk) => `${nameFor(talk.invitedBy)} invites you to ${isolated(talk.name)}. ${talk.size === 1 ? "1 person is" : `${talk.size} people are`} in it.`;

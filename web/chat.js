@@ -150,6 +150,8 @@ export class Chat {
     this.seen = new Set();
     /** client_id -> a change of a group that we wait to hear of. */
     this.asks = new Map();
+    /** Our answer to an invitation, until a conversation says what came of it. */
+    this.answering = null;
     /** The server speaks a newer protocol than this page, or has conversations of a kind that it doesn't know. */
     this.outdated = false;
     /** Messages, edits, deletions and hidings that aren't acked, by client_id. Kept in the tab's storage so that a
@@ -247,7 +249,11 @@ export class Chat {
   }
 
   /** Joins a group that we are asked to join, or doesn't. */
-  answer(key, accept) { if (this.live) this.transmit({ type: "answer", conversation: this.talks.get(key).id, accept }); }
+  answer(key, accept) {
+    if (!this.live) return;
+    this.answering = { type: "answer", conversation: this.talks.get(key).id, accept };
+    this.transmit(this.answering);
+  }
 
   /** How much there is to look at: messages, or a question that waits for an answer. */
   unread(key) {
@@ -335,6 +341,7 @@ export class Chat {
     const socket = this.socket;
     this.socket = this.asked = null;
     this.single = 0;
+    this.answering = null;
     this.connected = this.live = this.stale = this.again = false;
     this.listed = 0;
     for (const { done } of this.asks.values()) done({ code: "offline" });
@@ -459,6 +466,7 @@ export class Chat {
       this.outdated = true;
       return;
     }
+    if (this.answering?.conversation === id) this.answering = null;
     if (role === "none") return this.lose(id);
     const key = kind === "group" ? `group-${id}` : members.find((m) => m.user !== this.me)?.user ?? this.me;
     let talk = this.byId.get(id);
@@ -478,9 +486,8 @@ export class Chat {
     const knew = talk.members;
     talk.members = new Map(members.map(({ user, role, read }) => [user, { role, read: Math.max(knew.get(user)?.read ?? 0, read) }]));
     for (const { user, online } of members) if (online !== undefined) this.presence({ user, online });
-    const known = talk.newest;
-    // What we have can be newer, or have a newer text.
-    if (newest && (!known || known.hidden || newest.n > known.n || (newest.n === known.n && !known.deleted && !(known.edited > (newest.edited ?? 0))))) talk.newest = this.mark(newest);
+    // It holds everything that came before it. What we knew may have been hidden on another device meanwhile.
+    if (newest) talk.newest = this.mark(newest);
     // When it only begins or changes, there is nothing to count.
     if (unread !== undefined) talk.unread = unread + news.filter((e) => this.counts(e)).length;
     talk.read = Math.max(talk.read, read);
@@ -723,9 +730,15 @@ export class Chat {
       if (socket !== this.socket) return;
       // It doesn't say which request failed. Asking twice does no harm.
       if (asked && asked === this.asked) this.transmit(asked);
+      if (this.answering) this.transmit(this.answering);
       for (const m of this.outbox.values()) if (m.type === "hide") this.post(m);
       this.reportAll();
     }, RETRY_MS);
+    // What we were asked to join has gone.
+    else if (code === "no_such_conversation" && this.answering) {
+      this.lose(this.answering.conversation);
+      this.answering = null;
+    }
     // There is nothing to hide any more.
     else for (const m of [...this.outbox.values()]) if (m.type === "hide") this.settle(m);
   }

@@ -1318,6 +1318,17 @@ const chatChecks = [
     await d.until("the question", "document.getElementById('invitation').checkVisibility()");
     await a.click("#group-asked button");
     await d.until("the list", "location.hash === '' && document.querySelectorAll('#talks a').length === 0");
+    // The answer can cross with that on its way. Then it says why nothing comes of it.
+    const e = await Tab.open(await profile(), { before: WATCHED });
+    await e.signUp("nils");
+    await a.eval("document.getElementById('group-who').select()"); await a.call("Input.insertText", { text: "nils" }); await a.enter();
+    await e.row("juno invites you"); await e.click("#talks a");
+    await e.until("the question", "document.getElementById('invitation').checkVisibility()");
+    await e.eval("{ const s = sockets.at(-1), honest = s.onmessage; s.onmessage = (m) => { if (JSON.parse(m.data).role !== 'none') honest(m); }; }");
+    await a.click("#group-asked button"); await a.until("nobody asked", "!document.querySelector('#group-asked li')");
+    await e.click("#join");
+    await e.until("the reason", "location.hash === '' && document.querySelectorAll('#talks a').length === 0 && document.getElementById('status').textContent.includes('no longer asked to join')");
+    await e.close();
     // Nobody finds a group by its address.
     await d.eval(`location.hash = "group-${id}"`);
     await d.until("the list again", "location.hash === '' && document.getElementById('status').textContent.includes('You aren’t in that group')");
@@ -1369,6 +1380,9 @@ const chatChecks = [
       await a.eval("document.getElementById('group').close(); location.hash = ''");
     }
     assert.equal(await a.count("#talk img, #people img, dialog img"), 0);
+    // A name can't end the marks around it, and turn the words after it around.
+    await a.tell({ type: "create", name: "in\u2069\u202eside" });
+    await a.until("the row", `[...document.querySelectorAll('#talks .last')].some((e) => e.textContent === "You made the group “\u2068inside\u2069”")`);
     await a.shot("group-names");
     // Searching for the name finds both, and Enter still goes to the person.
     await a.type("#find-name", "pina"); assert.equal(await a.count("#talks a"), 2);
@@ -1790,7 +1804,7 @@ const chatChecks = [
     for (const t of [vera, other]) await t.until("it to go", `${shown} === "Hello,Hello yourself" && document.querySelector("#talks .last").textContent === "Hello yourself"`);
     assert.equal((await away.texts("#messages li")).length, 4);
     await away.cut(false);
-    await away.until("it to go there too", `${shown} === "Hello,Hello yourself"`, 40_000);
+    await away.until("it to go there too", `${shown} === "Hello,Hello yourself" && document.querySelector("#talks .last").textContent === "Hello yourself"`, 20_000);
     await vera.call("Page.reload");
     await vera.ready();
     await vera.until("the same", `${shown} === "Hello,Hello yourself" && document.querySelector("#talks .last").textContent === "Hello yourself"`);

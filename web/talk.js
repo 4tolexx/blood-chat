@@ -76,8 +76,8 @@ export function notify(text, ms = 6000) {
 const title = (key) => (isGroup(key) ? chat.talks.get(key)?.name ?? "" : nameFor(key));
 /** Whether there is a field to write in. A group that the list hasn't come to yet is nearly always one of ours. */
 const canWrite = (key) => chat.talks.get(key)?.writable ?? !isGone(key);
-/** The group that I have just answered an invitation to. */
-let answered = null;
+/** The group that I have just answered an invitation to, and whether I said no. */
+let answered = null, declined = false;
 
 const isName = (text) => /^[a-z0-9_]{3,32}$/.test(text);
 const nobody = (name) => `Nobody here is called ${name}.`;
@@ -194,8 +194,8 @@ $("body").oninput = () => {
   if ($("body").value.trim()) chat.writing(open);
 };
 
-$("join").onclick = () => { answered = open; chat.answer(open, true); };
-$("decline").onclick = () => { answered = open; chat.answer(open, false); };
+$("join").onclick = () => { answered = open; declined = false; chat.answer(open, true); };
+$("decline").onclick = () => { answered = open; declined = true; chat.answer(open, false); };
 
 message.prepare({ fit: fitComposer, goTo(n) { goal = n; chat.reach(open, n); drawSoon(); } });
 
@@ -248,7 +248,7 @@ export function drawSoon() {
 
 function draw() {
   if (isGroup(open ?? "") && chat.live && !chat.talks.has(open)) {
-    if (answered !== open) notify("You aren’t in that group, or no longer asked to join it.");
+    if (answered !== open || !declined) notify("You aren’t in that group, or no longer asked to join it.");
     answered = null;
     leave();
     return $("find-name").focus();
