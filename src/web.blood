@@ -1094,7 +1094,10 @@ priv fn delete_account(gate: Shared<Mutex<Gate>>, inbox: std.sync.Channel<blood_
 {
     hang_up(gate, inbox, bell, user.id, "")?
     // Should the inbox be full, those who are connected see it when they next open the group.
-    for g in blood_chat.auth.delete_account(user)? { let _ = post(inbox, bell, blood_chat.hub.Mail.news(g.conversation, g.n)) }
+    for g in blood_chat.auth.delete_account(user)? {
+        let _ = post(inbox, bell, blood_chat.hub.Mail.news(g.conversation, g.n))
+        for id in g.asked { let _ = post(inbox, bell, blood_chat.hub.Mail.tell(id, 0, blood_chat.protocol.forget(g.conversation).encode())) }
+    }
     note(gate, "account deleted, ${user.username}, $address")
 }
 

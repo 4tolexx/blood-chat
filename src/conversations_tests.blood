@@ -327,6 +327,16 @@ test "a full database refuses messages, but answers a resend and keeps what was 
     }
 }
 
+test "there is nothing after the largest number, nor before the smallest" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let _ = does([to(1, "a", "ben", "hi")])?
+        for after in [std.i64.MAX, std.i64.MAX - 1, 1] { assert history(1, 1001, .None, .Some(after), 10)? == .Some(Stretch { first: 0, last: 0, events: [] }) }
+        for before in [0i64, 1] { assert history(1, 1001, .Some(before), .None, 10)? == .Some(Stretch { first: 0, last: 0, events: [] }) }
+        assert history(1, 1001, .Some(std.i64.MAX), .None, 10)? is .Some(all) && all.last == 1
+    }
+}
+
 test "a client that has nothing yet can ask from the beginning" {
     provide { sql.sqlite.Memory, std.sys.Clock.Test } {
         three_people()?

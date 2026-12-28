@@ -19,7 +19,8 @@ pub fn needs_room(kind: str) -> bool { kind != DELETE && kind != JOINED && kind 
 
 /// How a conversation stands for someone who is asked to join it, and for someone it is no concern of any more.
 pub const INVITED: str = "invited"
-priv const NONE: str = "none"
+/// The role of someone whom a group doesn't concern, or not any more.
+pub const NONE: str = "none"
 
 /// Who deleted a message.
 priv const AUTHOR: str = "author"
@@ -219,11 +220,12 @@ pub struct News {
 }
 
 /// Where someone was who deleted their account, and the number of the event that says so. 0 means that they were only
-/// asked to join.
-@derive(Eq, Show, Copy)
+/// asked to join. `asked` are those who were asked to join a group that has nobody in it any more.
+@derive(Eq, Show)
 pub struct Gone {
     pub conversation: i64
     pub n: i64
+    pub asked: Vec<i64> = []
 }
 
 /// How a conversation stands for one of its members, or for someone who is asked to join it.
@@ -907,8 +909,8 @@ pub fn leave_all(user_id: i64, now_ms: i64) -> Vec<Gone> needs { sql.Db } fails 
     let out: Vec<Gone> = []
     for m in sql"SELECT id, conversation_id, user_id, peer_id, role, from_n, until_n, wrote, unanswered, read_n, hides, left_it, gone_name FROM members INDEXED BY members_by_user WHERE user_id = $user_id".query_as<Member>()? {
         if m.peer_id > 0 || m.until_n > 0 { continue }
-        let (n, _) = go(m.conversation_id, m, user_id, "", now_ms)?
-        out.push(Gone { conversation: m.conversation_id, n })
+        let (n, asked) = go(m.conversation_id, m, user_id, "", now_ms)?
+        out.push(Gone { conversation: m.conversation_id, n, asked })
     }
     for i in sql"SELECT id, conversation_id, user_id, by_user_id, declined, created_at FROM invitations INDEXED BY invitations_by_user WHERE user_id = $user_id".query_as<Invitation>()? {
         if i.declined == 0 { out.push(Gone { conversation: i.conversation_id, n: 0 }) }
@@ -1247,9 +1249,11 @@ pub fn history(user_id: i64, id: i64, before: Option<i64>, after: Option<i64>, l
     let low: i64 = 1
     let high: i64 = 0
     for t in eye.times {
+        // Both numbers come from outside, and one more than the largest would stop the server.
+        if (after ?? 0) >= t.until_n || (forward && low <= high) { continue }
         let from = std.num.max(t.from_n, (after ?? 0) + 1)
         let until = std.num.min(t.until_n, (before ?? std.i64.MAX) - 1)
-        if from > until || (forward && low <= high) { continue }
+        if from > until { continue }
         low = from
         high = until
     }

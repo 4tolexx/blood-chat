@@ -800,6 +800,34 @@ const tests = {
     await b.deliver(id, "on we go"); assert.equal((await c.json()).event.n, 6);
     for (const x of [b, c]) x.sock.destroy();
   },
+  async "an invitation ends with its group"() {
+    // The only one in it leaves, or deletes their account. Nothing is left to join.
+    for (const end of [(a, id, ada) => a.change("remove", { conversation: id, user: ada.username }), (a, id, ada) => removeAccount(ada)]) {
+      const ada = await signUp(), ben = await signUp(), a = await openLive(ada.cookie), b = await openLive(ben.cookie), { id } = await a.change("create", { name: "Short" });
+      await a.change("add", { conversation: id, user: ben.username });
+      assert.equal((await b.json()).role, "invited");
+      await end(a, id, ada);
+      const gone = await b.json(); assert.deepEqual([gone.type, gone.id, gone.role, gone.name], ["conversation", id, "none", ""]);
+      b.say({ type: "answer", conversation: id, accept: true }); assert.equal((await b.json()).code, "no_such_conversation");
+      for (const x of [a, b]) x.sock.destroy();
+    }
+  },
+  async "numbers at the edge of what fits"() {
+    const ada = await signUp(), a = await openLive(ada.cookie), { conversation } = await a.deliver(ada.username, "a note");
+    const most = "9223372036854775807", edges = [most, "9223372036854775806", "-9223372036854775808", "-1", "0", "9007199254740991", "9223372036854775808", "1e30"];
+    for (const n of edges) for (const id of [conversation, n]) for (const ask of [
+      `"type":"sync","after":${n}`, `"type":"history","conversation":${id},"after":${n}`, `"type":"history","conversation":${id},"before":${n}`, `"type":"history","conversation":${id},"limit":${n}`,
+      `"type":"read","conversation":${id},"up_to":${n}`, `"type":"hide","conversation":${id},"n":${n}`, `"type":"answer","conversation":${id},"accept":true`,
+      `"type":"edit","client_id":"e","conversation":${id},"n":${n},"body":"x"`, `"type":"delete","client_id":"d","conversation":${id},"n":${n}`,
+      `"type":"send","client_id":"s","conversation":${id},"body":"x","quote":{"n":${n},"from":0,"to":${n}}}`.slice(0, -1), ...(id === n ? [`"type":"send","client_id":"t","conversation":${n},"body":"x"`] : []),
+    ]) {
+      a.send(frame(TEXT, `{${ask}}`));
+      let m; do m = await a.json(); while (m.type === "conversation");
+      assert.ok(["error", "history", "sync_done"].includes(m.type) || (m.type === "read" && n === "0"), `${ask}: ${JSON.stringify(m)}`);
+      assert.notEqual(m.code, "try_again", ask);
+    }
+    a.sock.destroy();
+  },
   async "the 51st person"() {
     const ada = await signUp(), a = await openLive(ada.cookie), { id } = await a.change("create", { name: "Many" }), names = Array.from({ length: 50 }, newName);
     const done = await Promise.all(names.map((n) => register(n))); for (const r of done) assert.equal(r.status, 201);

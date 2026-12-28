@@ -112,6 +112,14 @@ pub enum Reply {
     Error { code: str, @std.Json(omit_empty: true) client_id: str }
 }
 
+/// For someone who was asked to join a group that has ended since.
+pub fn forget(group: i64) -> Reply {
+    .Conversation {
+        id: group, kind: blood_chat.rules.GROUP, name: "", role: blood_chat.conversations.NONE, first: 0, last: 0, read: 0, hides: 0,
+        members: [], invited: [], invited_by: "", size: .None, unread: .None, newest: .None,
+    }
+}
+
 pub fn Reply.encode(r: Reply) -> str { std.json.encode(r) }
 
 /// A request that is safe to act on, or the error to answer with.
