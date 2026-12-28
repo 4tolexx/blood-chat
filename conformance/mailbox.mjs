@@ -7,6 +7,7 @@ export class Mailbox {
   mails = [];
   /** How many clients have connected. */
   visits = 0;
+  #open = 0;
   #held = false;
   #waiting = [];
   #listeners = [];
@@ -25,6 +26,9 @@ export class Mailbox {
   /** Goes on where it stopped. */
   release() { this.#held = false; for (const go of this.#waiting.splice(0)) go(); }
 
+  /** Once nobody is connected. */
+  async idle() { while (this.#open) await new Promise((r) => setTimeout(r, 5)); }
+
   close() { this.server.close(); }
 
   /** The first email to `to` whose subject has `subject` in it, once it is here. It is given out once. */
@@ -42,7 +46,8 @@ export class Mailbox {
   }
 
   #serve(socket) {
-    this.visits++;
+    this.visits++; this.#open++;
+    socket.on("close", () => this.#open--);
     let rest = "", login = null, from = "", to = "", data = null, chain = Promise.resolve();
     socket.on("error", () => {});
     const say = (line) => { chain = chain.then(async () => {

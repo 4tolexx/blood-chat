@@ -1589,9 +1589,10 @@ const emailTests = {
 };
 const stuckTest = {
   async "an email service that never answers holds up neither logins nor chat"() {
-    const { username, email, cookie } = await signUp(), c = await openLive(cookie), people = [];
+    const { username, email, cookie } = await signUp(), people = [];
     // Enough that no name gets more logins than it may.
-    for (let i = 0; i < 10; i++) people.push((await begin()).username);
+    for (let i = 0; i < 10; i++) people.push((await signUp()).username);
+    const c = await openLive(cookie);
     const median = (all) => all.sort((a, b) => a - b)[all.length >> 1];
     // In turns, because this computer changes its speed by itself.
     const times = { quiet: { login: [], ack: [] }, stuck: { login: [], ack: [] } };
@@ -1603,6 +1604,8 @@ const stuckTest = {
     };
     for (let round = 0; round < 3; round++) {
       await measure(times.quiet);
+      // The server sends one email after the other, and one that is under way would be stuck for 30 seconds.
+      await mailbox.idle();
       mailbox.hold();
       const visits = mailbox.visits;
       assert.equal((await post("/forgot", { username })).status, 204);
