@@ -7,7 +7,7 @@ set -eu
 from=${FROM:-/var/backups/blood-chat}
 
 newest=
-for file in "$from"/chat-*.db; do [ -f "$file" ] && newest=$file; done
+for file in "$from"/chat-????-??-??.db; do [ -f "$file" ] && newest=$file; done
 [ -n "$newest" ] || { echo "no copy in $from" >&2; exit 1; }
 
 folder=$(mktemp -d)
