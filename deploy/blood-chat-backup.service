@@ -1,5 +1,6 @@
 # A copy of the database, made while the server runs. blood-chat-backup.timer starts it every night.
-# It stays on the same machine, so it helps against a mistake but not when the machine is lost.
+# It stays on the same machine, so it helps against a mistake but not when the machine is lost. The newest three are
+# kept. With the one being made, the disk needs room for five times MAX_DATABASE_MB.
 # blood-chat-upload.service is for that, and starts after this one.
 [Unit]
 Description=Back up Blood chat
@@ -16,4 +17,4 @@ ExecStart=/bin/sh -euc '\
   sqlite3 "$FROM" ".timeout 10000" ".backup $TO/unfinished.db"; \
   test "$(sqlite3 "$TO/unfinished.db" "pragma integrity_check")" = ok; \
   mv "$TO/unfinished.db" "$new"; \
-  find "$TO" -name "chat-*.db" -mtime +13 -delete'
+  cd "$TO"; ls chat-????-??-??.db | head -n -3 | xargs -r rm --'
