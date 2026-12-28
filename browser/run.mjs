@@ -1465,6 +1465,7 @@ const chatChecks = [
     await a.until("the name", "document.activeElement.id === 'making-name'");
     await a.call("Input.insertText", { text: "Keys" }); await a.key("Tab");
     assert.equal(await a.eval("document.activeElement.value"), "dirk");
+    assert.notEqual(await a.eval("getComputedStyle(document.activeElement).outlineStyle"), "none", "nobody sees which box has the focus");
     for (const type of ["keyDown", "keyUp"]) await a.call("Input.dispatchKeyEvent", { type, key: " ", code: "Space", windowsVirtualKeyCode: 32, text: type === "keyDown" ? " " : undefined });
     await to("making-who"); await a.call("Input.insertText", { text: "ella" }); await a.enter();
     // Enter in this field adds the person, and doesn't make the group yet.

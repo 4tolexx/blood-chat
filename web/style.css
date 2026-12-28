@@ -202,6 +202,7 @@ details > div > button { justify-self: start; }
 #making label.pick { display: flex; align-items: center; gap: .8rem; margin: 0; padding: .4rem; border-radius: .9rem; font-weight: 400; cursor: pointer; overflow-wrap: anywhere; }
 .pick span:last-child { min-width: 0; }
 #making .pick input { flex: none; width: 1.5rem; height: 1.5rem; min-height: 0; margin: 0; accent-color: var(--ink); }
+#making .pick input:focus-visible { outline: 3px solid var(--ink); outline-offset: 2px; }
 .pick .face, :is(#group, #making-done) .face { --behind: var(--surface); width: 2.4rem; height: 2.4rem; font-size: 1rem; }
 @media (hover: hover) { .pick:hover { background: var(--field); } }
 .beside { display: flex; gap: .5rem; margin-bottom: 1.1rem; }
