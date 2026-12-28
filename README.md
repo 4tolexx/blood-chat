@@ -42,7 +42,7 @@ They are environment variables.
 | `GOOGLE_SECRET_FILE` | | A file with the client secret. Keep it readable by its owner only |
 | `SIGNUPS` | `on` | `off` takes no new accounts. Everyone who has one goes on as before, and the page says that it isn't open to new people |
 | `MAX_CONNECTIONS` | `10000` | Chat connections in all. Each needs a file descriptor, so `ulimit -n` has to be higher |
-| `MAX_DATABASE_MB` | `10000` | When the database is this large, new messages are refused and the log says so. Everything else goes on. Keep it well below the space on the disk |
+| `MAX_DATABASE_MB` | `10000` | When the database is this large, new messages are refused and the log says so. Everything else goes on. With the nightly backups below, the disk needs five times as much. `deploy/blood-chat.service` sets `2000`, for a disk of 25 GB |
 
 ## Putting it online
 
@@ -118,7 +118,7 @@ GOOGLE_PORT=83 GOOGLE_ID=... GOOGLE_SECRET_FILE=google-secret ./blood_chat   # i
 sqlite3 /var/lib/blood-chat/chat.db ".backup 'chat-backup.db'"
 ```
 
-`deploy/` has a timer that does this every night, checks the copy, and keeps two weeks of them in `/var/backups/blood-chat`:
+`deploy/` has a timer that does this every night, checks the copy, and keeps the newest three in `/var/backups/blood-chat`:
 
 ```sh
 sudo apt install sqlite3
@@ -172,12 +172,13 @@ To open one, download it from the bucket and run `age -d -i backup-key.txt -o ch
 **When it is down.** A machine that is down can't say so. So it reports every five minutes to a service elsewhere, which sends you an email when the reports stop, or when one says that the page doesn't answer, or that the database or the disk is 80 % full. This is for [Healthchecks.io](https://healthchecks.io), which is free for this, or a copy of it that you run:
 
 1. Make a check there with a period of 5 minutes and a grace time of 10, and copy its ping URL.
-2. Write `/etc/blood-chat/health`, with `chmod 600`. Add `MAX_DATABASE_MB` if the server has another one than 10000:
+2. Write `/etc/blood-chat/health`, with `chmod 600`. `MAX_DATABASE_MB` is the one from `blood-chat.service`:
 
 ```sh
 PING_URL=https://hc-ping.com/...
 SITE=https://chat.example.com
 DATABASE=/var/lib/private/blood-chat/chat.db
+MAX_DATABASE_MB=2000
 ```
 
 3. Install the report, and see it arrive:
@@ -222,11 +223,11 @@ A build for other people needs a public address: `./gradlew :app:assembleRelease
 | What | Limit |
 |---|---|
 | Message | 4 KiB |
-| Everything one person has sent | 100 MB, about 300,000 short messages |
+| Everything one person has sent | 100 MB, about 170,000 short messages |
 | Messages to someone who never answered, edits included | 5 |
 | People in a group, invited ones included | 50 |
 | Groups you can invite someone to who never wrote to you | 5 |
-| The whole database | 10 GB: see `MAX_DATABASE_MB` |
+| The whole database | 10 GB, or 2 GB with the files in `deploy/`: see `MAX_DATABASE_MB` |
 | Connections of one person | 20. Opening them: 120 at once, then one a second |
 | Frames from one connection, pieces of messages included | 500 at once, then 20 a second. More are read later, not lost |
 | Guesses at one name's password or recovery key | 5 a minute from one address. At the password also 30 from all, but a browser that was logged in as that person before has its own 5 |

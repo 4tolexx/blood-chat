@@ -441,6 +441,42 @@ test "deleting takes the text from everyone and gives its space back, and works 
     }
 }
 
+test "nothing takes more room than it counts for" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let _ = does([to(1, "a", "ben", "hi"), to(2, "a", "ada", "yes?")])?
+        // Names as long as they may be, and in order, which leaves the pages of an index half empty.
+        let long = "x".repeat(57)
+        let sends: Vec<Order> = []
+        let removals: Vec<Order> = []
+        let hidden: Vec<Order> = []
+        for i in 0..2000i64 {
+            let name = 10_000 + i
+            sends.push(to(1, "$name-a$long", "ben", "hi"))
+            removals.push(deletes(1, "$name-d$long", i + 3))
+            hidden.push(hides(2, i + 3))
+        }
+        let (empty, before) = (size()?, space_of(1)?)
+        assert stored(does(sends)?) == 2000
+        let _ = does(removals)?
+        let grown = size()?
+        // Deleting costs nothing any more when it is done, so sending has to pay for it.
+        assert grown - empty <= space_of(1)? - before + 2000 * 2
+        let theirs = space_of(2)?
+        assert places(does(hidden)?).len() == 2000
+        assert size()? - grown <= space_of(2)? - theirs
+    }
+}
+
+test "someone without room can still hide a message, and it counts once" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let _ = does([to(1, "a", "ben", "hi")])?
+        assert places(turn(1, [hides(2, 1), hides(2, 1)], [], Room { person: 0, database: 1 })?.done) == ["hidden 1001/1", "hidden 1001/1*"]
+        assert space_of(2)? == HIDE_COST
+    }
+}
+
 test "nobody changes what someone else wrote, or what isn't a message" {
     provide { sql.sqlite.Memory, std.sys.Clock.Test } {
         three_people()?

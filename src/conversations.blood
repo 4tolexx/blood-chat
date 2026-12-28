@@ -37,8 +37,11 @@ pub const NO_REPLY_YET: str = "no_reply_yet"
 pub const STORAGE_FULL: str = "storage_full"
 pub const SERVER_FULL: str = "server_full"
 
-/// What a stored event counts for beyond its text: its row and its index entries, roughly.
-priv const EVENT_COST: i64 = 200
+/// What a stored event counts for beyond its text: at most what its row and its index entries take, and those of the
+/// event that deletes it, because deleting has to work without any room left.
+priv const EVENT_COST: i64 = 550
+/// What hiding a message counts for: a row and its index entry.
+priv const HIDE_COST: i64 = 50
 /// What someone may write to a person who has never written to them.
 priv const MAX_UNANSWERED: i64 = 5
 priv const ANSWERED: i64 = -1
@@ -642,6 +645,7 @@ priv fn save_deletion(o: Order, id: i64, n: i64, now_ms: i64, known: Map<i64, Ci
     }
 }
 
+/// Works without any room left, as deleting does, but it counts.
 priv fn hide(user_id: i64, id: i64, n: i64) -> Done needs { sql.Db } fails { sql.Error } {
     if blood_chat.store.has_left(blood_chat.store.username(user_id)?) { return refuse(NO_SUCH_USER) }
     let .Some(m) = member(id, user_id)? else { return refuse(NO_SUCH_CONVERSATION) }
@@ -652,6 +656,7 @@ priv fn hide(user_id: i64, id: i64, n: i64) -> Done needs { sql.Db } fails { sql
         let row = m.id
         let _ = sql"INSERT INTO hidden(user_id, conversation_id, n) VALUES($user_id, $id, $n)".exec()?
         let _ = sql"UPDATE members SET hides = hides + 1 WHERE id = $row".exec()?
+        charge(user_id, space_used(user_id)?, HIDE_COST)?
     }
     .Hidden { conversation: id, n, fresh }
 }

@@ -320,7 +320,7 @@ An `error` never closes the connection. `client_id` is present when the error is
 
 - **Silence.** The server sends a WebSocket ping after 30 seconds without a word, and drops the connection after 60. WebSocket libraries answer pings by themselves. Most of them don't show pings to the client, so a client that has heard nothing for a minute should send a `ping`. The answer is a `pong`.
 - **Speed.** One connection may send 500 frames at once and 20 a second in the long run. Each piece of a message is a frame. The server reads anything beyond that later. Nothing is lost, but answers take longer.
-- **Storage.** The messages one person has sent may take 100 MB, each counted as its text and 200 bytes more. An edit counts 200 bytes too, and so does what you change in a group. After that you get `storage_full`. Deleting, leaving and removing someone always work. A resend of a stored message still gets its `ack`.
+- **Storage.** The messages one person has sent may take 100 MB, each counted as its text and 550 bytes more, which is the most it takes with its own deletion. An edit counts 550 bytes too, and so does what you change in a group. Hiding a message counts 50, and works without any room left. After that you get `storage_full`. Deleting, leaving and removing someone always work. A resend of a stored message still gets its `ack`.
 - **Connections.** One person may have 20 at a time. More are closed with 1013. One person may also open 120 at once and then one a second. Beyond that the upgrade gets a 429.
 
 ### Closing

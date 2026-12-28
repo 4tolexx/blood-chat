@@ -422,7 +422,7 @@ test "conversations from before are carried over whole" {
         let next = write(["1>ben hi", "2>cy more", "3>ada 6"], "new")?
         assert place(next[0]) == "4" && place(next[1]) == "2" && place(next[2]) == "no_reply_yet"
         assert place(write(["1>ben hi"])?[0]) == "1 again"
-        assert sql.scalar<i64>("SELECT bytes FROM space WHERE user_id = 1", [])? == 77 + 200 + 2
+        assert sql.scalar<i64>("SELECT bytes FROM space WHERE user_id = 1", [])? == 77 + 550 + 2
         assert sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE name IN ('messages', 'talks', 'numbered')", [])? == 0
         // The one who had left is looked through again, and Ada still has their message.
         while clear_leftovers(9)? {}

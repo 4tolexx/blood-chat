@@ -14,7 +14,7 @@ namespace blood_chat.chat
 priv const PAGE_ROWS: i64 = 100
 /// A page ends early once this many bytes are ready, so one fits in a connection's send buffer.
 priv const PAGE_BYTES: u64 = 65_536
-/// What one person's messages may take in the database: about 300,000 short ones.
+/// What one person's messages may take in the database: about 170,000 short ones.
 priv const MAX_STORED: i64 = 100_000_000
 /// Conversations whose people are remembered.
 priv const MAX_ROOMS: u64 = 10_000
