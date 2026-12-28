@@ -1,13 +1,15 @@
 # Blood chat
 
-A person-to-person chat server and its web page, written in [Blood](https://github.com/anomalyco/blood), and an Android app. The server is one program with one SQLite file and needs no other services.
+A chat server for two people or a group, and its web page, written in [Blood](https://github.com/anomalyco/blood). There is also an Android app, which waits for an update. The server is one program with one SQLite file and needs no other services.
 
 - Accounts, one-to-one messages and saved history
+- Groups of up to 50 people. A stranger can only invite you, not add you
+- Answering a message or a part of it, editing and deleting. Deleting is for everyone, or only for your own view
 - The password never leaves the browser or the phone. A recovery key or a link by email replaces a forgotten one
 - With an email service, everyone confirms an email address before they can chat
 - Logging in with Google, if you set it up
 - Messages arrive once and in order, also after a lost connection or a crash of the server
-- Online, writing and read, shared only between people who have both written to each other
+- Online, shared only between people who have both written to each other. Writing and read, between them and within a group
 - Several devices for one person
 
 **Do not use it for sensitive conversations.** Blood is pre-alpha software and its cryptography has not been audited. Messages are not end-to-end encrypted: whoever runs the server can read them.
@@ -190,11 +192,13 @@ sudo systemctl start blood-chat-health.service
 
 The page is asked for from the machine itself, so a firewall that shuts everyone else out isn't noticed.
 
-**Updates.** Replace the program and `web/`, then restart. The database is brought up to date at startup. There is no way back to an older version except a backup. A database with accounts from before 24 December 2026 can't be brought up to date, because the server never had what the new accounts need. The server refuses to start with one and leaves it as it was.
+**Updates.** Replace the program and `web/`, then restart. The database is brought up to date at startup. There is no way back to an older version except a backup, so make one first. A database with accounts from before 24 December 2026 can't be brought up to date, because the server never had what the new accounts need. The server refuses to start with one and leaves it as it was.
 
 ## The Android app
 
-It does nearly everything the page does, on Android 12 and later. Logging in with Google is missing. Messages stay on the phone and can be read without a connection, and what is written without one is sent later. There are no notifications yet: messages arrive when the app is opened. It is tested in emulators only, not on a real phone.
+**It doesn't work with this version of the server.** The app speaks version 1 of the protocol and the server version 2, since groups came. It gets its update after encryption. To try it, build the server and the app from commit `3e357cf`.
+
+There it does nearly everything the page did, on Android 12 and later. Logging in with Google is missing. Messages stay on the phone and can be read without a connection, and what is written without one is sent later. There are no notifications yet: messages arrive when the app is opened. It is tested in emulators only, not on a real phone.
 
 You need Java 17 or later, Rust with the targets `aarch64-linux-android`, `armv7-linux-androideabi` and `x86_64-linux-android`, and the Android SDK in `~/Android/Sdk` or where `ANDROID_HOME` says, with these packages:
 
@@ -219,7 +223,9 @@ A build for other people needs a public address: `./gradlew :app:assembleRelease
 |---|---|
 | Message | 4 KiB |
 | Everything one person has sent | 100 MB, about 300,000 short messages |
-| Messages to someone who never answered | 5 |
+| Messages to someone who never answered, edits included | 5 |
+| People in a group, invited ones included | 50 |
+| Groups you can invite someone to who never wrote to you | 5 |
 | The whole database | 10 GB: see `MAX_DATABASE_MB` |
 | Connections of one person | 20. Opening them: 120 at once, then one a second |
 | Frames from one connection, pieces of messages included | 500 at once, then 20 a second. More are read later, not lost |
@@ -250,13 +256,16 @@ Only the hub thread touches live connections, so nothing needs a lock. It collec
 | `PROTOCOL.md` | The contract between server and client. Start here to write another client |
 | `src/hub.blood` | Who gets what. Pure functions, no sockets and no database |
 | `src/hub_loop.blood`, `src/ws_conn.blood` | Connections. They know nothing about chat, and suit other programs |
-| `src/store.blood` | Every SQL statement, and the migrations |
+| `src/conversations.blood` | Conversations, members, events and invitations, with all their SQL |
+| `src/rules.blood` | What a group is, and who may do what in it. Pure functions |
+| `src/store.blood` | The migrations, and the SQL for accounts |
 | `src/web.blood`, `src/auth.blood` | HTTP, accounts, limits |
 | `src/mail.blood`, `src/smtp.blood` | What emails say and when they go out; how they are sent. The second knows nothing about chat |
 | `src/openid.blood`, `src/visits.blood`, `src/outside.blood` | Logging in with Google: what is asked and believed; who is on the way there and back; the thread that makes the calls. The first and the last know nothing about chat |
 | `src/main.blood` | Settings and startup |
 | `web/app.js` | Where the page starts: who is logged in, and how people get in |
 | `web/chat.js`, `web/talk.js` | The connection and its state; the conversations drawn from it |
+| `web/message.js`, `web/group.js` | Answering, editing and deleting; making a group, its window, invitations |
 | `web/settings.js`, `web/recovery-key.js` | The windows for the account and for a new recovery key |
 | `web/look.js`, `web/words.js` | What the parts of the page draw with; what they say when something goes wrong |
 | `web/front.js`, `web/front.css` | The front page, which visitors can try without a server or an account |
@@ -276,15 +285,15 @@ Only the hub thread touches live connections, so nothing needs a lock. It collec
 There are six kinds:
 
 - **Unit tests** in `src/*_tests.blood`: `blood test`.
-- **Models** in `src/*_model_tests.blood`. They describe the rules for delivery and for status, try every order of events in a small setup, and check that the real hub does the same.
+- **Models** in `src/*_model_tests.blood`. They describe the rules for delivery and for status, try every order of events in a small setup, and check that the real hub does the same. For groups, they take random walks through people coming and going.
 - **`conformance/run.mjs`** talks to a running server and knows only `PROTOCOL.md`, so it can test a server in any language. `conformance/mailbox.mjs` stands in for the email service and `conformance/google.mjs` for Google. No test ever uses the real ones.
 - **`conformance/autobahn/run.mjs`** runs the Autobahn test suite against the server's WebSocket code, in 20 seconds. It isn't part of `check.sh`, because it needs Docker and an image of 1 GB: `docker pull crossbario/autobahn-testsuite`.
 - **`client-crypto/test.mjs`** checks `web/keys.js` against a second implementation. With the same Rust version, `client-crypto/build.sh --check` also makes sure that `web/argon2id.wasm` is what its source builds.
-- **`browser/run.mjs`** drives the page in Chrome: the front page as a visitor, the chat with two people, and everything about email and Google.
+- **`browser/run.mjs`** drives the page in Chrome: the front page as a visitor, the chat between two people and in groups, and everything about email and Google.
 
-`bench/load.mjs` measures a running server.
+`bench/load.mjs` measures a running server, with people in pairs or, with the word `groups`, in groups of 50.
 
-The Android app has a check of its own, so that work on the server needs no Android tools:
+The Android app has a check of its own, so that work on the server needs no Android tools. It fails with this version of the server: see "The Android app".
 
 ```sh
 android/check.sh      # on Android 17 and 12 side by side; android/check.sh 31 on Android 12 only
@@ -302,10 +311,9 @@ To add a kind of message: add it to `PROTOCOL.md`, then to the enums in `src/pro
 
 In this order, and without dates:
 
-1. Groups, and deleting and editing messages
-2. End-to-end encryption, so that whoever runs the server can no longer read messages. Until then, this isn't meant for real use
-3. Notifications, on the page and on Android
-4. Sending files
+1. End-to-end encryption, so that whoever runs the server can no longer read messages. Until then, this isn't meant for real use
+2. Notifications, on the page and on Android
+3. Sending files
 
 Ideas that aren't planned in detail yet: voice and video calls between two people, and profiles with a display name and a picture.
 
