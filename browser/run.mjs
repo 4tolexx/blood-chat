@@ -1285,6 +1285,8 @@ const chatChecks = [
     await b.tells("gala made you an admin");
     await b.until("the buttons of an admin", "document.getElementById('group-add').checkVisibility()");
     await a.click("#group-rename summary");
+    // The field gets the name of today and the focus a moment after it opens.
+    await a.until("the field", "document.activeElement.id === 'group-name' && document.activeElement.value === 'Trip to Róma'");
     await a.eval("document.getElementById('group-name').select()"); await a.call("Input.insertText", { text: "Róma" }); await a.enter();
     await b.tells("gala changed the name to “\u2068Róma\u2069”");
     await b.until("the new name", "document.getElementById('peer').innerText === 'Róma' && document.getElementById('group-title').innerText === 'Róma'");
