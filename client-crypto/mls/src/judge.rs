@@ -27,7 +27,7 @@ pub enum Refusal {
     Notice,
     /// Whoever is new has the new key state as `since`, and nobody else's changes.
     Since,
-    /// Someone who comes in without an admin was asked, with the same identity.
+    /// Someone who comes in without an admin was asked, with the same identity, and has come in with a device already.
     WasAsked,
     /// Joining from outside adds one device, that is on the list it brings, and changes nothing else.
     Enter,
@@ -175,6 +175,8 @@ impl Judge {
         let was_in = before.roster.person(&leaf.name).is_some() && before.leaves.iter().any(|x| x.name == leaf.name && x.key == leaf.key);
         self.check(Check::Rejoin, was_in && after.roster == before.roster && only_this(&leaf, before, after) && notices.is_empty())?;
         self.proof(after, lists)?;
+        // Everyone keeps the lists that come along. A second one of the same version would shut the group for good.
+        self.check(Check::Exact, lists.values().all(|l| l.keys() == keys(after, &l.name)))?;
         Ok(vec![Happened::Devices { who: leaf.name }])
     }
 
@@ -217,14 +219,15 @@ impl Judge {
             happened.push(Happened::Removed { by: by.into(), who });
         }
 
-        // Who comes.
+        // Who comes. A device of theirs that is in already says that they want to.
+        let half_in = |name: &str| before.leaves.iter().any(|x| x.name == name);
         for p in is.people.iter().filter(|p| was.person(&p.name).is_none()) {
             let who = p.name.clone();
             let asked = was.asked(&who);
-            let as_asked = asked.is_some_and(|a| a.identity == p.identity);
-            if asked.is_none() { may(true)? } else { self.check(Check::WasAsked, admin || as_asked)? }
+            let accepted = asked.is_some_and(|a| a.identity == p.identity) && half_in(&who);
+            if asked.is_none() { may(true)? } else { self.check(Check::WasAsked, admin || accepted)? }
             self.check(Check::Since, p.since == after.epoch)?;
-            happened.push(if as_asked { Happened::Joined { who } } else { Happened::Added { by: by.into(), who } });
+            happened.push(if accepted { Happened::Joined { who } } else { Happened::Added { by: by.into(), who } });
         }
 
         // Who stays, and with which devices.
@@ -251,7 +254,6 @@ impl Judge {
         self.check(Check::Exact, after.leaves.iter().all(|x| is.person(&x.name).is_some()))?;
         // Whoever is half in gets their place, or an admin takes the invitation back. Otherwise any member
         // could put them out again and again.
-        let half_in = |name: &str| before.leaves.iter().any(|x| x.name == name);
         self.check(Check::Exact, !is.asked.iter().any(|a| was.asked.contains(a) && half_in(&a.name)))?;
         let places: BTreeMap<_, _> = before.leaves.iter().map(|x| (x.key, x)).collect();
         self.check(Check::Exact, after.leaves.iter().all(|x| places.get(&x.key).is_none_or(|old| *old == x)))?;

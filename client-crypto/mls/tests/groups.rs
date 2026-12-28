@@ -5,7 +5,7 @@ use crate::attacks::{attacks, good, identity, key, list, secret, signed, Case, D
 use crate::device::*;
 use crate::judge::{By, Happened, Leaf, Refusal};
 use crate::lists::*;
-use crate::roster::{Kind, Roster};
+use crate::roster::{Kind, Person, Roster};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 pub(crate) fn account(name: &str) -> [u8; 32] {
@@ -181,8 +181,9 @@ fn an_invitation_ends_in_one_way_only() {
     // It is taken back while she is half in.
     let e = d1.on(|d| d.enter(&t.info, &list)).unwrap(); d1.on(|d| d.settle(&g, true)).unwrap();
     for x in &mut t.tabs { x.on(|d| d.take_in(&g, &e.commit)).unwrap(); }
-    let (_, said) = t.act(0, Act::Unask("dee".into()), &[], &[], &[]); assert_eq!(said, [Happened::Unasked { by: "ada".into(), who: "dee".into() }]);
+    let (back, said) = t.act(0, Act::Unask("dee".into()), &[], &[], &[]); assert_eq!(said, [Happened::Unasked { by: "ada".into(), who: "dee".into() }]);
     let m = t.tabs[0].says(&g, "without dee"); assert!(d1.hears(&g, &m).is_err()); for x in &mut t.tabs[1..] { x.hears(&g, &m).unwrap(); }
+    d1.on(|d| d.take_in(&g, &back.commit)).unwrap(); assert!(d1.hears(&g, &m).is_err());
     // She is on her way in when ada adds her. The welcome counts, and nothing is left of the other way.
     t.act(0, Act::Ask("dee".into()), std::slice::from_ref(&list), &[], &[]);
     d1.on(|d| d.enter(&t.info, &list)).unwrap();
@@ -280,11 +281,11 @@ fn an_old_welcome_does_not_set_a_device_back() {
     t.act(0, Act::Rename("Us".into()), &[], &[], &[]);
     assert!(t.tabs[6].on(|d| d.join(&old)).is_err());
     assert_eq!(t.tabs[6].d.view(&g).unwrap().epoch, 3); t.talk();
-    // Removed and added again, it does come in with a new one.
-    t.act(0, Act::Remove("eve".into()), &[], &[], &[]); let mut eves = t.tabs.split_off(6);
+    // Removed and added again, it does come in with a new one, once it has seen that it was removed.
+    let mut eves = t.tabs.split_off(6); let (removed, _) = t.act(0, Act::Remove("eve".into()), &[], &[], &[]);
     let list = listed(1, &[&eves[0], &eves[1]]);
     let (c, _) = t.act(0, Act::Add("eve".into()), &[list], &packages, &[]);
-    for x in &mut eves { assert!(x.on(|d| d.join(&old)).is_err()); x.on(|d| d.join(c.welcome.as_ref().unwrap())).unwrap(); }
+    for x in &mut eves { assert!(x.on(|d| d.join(c.welcome.as_ref().unwrap())).is_err()); x.on(|d| d.take_in(&g, &removed.commit)).unwrap(); assert!(x.on(|d| d.join(&old)).is_err()); x.on(|d| d.join(c.welcome.as_ref().unwrap())).unwrap(); }
     t.tabs.extend(eves); t.talk();
 }
 
@@ -534,4 +535,93 @@ fn whoever_joins_checks_too() {
     let mut tabs: Vec<Tab> = case.before.leaves.iter().map(device).collect(); let (first, rest) = tabs.split_first_mut().unwrap(); let packages: Vec<_> = rest.iter_mut().map(|t| t.last()).collect();
     let made = first.d.found(GROUP, &roster, NOW - 1, &packages, &lists);
     assert_eq!(refused(rest[1].on(|d| d.join(made.welcome.as_ref().unwrap()))), Refusal::Owner);
+}
+
+// A server that has an account of its own, and what it can put in place of the real thing.
+
+fn person(name: &str) -> Person { Person { name: name.into(), identity: Identity::from_account_key(&account(name)).public(), list_version: 1, admin: false, since: 1 } }
+
+/// It knows the id of the group and has everyone's key packages, so it can make a second group with that id.
+#[test]
+fn another_group_under_the_same_id_does_not_take_the_place_of_the_real_one() {
+    let mut t = three(); let g = t.group.clone(); let (mut e1, mut e2) = (Tab::new("eve", false), Tab::new("eve", true));
+    let mut roster = t.tabs[0].d.view(&g).unwrap().roster; roster.people.push(person("eve"));
+    let mut lists = t.lists.clone(); lists.push(listed(1, &[&e1, &e2]));
+    let packages: Vec<_> = t.tabs.iter_mut().map(|x| x.last()).chain([e2.last()]).collect();
+    let forged = e1.d.found(&g, &roster, 50, &packages, &lists);
+    for x in &mut t.tabs { assert!(x.on(|d| d.join(forged.welcome.as_ref().unwrap())).is_err(), "{} moves over without a word", x.name) }
+    for x in &mut t.tabs { assert!(x.on(|d| d.rejoin(&forged.info)).is_err()) }
+    assert_eq!(t.tabs[2].d.view(&g).unwrap().roster.people.len(), 3);
+    let m = t.tabs[2].says(&g, "for the family only"); assert!(e1.hears(&g, &m).is_err());
+    for i in [0, 1, 3, 4, 5] { t.tabs[i].hears(&g, &m).unwrap(); }
+    t.talk();
+}
+
+/// Cyd works together with the server. After she was removed it hands out what is from before that.
+#[test]
+fn nobody_goes_back_to_a_group_from_before() {
+    let mut t = three(); let g = t.group.clone(); let old = t.info.clone();
+    let (mut e1, mut e2) = (Tab::new("eve", false), Tab::new("eve", true)); let list = listed(1, &[&e1, &e2]); let packages = [e1.last(), e2.last()];
+    let (c, _) = t.act(0, Act::Add("eve".into()), std::slice::from_ref(&list), &packages, &[]); let (welcome, with_cyd) = (c.welcome.unwrap(), c.info);
+    for x in [&mut e1, &mut e2] { x.on(|d| d.join(&welcome)).unwrap(); } t.tabs.extend([e1, e2]);
+    t.act(0, Act::Remove("cyd".into()), &[], &[], &[]); t.tabs.drain(4..6);
+    assert!(t.tabs[2].on(|d| d.rejoin(&old)).is_err(), "ben is still in");
+    // Also for someone who has forgotten the group, because they left or because something in it was damaged.
+    t.tabs[4].on(|d| d.leave(&g)); assert!(t.tabs[4].d.view(&g).is_err());
+    assert!(t.tabs[4].on(|d| d.join(&welcome)).is_err());
+    assert!(t.tabs[4].on(|d| d.rejoin(&with_cyd)).is_err());
+    let r = t.tabs[4].on(|d| d.rejoin(&t.info)).unwrap(); t.tabs[4].on(|d| d.settle(&g, true)).unwrap();
+    for i in [0, 1, 2, 3, 5] { t.tabs[i].on(|d| d.take_in(&g, &r.commit)).unwrap(); }
+    t.info = r.info; t.talk();
+    // Whoever is asked again comes in by the newest information only.
+    t.act(0, Act::Remove("eve".into()), &[], &[], &[]); let mut eves = t.tabs.split_off(4);
+    let (asked, _) = t.act(0, Act::Ask("eve".into()), std::slice::from_ref(&list), &[], &[]);
+    t.act(0, Act::Even, &[], &[], &[]);
+    for x in &mut eves { x.on(|d| d.leave(&g)); assert!(x.on(|d| d.join(&welcome)).is_err()); }
+    eves[0].on(|d| d.enter(&asked.info, &list)).unwrap();
+}
+
+/// The server hands ada a list with her browser and a device of its own, signed by an identity that it made up.
+#[test]
+fn a_conversation_begins_with_ones_own_identity() {
+    let (mut a, mut b, mut b2) = (Tab::new("ada", false), Tab::new("ben", false), Tab::new("ben", true));
+    let mut spy = Tab::of("ada", Device::make("ada", &account("server"), true).unwrap());
+    let list = spy.d.list(1, [&a, &spy].map(|t| Entry { key: t.d.key(), sleeping: t.d.sleeping(), made_at: 5 }).to_vec());
+    let (lists, packages) = ([list, listed(1, &[&b, &b2])], [spy.d.packages(0).unwrap().last, b.last(), b2.last()]);
+    assert_eq!(refused(a.on(|d| d.create(Kind::Group, "Family", &lists, &packages))), Refusal::Owner);
+    assert_eq!(refused(a.on(|d| d.create(Kind::Pair, "", &lists[..1], &packages[..1]))), Refusal::Owner);
+}
+
+/// Everyone would keep the second list, and from then on nobody's change would pass.
+#[test]
+fn a_rejoin_with_a_second_list_of_the_same_version_is_refused() {
+    let mut t = three(); let g = t.group.clone();
+    let other = Tab::new("ben", false); let second = listed(1, &[&t.tabs[2], &other, &t.tabs[3]]);
+    let c = t.tabs[2].d.forge_from_outside(&t.info, &Proof { lists: vec![second], notices: vec![] }).unwrap();
+    for i in [0, 1, 3, 4, 5] { assert_eq!(refused(t.tabs[i].on(|d| d.take_in(&g, &c))), Refusal::Exact) }
+    t.act(4, Act::Even, &[], &[], &[]); t.talk();
+}
+
+#[test]
+fn a_member_does_not_say_yes_for_somebody_else() {
+    let mut t = three(); let g = t.group.clone();
+    let (mut d1, mut d2) = (Tab::new("dee", false), Tab::new("dee", true)); let list = listed(1, &[&d1, &d2]); let packages = [d1.last(), d2.last()];
+    t.act(0, Act::Ask("dee".into()), std::slice::from_ref(&list), &[], &[]);
+    assert_eq!(refused(t.tabs[2].on(|d| d.change(&g, &Act::Admit("dee".into()), std::slice::from_ref(&list), &packages, &[]))), Refusal::WasAsked);
+    // An admin may, and then it says who it was.
+    let (_, said) = t.act(0, Act::Admit("dee".into()), &[list], &packages, &[]); assert_eq!(said, [Happened::Added { by: "ada".into(), who: "dee".into() }]);
+}
+
+/// The length of the id has one byte where the state is saved. A longer one would end up in another group.
+#[test]
+fn a_group_with_an_id_of_another_length_is_refused() {
+    let mut t = three(); let (mut e, mut e2) = (Tab::new("eve", false), Tab::new("eve", true));
+    let lists = [listed(1, &[&e, &e2]), t.lists[1].clone()]; let packages = [e2.last(), t.tabs[2].last(), t.tabs[3].last()];
+    let roster = Roster { kind: Kind::Pair, name: "".into(), people: vec![person("eve"), person("ben")], asked: vec![], admins_only: false };
+    for id in [[&t.group[..], &[7; 256]].concat(), t.group[..15].to_vec(), vec![]] {
+        let made = e.d.found(&id, &roster, 1, &packages, &lists); let before = t.tabs[2].saved.clone();
+        assert!(t.tabs[2].on(|d| d.join(made.welcome.as_ref().unwrap())).is_err());
+        assert!(t.tabs[2].on(|d| d.rejoin(&made.info)).is_err());
+        assert_eq!(t.tabs[2].saved, before);
+    }
 }

@@ -24,10 +24,13 @@ const LISTS: u16 = 0xF0B2;
 /// The signed lists decide which devices count, not a clock that may be wrong.
 const ANY_TIME: LeafNodeLifetimePolicy = LeafNodeLifetimePolicy::Skip;
 const PADDING: usize = 128;
+/// Bytes in the id of a group.
+const ID: usize = 16;
 const MY_KEYS: &[u8] = b"blood-chat device";
 const MY_LISTS: &[u8] = b"blood-chat lists";
 /// The lists once the own change that waits is taken in.
 const NEXT_LISTS: &[u8] = b"blood-chat next lists";
+const LAST_EPOCH: &[u8] = b"blood-chat last epoch";
 
 #[derive(Debug)]
 pub enum Trouble {
@@ -198,11 +201,12 @@ impl Device {
         for (i, l) in lists.iter().enumerate() {
             let l = l.open()?;
             if (i == 0) != (l.name == self.name) { return Err(Trouble::Missing("own list")) }
+            if i == 0 && l.identity != self.identity.public() { return Err(Refusal::Owner.into()) }
             people.push(Person { name: l.name, identity: l.identity, list_version: l.version, admin: i == 0 && kind == Kind::Group, since: 1 });
         }
         let roster = Roster { kind, name: name.into(), people, asked: vec![], admins_only: false };
         let p = provider(&Entries::new());
-        let id: [u8; 16] = p.rand().random_array().map_err(unusable)?;
+        let id: [u8; ID] = p.rand().random_array().map_err(unusable)?;
         let mut live = self.start(p, &id, &roster)?;
         let wanted = lists.iter().map(|l| Ok(l.open()?.keys())).collect::<Result<Vec<_>>>()?.concat_without(self.key());
         let add = pick(&live.p, packages, &wanted)?;
@@ -350,7 +354,25 @@ impl Device {
         self.within(group, |_, live| if won { live.win() } else { live.drop_next() })
     }
 
-    /// Comes back into a group whose state this device has lost.
+    /// Whether a group from outside may get a place here. Anyone can make a second group with the id of
+    /// a real one, or hand out what is from before somebody was removed. So nothing takes the place of a
+    /// group that this device is still in, and nobody goes back to a key state from before.
+    fn may_begin(&self, group: &[u8], epoch: u64) -> Result<()> {
+        if group.len() != ID { return Err(unusable("not an id of a group")) }
+        if let Some(have) = self.state.part(&Part::Group(group.into())) {
+            let g = Live::load(group, have)?.g;
+            if g.is_active() { return Err(unusable("still in this group")) }
+            if epoch <= g.epoch().as_u64() { return Err(unusable("an old key state")) }
+        }
+        if self.last_epoch(group).is_some_and(|last| epoch <= last) { return Err(unusable("an old key state")) }
+        Ok(())
+    }
+    fn last_epoch(&self, group: &[u8]) -> Option<u64> {
+        let bytes = self.state.part(&Part::Left(group.into()))?.get(LAST_EPOCH)?;
+        Some(u64::from_be_bytes(bytes[..].try_into().ok()?))
+    }
+
+    /// Comes back into a group whose state this device has lost. If something of it is still here, `leave` comes first.
     pub fn rejoin(&mut self, info: &[u8]) -> Result<Change> { self.from_outside(info, None) }
     /// Joins a group whose admin asked. A change with `Act::Even` has to follow, before one can write.
     pub fn enter(&mut self, info: &[u8], list: &SignedList) -> Result<Change> { self.from_outside(info, Some(list)) }
@@ -359,6 +381,7 @@ impl Device {
         let proof = Proof { lists: list.into_iter().cloned().collect(), notices: vec![] };
         let (live, mut change) = self.build_from_outside(info, &proof)?;
         let after = side(&live.g)?;
+        self.may_begin(&live.id, after.epoch)?;
         let mine = self.identity.public();
         if list.is_some() {
             if after.roster.asked(&self.name).is_none_or(|a| a.identity != mine) { return Err(Refusal::WasAsked.into()) }
@@ -394,7 +417,8 @@ impl Device {
         Ok((live, change))
     }
 
-    /// Joins with the welcome of a change that added this device.
+    /// Joins with the welcome of a change that added this device. If it was in the group before, it has to
+    /// take in the change that put it out first.
     pub fn join(&mut self, welcome: &[u8]) -> Result<Joined> {
         let mine = self.state.part(&Part::Me).ok_or(Trouble::Missing("device"))?.clone();
         let p = provider(&mine);
@@ -409,9 +433,7 @@ impl Device {
         live.keep_lists(MY_LISTS, &lists);
         // The last key package opens its welcomes again and again. An old one would set the device back, and
         // it would use the same keys twice.
-        if let Some(have) = self.state.part(&Part::Group(live.id.clone())) {
-            if side(&Live::load(&live.id, have)?.g)?.epoch >= now.epoch { return Err(unusable("an old welcome")) }
-        }
+        self.may_begin(&live.id, now.epoch)?;
         // The library keeps the device's keys and the group's together. A used key package is gone.
         let (me, group) = live.entries().into_iter().partition(|(k, _)| mine.contains_key(k));
         self.state.keep(&Part::Me, &me);
@@ -470,10 +492,15 @@ impl Device {
         let since = now.roster.person(&self.name).ok_or(Trouble::Missing("person"))?.since;
         Ok(sign_leaving(&self.identity, &Notice { group: now.group, name: self.name.clone(), since }))
     }
-    /// Forgets a group and its keys.
+    /// Forgets a group and its keys, but not which key state was the last.
     pub fn leave(&mut self, group: &[u8]) {
         self.live = None;
-        self.state.forget(&Part::Group(group.into()));
+        let part = Part::Group(group.into());
+        if let Some(live) = self.state.part(&part).and_then(|have| Live::load(group, have).ok()) {
+            let epoch = live.g.epoch().as_u64().to_be_bytes().to_vec();
+            self.state.keep(&Part::Left(group.into()), &Entries::from([(LAST_EPOCH.to_vec(), epoch)]));
+        }
+        self.state.forget(&part);
         self.state.forget(&Part::Coming(group.into()));
     }
 

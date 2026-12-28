@@ -7,7 +7,7 @@ use crate::roster::*;
 use crate::safety::*;
 use std::collections::BTreeSet;
 
-pub(crate) const GROUP: &[u8] = b"group one";
+pub(crate) const GROUP: &[u8] = b"group number one";
 pub(crate) const NOW: u64 = 7;
 
 /// The same name always gives the same identity. "ben!" is another one, for a ben who began anew or was made up.
@@ -143,6 +143,7 @@ pub(crate) fn good() -> Vec<(&'static str, Case, Vec<Happened>)> {
         ("a list that everyone has already", family("ben").proof(signed(&list("cyd", 1, &[1, 2]))), vec![]),
         ("an admin adds someone", family("ada").comes("eve"), vec![Added { by: ada.clone(), who: eve.clone() }]),
         ("an admin asks someone", family("ada").roster(|r| r.asked.push(asked("eve"))), vec![Asked { by: ada.clone(), who: eve.clone() }]),
+        ("an admin adds someone who was asked and hasn't answered", family("ada").comes("dee"), vec![Added { by: ada.clone(), who: dee.clone() }]),
         ("an admin takes an invitation back", family("ada").roster(|r| r.asked.clear()), vec![Unasked { by: ada.clone(), who: dee.clone() }]),
         ("an admin takes it back from someone who is half in", { let mut c = family("ada").half_in("dee").roster(|r| r.asked.clear()); c.after.leaves.retain(|x| x.name != "dee"); c }, vec![Unasked { by: ada.clone(), who: dee.clone() }]),
         ("an admin asks another dee, while the first is half in", { let mut c = family("ada").half_in("dee").roster(|r| r.asked[0].identity = identity("dee!").public()); c.after.leaves.retain(|x| x.name != "dee"); c },
@@ -250,6 +251,9 @@ pub(crate) fn attacks() -> Vec<(&'static str, Check, Case)> {
         ("someone in the group comes in like someone asked", WasAsked, family("").enter("ben", 3).proof(signed(&three("ben")))),
         ("the server comes in as dee", WasAsked, { let (_, s) = anew("dee", 1, &[1, 2]); family("").enter("dee", 1).proof(s) }),
         ("a member admits a made up dee", WasAsked, { let (l, s) = anew("dee", 1, &[1, 2]); let mut c = family("ben").comes("dee"); c.lists.clear(); c.devices(&l).proof(s) }),
+        ("a member finishes it for a made up dee, with a device of the server's", WasAsked, { let mut l = list("dee", 1, &[1, 2]); l.identity = identity("dee!").public(); l.devices[1].key = key("server", 1);
+            let mut c = family("ben").half_in("dee").comes("dee"); c.lists.clear(); c.devices(&l).proof(sign(&identity("dee!"), &l)) }),
+        ("a member brings dee in, who hasn't answered", WasAsked, family("ben").comes("dee")),
         ("dee comes in with a device that isn't on her list", Enter, family("").enter("dee", 3).proof(signed(&list("dee", 1, &[1, 2])))),
         ("dee comes in without a list", Enter, family("").enter("dee", 1)),
         ("dee comes in with two devices", Enter, family("").leaf("dee", key("dee", 2)).enter("dee", 1).proof(signed(&list("dee", 1, &[1, 2])))),
@@ -281,6 +285,7 @@ pub(crate) fn attacks() -> Vec<(&'static str, Check, Case)> {
         ("ben rejoins and swaps cyd's device", Rejoin, { let mut c = family("").rejoin("ben", key("ben", 1)); c.after.leaves.iter_mut().find(|x| x.name == "cyd").unwrap().key = key("server", 1); c }),
         ("someone half in rejoins as one of the people", Rejoin, family("").half_in("dee").rejoin("dee", key("dee", 1))),
         ("ben rejoins with the list of another ben", Owner, family("").rejoin("ben", key("ben", 1)).proof(anew("ben", 1, &[1, 2]).1)),
+        ("ben rejoins with a second list of the same version", Exact, family("").rejoin("ben", key("ben", 1)).proof(signed(&list("ben", 1, &[1, 3, 2])))),
         ("ben rejoins with an older list", Version, family("").already(|s| s.roster.people[1].list_version = 2).rejoin("ben", key("ben", 1)).proof(signed(&list("ben", 1, &[1, 2])))),
         ("ben rejoins and is an admin", Rejoin, family("").rejoin("ben", key("ben", 1)).edit("ben", |p| p.admin = true)),
         ("ben rejoins with a notice", Rejoin, family("").rejoin("ben", key("ben", 1)).notice(leaving("cyd", GROUP, 3))),

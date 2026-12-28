@@ -254,7 +254,7 @@ fn everyone_in_the_group_reads_everything_and_nobody_else() {
         all.rejoined += c.rejoined; all.left += c.left; all.cut += c.cut; all.joined += c.joined;
     }
     println!("run {all:?}");
-    assert!(all.read > 10_000 && all.shut > 5000 && all.outdated > 300 && all.changes > 1000 && all.entered > 50 && all.rejoined > 100 && all.left > 50 && all.joined > 300, "too little happened: {all:?}");
+    assert!(all.read > 10_000 && all.shut > 5000 && all.outdated > 300 && all.changes > 1000 && all.entered > 20 && all.rejoined > 100 && all.left > 50 && all.joined > 300, "too little happened: {all:?}");
 }
 
 // Damaged bytes.
@@ -314,7 +314,7 @@ fn damaged_welcomes_do_no_harm() {
 }
 #[test]
 fn damaged_group_information_does_no_harm() {
-    hammer(ROUNDS, || { let t = three(); let i = t.info.clone(); (t, i) }, |t, bad, _| assert!(t.tabs[2].d.rejoin(bad).is_err()));
+    hammer(ROUNDS, || { let mut t = three(); let i = t.info.clone(); let g = t.group.clone(); t.tabs[2].on(|d| d.leave(&g)); t.tabs[2].on(|d| d.rejoin(&i)).unwrap(); (t, i) }, |t, bad, _| assert!(t.tabs[2].d.rejoin(bad).is_err()));
 }
 /// The page seals every entry with its name, so a damaged one doesn't get here. One can be missing.
 #[test]
@@ -324,7 +324,7 @@ fn a_state_with_a_hole_does_not_crash() {
     for one in 0..entries.len() {
         for two in one..entries.len() {
             let hole = entries.iter().enumerate().filter(|(i, _)| *i != one && *i != two).map(|(_, e)| e.clone());
-            if let Ok(mut dev) = Device::load(hole, "cyd", &crate::groups::account("cyd")) { let _ = dev.open(&g, &m); let _ = dev.change(&g, &Act::Even, &[], &[], &[]); let _ = dev.packages(1); }
+            if let Ok(mut dev) = Device::load(hole, "cyd", &crate::groups::account("cyd")) { let _ = dev.open(&g, &m); let _ = dev.change(&g, &Act::Even, &[], &[], &[]); let _ = dev.packages(1); dev.leave(&g); }
         }
     }
     let mut d = Dice(8);

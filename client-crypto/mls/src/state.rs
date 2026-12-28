@@ -12,6 +12,8 @@ pub(crate) enum Part {
     Group(Vec<u8>),
     /// A group it joins from outside, until the server has taken that.
     Coming(Vec<u8>),
+    /// The last key state of a group that was forgotten.
+    Left(Vec<u8>),
 }
 
 #[derive(Default)]
@@ -23,13 +25,13 @@ pub struct Changed { pub put: Vec<(Vec<u8>, Vec<u8>)>, pub gone: Vec<Vec<u8>> }
 
 impl Part {
     fn key(&self, inner: &[u8]) -> Vec<u8> {
-        let (tag, group): (u8, &[u8]) = match self { Part::Me => (0, &[]), Part::Group(g) => (1, g), Part::Coming(g) => (2, g) };
+        let (tag, group): (u8, &[u8]) = match self { Part::Me => (0, &[]), Part::Group(g) => (1, g), Part::Coming(g) => (2, g), Part::Left(g) => (3, g) };
         [&[tag, group.len() as u8], group, inner].concat()
     }
     fn split(key: &[u8]) -> Option<(Part, Vec<u8>)> {
         let (&[tag, len], rest) = key.split_first_chunk::<2>()?;
         let (group, inner) = rest.split_at_checked(len.into())?;
-        let part = match tag { 0 if len == 0 => Part::Me, 1 => Part::Group(group.into()), 2 => Part::Coming(group.into()), _ => return None };
+        let part = match tag { 0 if len == 0 => Part::Me, 1 => Part::Group(group.into()), 2 => Part::Coming(group.into()), 3 => Part::Left(group.into()), _ => return None };
         Some((part, inner.into()))
     }
 }
