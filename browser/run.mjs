@@ -231,6 +231,8 @@ class Tab {
   still() { return this.until("the card to stand still", "!document.activeViewTransition"); }
   /** That nothing sticks out sideways, and everything to press is big enough for a finger. */
   async fits(what) {
+    // A button is a little smaller while it is pressed, and for a moment after.
+    await this.until("no button to be pressed", "!document.getAnimations().some((a) => a.transitionProperty === 'transform' && a.effect.target.matches('button'))");
     assert.ok(await this.eval("document.documentElement.scrollWidth <= innerWidth"), `${what}: the page scrolls sideways`);
     assert.deepEqual(await this.eval(`[...document.querySelectorAll("button, a, input, textarea, summary")].filter((e) => e.checkVisibility()).filter((e) => { const r = e.getBoundingClientRect(); return r.width < 24 || r.height < 24 || r.left < 0 || r.right > innerWidth; }).map((e) => e.id || e.outerHTML.slice(0, 80))`), [], `${what}: too small, or over the edge`);
   }
