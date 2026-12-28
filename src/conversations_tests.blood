@@ -118,6 +118,33 @@ test "messages are saved at full durability, even on a connection that lost the 
     }
 }
 
+/// How many statements it takes to store this, when the hub knows who is in the conversation 1001.
+priv fn statements(orders: Vec<Order>, readings: Vec<Reading>) -> u64 needs { sql.Db, sql.sqlite.Sqlite } fails { sql.Error } {
+    let known: Map<i64, Circle> = Map.new()
+    known.insert(1001, Circle { pair: true, people: [1, 2] })
+    provide { sql.QueryBudget(1000) } {
+        let _ = save(orders, readings, 10, LOTS, [1002, 1003], known)?
+        sql.QueryBudgetCtrl.used()
+    }
+}
+
+test "a busy server reads nothing twice for one message" {
+    provide { sql.sqlite.Memory, std.sys.Clock.Test } {
+        three_people()?
+        let _ = does([to(1, "a", "ben", "hi")])?
+        let _ = does([to(2, "a", "ada", "hello")])?
+        // Until it is noted that a stranger was answered, each message counts as one of theirs.
+        for i in 0..6u64 { let _ = does([into(1, "more $i", 1001, "hi")])? }
+        let by_name = statements([to(1, "b", "ben", "hi")], [])?
+        let by_id = statements([into(1, "c", 1001, "hi")], [])?
+        assert by_name <= 8
+        assert by_id <= 8
+        // One turn is one transaction, in which nobody gets another name.
+        let two = statements([into(1, "d", 1001, "hi"), into(1, "e", 1001, "hi")], [])?
+        assert two <= 14
+    }
+}
+
 test "nobody reads or writes in a conversation they aren't in" {
     provide { sql.sqlite.Memory, std.sys.Clock.Test } {
         three_people()?

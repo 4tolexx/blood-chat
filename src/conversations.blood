@@ -261,6 +261,7 @@ pub struct Stretch {
 
 @derive(sql.Row)
 priv struct Conversation {
+    id: i64
     kind: str
     name: str
     last: i64
@@ -359,7 +360,7 @@ priv struct FirstSent {
 }
 
 priv fn conversation(id: i64) -> Option<Conversation> needs { sql.Db } fails { sql.Error } {
-    sql"SELECT kind, name, last FROM conversations WHERE id = $id".query_opt<Conversation>()?
+    sql"SELECT id, kind, name, last FROM conversations WHERE id = $id".query_opt<Conversation>()?
 }
 
 priv fn member(id: i64, user_id: i64) -> Option<Member> needs { sql.Db } fails { sql.Error } {
@@ -412,8 +413,10 @@ pub fn save(orders: Vec<Order>, readings: Vec<Reading>, now_ms: i64, room: Room,
     sql.tx_write({ mut t =>
         provide { sql.InTx(t.id()) } {
             let batch = Batch { done: Vec.with_capacity(orders.len()), read: Vec.with_capacity(readings.len()) }
-            for i in 0..orders.len() { batch.done.push(save_order(orders[i], now_ms, room.person, full, new_ids[i], known)?) }
-            for r in readings { batch.read.push(save_reading(r, known)?) }
+            // Nobody gets another name while this transaction lasts.
+            let names: Map<i64, str> = Map.new()
+            for i in 0..orders.len() { batch.done.push(save_order(orders[i], now_ms, room.person, full, new_ids[i], known, mut names)?) }
+            for r in readings { batch.read.push(save_reading(r, known, mut names)?) }
             batch
         }
     })?
@@ -443,9 +446,9 @@ priv fn first_sent(o: Order) -> Option<Done> needs { sql.Db } fails { sql.Error 
 /// Something that was done before.
 priv fn again(conversation: i64, move event: Event) -> Done { .Stored { conversation, event, fresh: false, met: .None, blind: [], circle: .None, shown: [] } }
 
-priv fn save_order(o: Order, now_ms: i64, most: i64, full: bool, new_id: i64, known: Map<i64, Circle>) -> Done needs { sql.Db } fails { sql.Error } {
+priv fn save_order(o: Order, now_ms: i64, most: i64, full: bool, new_id: i64, known: Map<i64, Circle>, mut names: Map<i64, str>) -> Done needs { sql.Db } fails { sql.Error } {
     match o.act {
-        .Send { to, body, quote } => save_message(o, to, body, quote, now_ms, most, full, new_id, known)?
+        .Send { to, body, quote } => save_message(o, to, body, quote, now_ms, most, full, new_id, known, mut names)?
         .Edit { conversation, n, body } => save_edit(o, conversation, n, body, now_ms, most, full, known)?
         .Delete { conversation, n } => save_deletion(o, conversation, n, now_ms, known)?
         .Hide { conversation, n } => hide(o.user_id, conversation, n)?
@@ -461,46 +464,59 @@ priv fn save_order(o: Order, now_ms: i64, most: i64, full: bool, new_id: i64, kn
 /// The two ids in order, which is the same whoever begins.
 priv fn pair_of(a: i64, b: i64) -> str { "${std.num.min(a, b)}:${std.num.max(a, b)}" }
 
-priv fn save_message(o: Order, to: Where, body: str, quote: Option<Quote>, now_ms: i64, most: i64, full: bool, new_id: i64, known: Map<i64, Circle>) -> Done needs { sql.Db } fails { sql.Error } {
+priv fn save_message(o: Order, to: Where, body: str, quote: Option<Quote>, now_ms: i64, most: i64, full: bool, new_id: i64, known: Map<i64, Circle>, mut names: Map<i64, str>) -> Done needs { sql.Db } fails { sql.Error } {
+    // This runs for each message of a busy server, so nothing is read twice.
     let user_id = o.user_id
+    let me = name_of(user_id, mut names)?
     // It was on its way when they deleted their account.
-    if blood_chat.store.has_left(blood_chat.store.username(user_id)?) { return first_or(o, NO_SUCH_USER)? }
+    if blood_chat.store.has_left(me) { return first_or(o, NO_SUCH_USER)? }
     let peer_id: i64 = 0
-    let id: i64 = 0
+    let found: Option<Conversation> = .None
     match to {
-        .Id(given) => id = given
+        .Id(given) => {
+            found = conversation(given)?
+            if found is .None { return first_or(o, NO_SUCH_CONVERSATION)? }
+        }
         .Person(name) => {
             let .Some(p) = blood_chat.store.id_of(name)? else { return first_or(o, NO_SUCH_USER)? }
+            if blood_chat.store.has_left(name) { return first_or(o, NO_SUCH_USER)? }
             peer_id = p
             let pair = pair_of(user_id, p)
-            id = sql"SELECT id FROM conversations WHERE pair = $pair".scalar_opt<i64>()? ?? 0
+            found = sql"SELECT id, kind, name, last FROM conversations WHERE pair = $pair".query_opt<Conversation>()?
         }
     }
-    let begins = id == 0
-    let mine: Option<Member> = if begins { .None } else { member(id, user_id)? }
-    if !begins {
+    let id = new_id
+    let last: i64 = 0
+    let mine: Option<Member> = .None
+    if found is .Some(c) {
+        id = c.id
+        last = c.last
+        mine = member(id, user_id)?
         let .Some(m) = mine else { return first_or(o, NO_SUCH_CONVERSATION)? }
-        let .Some(c) = conversation(id)? else { return first_or(o, NO_SUCH_CONVERSATION)? }
         if !blood_chat.rules.may(.Write, c.kind, m.role_now()) { return first_or(o, NO_SUCH_CONVERSATION)? }
-        peer_id = m.peer_id
-        if peer_id > 0 && blood_chat.store.has_left(blood_chat.store.username(peer_id)?) { return first_or(o, NO_SUCH_USER)? }
-        if quote is .Some(q) && target(eye_of(m, c.last)?, q.n)? is .None { return first_or(o, NO_SUCH_MESSAGE)? }
+        if to is .Id(_) {
+            peer_id = m.peer_id
+            if peer_id > 0 && blood_chat.store.has_left(name_of(peer_id, mut names)?) { return first_or(o, NO_SUCH_USER)? }
+        }
+        if quote is .Some(q) && target(eye_of(m, last)?, q.n)? is .None { return first_or(o, NO_SUCH_MESSAGE)? }
     } else {
         if first_sent(o)? is .Some(first) { return first }
         if quote is .Some(_) { return refuse(NO_SUCH_MESSAGE) }
     }
     if waits(id, user_id, peer_id, mine)? { return first_or(o, NO_REPLY_YET)? }
     if full { return first_or(o, SERVER_FULL)? }
+    let used = space_used(user_id)?
     let cost = body.len().to_i64() + EVENT_COST
-    if over(user_id, cost, most)? { return first_or(o, STORAGE_FULL)? }
+    if (used ?? 0) + cost > most { return first_or(o, STORAGE_FULL)? }
+    let begins = found is .None
     if begins {
-        begin_pair(new_id, user_id, peer_id)?
-        id = new_id
+        begin_pair(id, user_id, peer_id)?
+        mine = member(id, user_id)?
     }
-    let .Some(n) = add_event(id, user_id, o.client_id, New { kind: MESSAGE, body: body.clone(), quote }, now_ms)? else { return first_sent(o)? ?? fail .NotFound }
-    charge(user_id, cost)?
-    let met = if peer_id == 0 || peer_id == user_id { Option<i64>.None } else { note_writing(id, user_id, peer_id)? }
-    let event = Event { n, kind: MESSAGE.clone(), by: blood_chat.store.username(user_id)?, at: now_ms, body: body.clone(), quote }
+    let .Some(n) = add_event(id, last, user_id, o.client_id, New { kind: MESSAGE, body: body.clone(), quote }, now_ms)? else { return first_sent(o)? ?? fail .NotFound }
+    charge(user_id, used, cost)?
+    let met = if mine is .Some(m) { note_writing(m)? } else { Option<i64>.None }
+    let event = Event { n, kind: MESSAGE.clone(), by: me, at: now_ms, body: body.clone(), quote }
     .Stored { conversation: id, event, fresh: true, met, blind: [], circle: circle_for(id, known)?, shown: if begins { shown(id, [], n)? } else { [] } }
 }
 
@@ -509,13 +525,11 @@ priv fn space_used(user_id: i64) -> Option<i64> needs { sql.Db } fails { sql.Err
     sql"SELECT bytes FROM space WHERE user_id = $user_id".scalar_opt<i64>()?
 }
 
-/// Whether `cost` more would be over what one person may have.
-priv fn over(user_id: i64, cost: i64, most: i64) -> bool needs { sql.Db } fails { sql.Error } { (space_used(user_id)? ?? 0) + cost > most }
-
-/// Counts `cost` more bytes for someone, or fewer when it is below 0.
-priv fn charge(user_id: i64, cost: i64) needs { sql.Db } fails { sql.Error } {
-    if space_used(user_id)?.is_some() {
-        let _ = sql"UPDATE space SET bytes = bytes + $cost WHERE user_id = $user_id".exec()?
+/// Counts `cost` more bytes for someone who has `used` so many, or fewer when it is below 0.
+priv fn charge(user_id: i64, used: Option<i64>, cost: i64) needs { sql.Db } fails { sql.Error } {
+    if used is .Some(before) {
+        let bytes = before + cost
+        let _ = sql"UPDATE space SET bytes = $bytes WHERE user_id = $user_id".exec()?
     } else if cost > 0 {
         let _ = sql"INSERT INTO space(user_id, bytes) VALUES($user_id, $cost)".exec()?
     }
@@ -583,11 +597,12 @@ priv fn save_edit(o: Order, id: i64, n: i64, body: str, now_ms: i64, most: i64, 
             if waits(id, user_id, mine.peer_id, .Some(mine.clone()))? { return refuse(NO_REPLY_YET) }
             if full { return refuse(SERVER_FULL) }
             let cost = body.len().to_i64() - t.bytes + EVENT_COST
-            if over(user_id, cost, most)? { return refuse(STORAGE_FULL) }
-            let .Some(edit_n) = add_event(id, user_id, o.client_id, New { kind: EDIT, body: body.clone(), target_n: n }, now_ms)? else { fail .NotFound }
+            let used = space_used(user_id)?
+            if (used ?? 0) + cost > most { return refuse(STORAGE_FULL) }
+            let .Some(edit_n) = add_event(id, last, user_id, o.client_id, New { kind: EDIT, body: body.clone(), target_n: n }, now_ms)? else { fail .NotFound }
             clear_text(id, t, edit_n)?
-            charge(user_id, cost)?
-            if mine.peer_id > 0 && mine.peer_id != user_id { let _ = note_writing(id, user_id, mine.peer_id)? }
+            charge(user_id, used, cost)?
+            let _ = note_writing(mine)?
             let event = Event { n: edit_n, kind: EDIT.clone(), by: blood_chat.store.username(user_id)?, at: now_ms, body: body.clone(), target: .Some(n) }
             .Stored { conversation: id, event, fresh: true, met: .None, blind: blind(id, last, n)?, circle: circle_for(id, known)?, shown: [] }
         }
@@ -614,11 +629,11 @@ priv fn save_deletion(o: Order, id: i64, n: i64, now_ms: i64, known: Map<i64, Ci
                 let .Some(event) = event_at(id, t.edit_n)? else { fail .NotFound }
                 return again(id, move event)
             }
-            let .Some(by_n) = add_event(id, user_id, o.client_id, New { kind: DELETE, target_n: n }, now_ms)? else { fail .NotFound }
+            let .Some(by_n) = add_event(id, last, user_id, o.client_id, New { kind: DELETE, target_n: n }, now_ms)? else { fail .NotFound }
             clear_text(id, t, by_n)?
             let row = t.id
             let _ = sql"UPDATE events SET deleted_by = $user_id WHERE id = $row".exec()?
-            charge(t.sender_id, -t.bytes)?
+            charge(t.sender_id, space_used(t.sender_id)?, -t.bytes)?
             let event = Event { n: by_n, kind: DELETE.clone(), by: blood_chat.store.username(user_id)?, at: now_ms, body: "", target: .Some(n) }
             .Stored { conversation: id, event, fresh: true, met: .None, blind: [], circle: circle_for(id, known)?, shown: [] }
         }
@@ -678,12 +693,12 @@ priv fn are_friends(a: i64, b: i64) -> bool needs { sql.Db } fails { sql.Error }
 
 /// Why someone has no room for one more event with this text, or an empty string.
 priv fn no_room(user_id: i64, text: str, most: i64, full: bool) -> str needs { sql.Db } fails { sql.Error } {
-    if full { SERVER_FULL.clone() } else if over(user_id, text.len().to_i64() + EVENT_COST, most)? { STORAGE_FULL.clone() } else { "" }
+    if full { SERVER_FULL.clone() } else if (space_used(user_id)? ?? 0) + text.len().to_i64() + EVENT_COST > most { STORAGE_FULL.clone() } else { "" }
 }
 
 /// Stores a change of a group, and answers how it now stands for everyone in it and for `also`.
 priv fn changed(o: Order, id: i64, e: New, also: Vec<i64>, now_ms: i64) -> Done needs { sql.Db } fails { sql.Error } {
-    let .Some(n) = add_event(id, o.user_id, o.client_id, e, now_ms)? else { fail .NotFound }
+    let .Some(n) = add_event(id, last_of(id)?, o.user_id, o.client_id, e, now_ms)? else { fail .NotFound }
     stored_change(id, n, also)?
 }
 
@@ -703,7 +718,7 @@ priv fn create(o: Order, name: str, now_ms: i64, most: i64, full: bool, new_id: 
     let role = blood_chat.rules.ADMIN
     let _ = sql"INSERT INTO conversations(id, kind, name, last) VALUES($new_id, $kind, $name, 0)".exec()?
     let _ = sql"INSERT INTO members(conversation_id, user_id, peer_id, role, from_n) VALUES($new_id, $user_id, 0, $role, 1)".exec()?
-    charge(user_id, name.len().to_i64() + EVENT_COST)?
+    charge(user_id, space_used(user_id)?, name.len().to_i64() + EVENT_COST)?
     changed(o, new_id, New { kind: CREATED, body: name.clone() }, [], now_ms)?
 }
 
@@ -739,9 +754,9 @@ priv fn add(o: Order, id: i64, user: str, now_ms: i64, most: i64, full: bool) ->
     if !friends && asked_by(user_id, who)? >= MAX_ASKED { return refuse(NO_REPLY_YET) }
     let why = no_room(user_id, "", most, full)?
     if why != "" { return refuse(why) }
-    charge(user_id, EVENT_COST)?
+    charge(user_id, space_used(user_id)?, EVENT_COST)?
     if at_once {
-        let .Some(n) = add_event(id, user_id, o.client_id, New { kind: ADDED, about: who }, now_ms)? else { fail .NotFound }
+        let .Some(n) = add_event(id, last_of(id)?, user_id, o.client_id, New { kind: ADDED, about: who }, now_ms)? else { fail .NotFound }
         join(id, who, n)?
         return stored_change(id, n, [])?
     }
@@ -796,7 +811,7 @@ priv fn answer(user_id: i64, id: i64, accept: bool, now_ms: i64) -> Done needs {
         let _ = sql"UPDATE invitations SET declined = $SAID_NO WHERE id = $row".exec()?
         return .Arranged { conversation: id, at: now_ms, shown: shown_to_admins(id, [user_id])? }
     }
-    let .Some(n) = add_event(id, user_id, "", New { kind: JOINED }, now_ms)? else { fail .NotFound }
+    let .Some(n) = add_event(id, last_of(id)?, user_id, "", New { kind: JOINED }, now_ms)? else { fail .NotFound }
     join(id, user_id, n)?
     stored_change(id, n, [])?
 }
@@ -842,7 +857,7 @@ priv fn go(id: i64, m: Member, by: i64, client_id: str, now_ms: i64) -> (i64, Ve
     }
     let new_admin: i64 = if !led && heir is .Some(h) { h.user_id } else { 0 }
     let e = if own { New { kind: WENT, about: new_admin } } else { New { kind: REMOVED, about: m.user_id } }
-    let .Some(n) = add_event(id, by, client_id, e, now_ms)? else { fail .NotFound }
+    let .Some(n) = add_event(id, last_of(id)?, by, client_id, e, now_ms)? else { fail .NotFound }
     let row = m.id
     let name = s.name
     let _ = sql"UPDATE members SET until_n = $n, left_it = $own, gone_name = $name WHERE id = $row".exec()?
@@ -872,7 +887,7 @@ priv fn promote(o: Order, id: i64, user: str, now_ms: i64, most: i64, full: bool
     let row = m.id
     let role = blood_chat.rules.ADMIN
     let _ = sql"UPDATE members SET role = $role WHERE id = $row".exec()?
-    charge(o.user_id, EVENT_COST)?
+    charge(o.user_id, space_used(o.user_id)?, EVENT_COST)?
     changed(o, id, New { kind: PROMOTED, about: who }, [], now_ms)?
 }
 
@@ -883,7 +898,7 @@ priv fn rename(o: Order, id: i64, name: str, now_ms: i64, most: i64, full: bool)
     let why = no_room(o.user_id, name, most, full)?
     if why != "" { return refuse(why) }
     let _ = sql"UPDATE conversations SET name = $name WHERE id = $id".exec()?
-    charge(o.user_id, name.len().to_i64() + EVENT_COST)?
+    charge(o.user_id, space_used(o.user_id)?, name.len().to_i64() + EVENT_COST)?
     changed(o, id, New { kind: RENAMED, body: name.clone() }, [], now_ms)?
 }
 
@@ -928,9 +943,13 @@ priv struct New {
     quote: Option<Quote> = .None
 }
 
-/// Adds the next event and answers its number, or `.None` if this person has used the `client_id` before.
-priv fn add_event(id: i64, user_id: i64, client_id: str, e: New, now_ms: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
-    let n = sql"SELECT last FROM conversations WHERE id = $id".scalar<i64>()? + 1
+/// The newest number in a conversation, or 0 before the first.
+priv fn last_of(id: i64) -> i64 needs { sql.Db } fails { sql.Error } { sql"SELECT last FROM conversations WHERE id = $id".scalar<i64>()? }
+
+/// Adds the event after `last`, which is the newest, and answers its number. `.None` if this person has used the
+/// `client_id` before.
+priv fn add_event(id: i64, last: i64, user_id: i64, client_id: str, e: New, now_ms: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    let n = last + 1
     let q = e.quote ?? Quote { n: 0, start: 0, end: 0 }
     let quote_n = q.n
     let quote_start = q.start
@@ -946,26 +965,26 @@ priv fn add_event(id: i64, user_id: i64, client_id: str, e: New, now_ms: i64) ->
     .Some(n)
 }
 
-/// Remembers that one of two people has written. Answers what `Done.Stored.met` holds.
-priv fn note_writing(id: i64, user_id: i64, peer_id: i64) -> Option<i64> needs { sql.Db } fails { sql.Error } {
-    let .Some(m) = member(id, user_id)? else { return .None }
+/// Remembers that one of two people has written, with `m` as it was before. Answers what `Done.Stored.met` holds.
+priv fn note_writing(m: Member) -> Option<i64> needs { sql.Db } fails { sql.Error } {
+    if m.peer_id == 0 || m.peer_id == m.user_id { return .None }
     // Past the limit there must have been an answer. Noting that spares looking again for each message.
     let unanswered = if m.unanswered == ANSWERED || m.unanswered >= MAX_UNANSWERED { ANSWERED } else { m.unanswered + 1 }
     let row = m.id
     if unanswered != m.unanswered { let _ = sql"UPDATE members SET wrote = 1, unanswered = $unanswered WHERE id = $row".exec()? }
     if m.wrote { return .None }
-    let .Some(theirs) = member(id, peer_id)? else { return .None }
+    let .Some(theirs) = member(m.conversation_id, m.peer_id)? else { return .None }
     if theirs.wrote { .Some(m.read_n) } else { .None }
 }
 
-priv fn save_reading(r: Reading, known: Map<i64, Circle>) -> Read needs { sql.Db } fails { sql.Error } {
+priv fn save_reading(r: Reading, known: Map<i64, Circle>, mut names: Map<i64, str>) -> Read needs { sql.Db } fails { sql.Error } {
     let id = r.conversation
     let up_to = r.up_to
     let .Some(m) = member(id, r.user_id)? else { return .NoSuchMessage }
     let .Some(c) = conversation(id)? else { return .NoSuchMessage }
     // Only a number that is there counts, or messages could be marked as read before they are written.
     if !eye_of(m, c.last)?.sees(up_to) { return .NoSuchMessage }
-    let reader = blood_chat.store.username(r.user_id)?
+    let reader = name_of(r.user_id, mut names)?
     // It was on its way when they deleted their account, which leaves nothing of what they read.
     if blood_chat.store.has_left(reader) { return .NoSuchMessage }
     let fresh = up_to > m.read_n
