@@ -1872,6 +1872,8 @@ const chatChecks = [
     await bea.say("First");
     await bea.say("Second");
     await carl.says(4, "Second");
+    // Carl can have it before Bea's own page knows its number, and only then can it be edited.
+    await bea.says(4, "Second");
     const at = () => bea.eval("[document.activeElement.closest('#messages li')?.dataset.n, document.activeElement.className]"), field = () => bea.eval("[document.activeElement.id, document.getElementById('body').value]");
     await bea.eval("document.getElementById('body').focus()");
     await bea.key("Tab", true);
