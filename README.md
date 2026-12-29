@@ -280,8 +280,10 @@ Only the hub thread touches live connections, so nothing needs a lock. It collec
 ## Working on it
 
 ```sh
-./check.sh            # every check, under a minute. Needs Node 22 and Chrome
+./check.sh            # every check, in a minute or two once everything is built. Needs Node 22 and Chrome
 ```
+
+The first run builds everything and takes a few minutes. Without Rust, it skips the tests of encrypted groups and the comparison of the `.wasm` files with their source, and says so.
 
 There are seven kinds:
 
@@ -307,7 +309,7 @@ To add a kind of message: add it to `PROTOCOL.md`, then to the enums in `src/pro
 
 ## License
 
-[MIT](LICENSE).
+[MIT](LICENSE). Some files in `web/` contain the work of others: the fonts, under the license in `web/fonts-license.txt`, and the two `.wasm` files, whose libraries and licenses are in `web/wasm-licenses.txt`. After changing a library, `node client-crypto/licenses.mjs` writes that file again.
 
 ## What comes next
 
