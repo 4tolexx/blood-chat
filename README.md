@@ -2,6 +2,8 @@
 
 A chat server for two people or a group, and its web page, written in [Blood](https://github.com/anomalyco/blood). There is also an Android app, which waits for an update. The server is one program with one SQLite file and needs no other services.
 
+https://github.com/user-attachments/assets/e6178ff4-4944-4bc5-8fd5-f9fb30c9e4b2
+
 - Accounts, one-to-one messages and saved history
 - Groups of up to 50 people. A stranger can only invite you, not add you
 - Answering a message or a part of it, editing and deleting. Deleting is for everyone, or only for your own view
